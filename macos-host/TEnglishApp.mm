@@ -165,12 +165,12 @@ static BOOL LocalVieneuPortInUse(void) {
         if (resPath) bundled = [[NSImage alloc] initWithContentsOfFile:resPath];
     }
     if (bundled) {
-        [bundled setSize:NSMakeSize(20, 20)];
+        [bundled setSize:NSMakeSize(18, 18)];
         [bundled setTemplate:YES];
         return bundled;
     }
 
-    NSSize size = NSMakeSize(20, 20);
+    NSSize size = NSMakeSize(18, 18);
     NSImage *img = [[NSImage alloc] initWithSize:size];
     [img lockFocus];
     [[NSColor blackColor] setStroke];
@@ -217,8 +217,13 @@ static BOOL LocalVieneuPortInUse(void) {
     BOOL sysReduce = [NSWorkspace sharedWorkspace].accessibilityDisplayShouldReduceTransparency;
     BOOL effectiveReduce = sysReduce || self.userReduceTransparency;
     NSAppearance *appearance = [NSAppearance appearanceNamed:(self.lightMode ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua)];
-    [NSApp setAppearance:appearance];
+    [NSApp setAppearance:nil];
     self.window.appearance = appearance;
+    if (self.popover) self.popover.appearance = appearance;
+    if (self.statusItem.button) {
+        self.statusItem.button.appearance = nil;
+        self.statusItem.button.window.appearance = nil;
+    }
 
     if (effectiveReduce) {
         self.vibrancy.hidden = YES;
