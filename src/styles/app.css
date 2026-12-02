@@ -240,17 +240,16 @@ body.sb-off .side {
 .logo {
   width: 28px;
   height: 28px;
-  border-radius: 8.5px;
+  border-radius: 7.5px;
   display: grid;
   place-items: center;
-  background: #161A24;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+  background: transparent;
+  overflow: hidden;
   color: #FFFFFF;
   flex-shrink: 0;
 }
 body.light .logo {
-  background: #141622;
+  background: transparent;
   color: #FFFFFF;
 }
 

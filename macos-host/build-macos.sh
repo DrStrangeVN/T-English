@@ -22,6 +22,12 @@ fi
 if [ -f "$ROOT_DIR/macos-host/AppIcon.icns" ]; then
   cp "$ROOT_DIR/macos-host/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
+if [ -f "$ROOT_DIR/macos-host/MenuBarTemplate.png" ]; then
+  cp "$ROOT_DIR/macos-host/MenuBarTemplate.png" "$APP_BUNDLE/Contents/Resources/MenuBarTemplate.png"
+fi
+if [ -f "$ROOT_DIR/macos-host/MenuBarTemplate@2x.png" ]; then
+  cp "$ROOT_DIR/macos-host/MenuBarTemplate@2x.png" "$APP_BUNDLE/Contents/Resources/MenuBarTemplate@2x.png"
+fi
 
 cp "$ROOT_DIR/macos-host/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 cp -R "$ROOT_DIR/dist/"* "$APP_BUNDLE/Contents/Resources/web/"

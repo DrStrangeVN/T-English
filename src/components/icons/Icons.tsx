@@ -18,11 +18,34 @@ const baseProps = (size = 16, className?: string): React.SVGProps<SVGSVGElement>
   'aria-hidden': true,
 });
 
-export const IconLogo: React.FC<IconProps> = ({ size = 16, className }) => (
-  <svg {...baseProps(size, className)}>
-    <path d="M3.5 6.5h11.5M8.5 6.5v11M6.2 17.5h4.6" />
-    <path d="M14 11h5.5M14 14.2h4M14 17.5h6" stroke="#38BDF8" />
-    <circle cx="18.5" cy="6.5" r="1.4" fill="#38BDF8" stroke="none" />
+export const IconLogo: React.FC<IconProps> = ({ size = 28, className }) => (
+  <svg width={size} height={size} viewBox="100 100 824 824" className={className} aria-hidden="true">
+    <defs>
+      <linearGradient id="ten-logo-bg" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stopColor="#151923" />
+        <stop offset="100%" stopColor="#0E1118" />
+      </linearGradient>
+      <radialGradient id="ten-logo-amb" cx="50%" cy="88%" r="60%">
+        <stop offset="0%" stopColor="#F43F5E" stopOpacity="0.28" />
+        <stop offset="100%" stopColor="#F43F5E" stopOpacity="0" />
+      </radialGradient>
+      <linearGradient id="ten-logo-spec" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.26" />
+        <stop offset="45%" stopColor="#FFFFFF" stopOpacity="0.03" />
+        <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0.10" />
+      </linearGradient>
+    </defs>
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#ten-logo-bg)" />
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#ten-logo-amb)" />
+    <rect x="200" y="200" width="624" height="624" rx="142" fill="rgba(255,255,255,0.06)" stroke="#FFFFFF" strokeOpacity="0.12" strokeWidth="10" />
+    <rect x="105.5" y="105.5" width="813" height="813" rx="179.5" fill="none" stroke="url(#ten-logo-spec)" strokeWidth="12" />
+    <circle cx="740" cy="278" r="32" fill="#F43F5E" />
+    <g transform="translate(228,228) scale(8.875)" color="#F4F6FA">
+      <path d="M17 20 H47 V39 H30 L22 46 V39 H17 Z" fill="none" stroke="currentColor" strokeWidth="3.2" strokeLinejoin="round" />
+      <path d="M26 26 L23 33 H29 M24.2 31 H27.8" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+      <line x1="34" y1="27" x2="41" y2="27" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" />
+      <line x1="34" y1="32" x2="39" y2="32" stroke="currentColor" strokeWidth="2.8" strokeLinecap="round" />
+    </g>
   </svg>
 );
 

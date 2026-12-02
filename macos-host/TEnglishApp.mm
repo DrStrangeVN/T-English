@@ -158,44 +158,35 @@ static BOOL LocalVieneuPortInUse(void) {
 
 // Monochrome template logo matching the stylized "T" + 3-bar "E" emblem for macOS Menu Bar
 - (NSImage *)createTemplateSquircleLogo {
+    NSImage *bundled = [NSImage imageNamed:@"MenuBarTemplate"];
+    if (!bundled) {
+        NSString *resPath = [[NSBundle mainBundle] pathForResource:@"MenuBarTemplate@2x" ofType:@"png"];
+        if (!resPath) resPath = [[NSBundle mainBundle] pathForResource:@"MenuBarTemplate" ofType:@"png"];
+        if (resPath) bundled = [[NSImage alloc] initWithContentsOfFile:resPath];
+    }
+    if (bundled) {
+        [bundled setSize:NSMakeSize(18, 18)];
+        [bundled setTemplate:YES];
+        return bundled;
+    }
+
     NSSize size = NSMakeSize(18, 18);
     NSImage *img = [[NSImage alloc] initWithSize:size];
     [img lockFocus];
     [[NSColor blackColor] setStroke];
     [[NSColor blackColor] setFill];
-
-    NSBezierPath *outer = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(1.25, 1.25, 15.5, 15.5) xRadius:4.4 yRadius:4.4];
-    outer.lineWidth = 1.4;
-    [outer stroke];
-
-    // Stylized "T" on left/top
-    NSBezierPath *tMark = [NSBezierPath bezierPath];
-    [tMark moveToPoint:NSMakePoint(4.2, 12.6)];
-    [tMark lineToPoint:NSMakePoint(10.6, 12.6)];
-    [tMark moveToPoint:NSMakePoint(6.7, 12.6)];
-    [tMark lineToPoint:NSMakePoint(6.7, 5.2)];
-    [tMark moveToPoint:NSMakePoint(5.2, 5.2)];
-    [tMark lineToPoint:NSMakePoint(8.2, 5.2)];
-    tMark.lineWidth = 1.5;
-    tMark.lineCapStyle = NSLineCapStyleRound;
-    [tMark stroke];
-
-    // 3-bar Speech-Wave "E" on right
-    NSBezierPath *eBars = [NSBezierPath bezierPath];
-    [eBars moveToPoint:NSMakePoint(9.9, 9.8)];
-    [eBars lineToPoint:NSMakePoint(13.6, 9.8)];
-    [eBars moveToPoint:NSMakePoint(9.9, 7.5)];
-    [eBars lineToPoint:NSMakePoint(12.6, 7.5)];
-    [eBars moveToPoint:NSMakePoint(9.9, 5.2)];
-    [eBars lineToPoint:NSMakePoint(13.8, 5.2)];
-    eBars.lineWidth = 1.35;
-    eBars.lineCapStyle = NSLineCapStyleRound;
-    [eBars stroke];
-
-    // Accent dot top-right
-    NSBezierPath *dot = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(12.2, 11.7, 1.8, 1.8)];
-    [dot fill];
-
+    NSBezierPath *bubble = [NSBezierPath bezierPath];
+    [bubble moveToPoint:NSMakePoint(3.0, 14.2)];
+    [bubble lineToPoint:NSMakePoint(15.0, 14.2)];
+    [bubble lineToPoint:NSMakePoint(15.0, 6.2)];
+    [bubble lineToPoint:NSMakePoint(8.2, 6.2)];
+    [bubble lineToPoint:NSMakePoint(4.8, 3.2)];
+    [bubble lineToPoint:NSMakePoint(4.8, 6.2)];
+    [bubble lineToPoint:NSMakePoint(3.0, 6.2)];
+    [bubble closePath];
+    bubble.lineWidth = 1.45;
+    bubble.lineJoinStyle = NSLineJoinStyleRound;
+    [bubble stroke];
     [img unlockFocus];
     [img setTemplate:YES];
     return img;

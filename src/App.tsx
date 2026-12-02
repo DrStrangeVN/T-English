@@ -718,7 +718,7 @@ export const App: React.FC = () => {
       <aside className="side" aria-label="Điều hướng chính">
         <div className="brand">
           <div className="logo">
-            <IconLogo size={15} />
+            <IconLogo size={28} />
           </div>
           <b>T-English</b>
           <span className="ver-pill">v3.0</span>
