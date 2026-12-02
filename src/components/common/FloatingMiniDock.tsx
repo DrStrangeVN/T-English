@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { FsrsCard } from '../../core/fsrs/fsrsEngine';
 import { speakBilingual, speakEnglish, stopSpeaking } from '../../core/phonetics/speechIO';
 import { IconClock, IconHeadphones, IconPlay, IconRepeat, IconVolume } from '../icons/Icons';
@@ -14,6 +14,8 @@ export const FloatingMiniDock: React.FC<FloatingMiniDockProps> = ({
   onAddStudyMinutes,
   onShowToast,
 }) => {
+  const cardsRef = useRef(cards);
+  cardsRef.current = cards;
   const [secondsLeft, setSecondsLeft] = useState(25 * 60);
   const [timerRunning, setTimerRunning] = useState(false);
   const [audioLooping, setAudioLooping] = useState(false);
@@ -37,15 +39,17 @@ export const FloatingMiniDock: React.FC<FloatingMiniDockProps> = ({
   }, [timerRunning, onAddStudyMinutes, onShowToast]);
 
   useEffect(() => {
-    if (!audioLooping || cards.length === 0) return;
-    const card = cards[loopIndex % cards.length];
+    const currentCards = cardsRef.current;
+    if (!audioLooping || currentCards.length === 0) return;
+    const card = currentCards[loopIndex % currentCards.length];
     let cancelled = false;
+    let nextTimer: number | undefined;
 
     const cleanSentence = card.clozeSentence.replace(/\{\{|\}\}/g, '');
     const scheduleNext = () => {
       if (!cancelled) {
-        window.setTimeout(() => {
-          if (!cancelled) setLoopIndex((i) => (i + 1) % cards.length);
+        nextTimer = window.setTimeout(() => {
+          if (!cancelled) setLoopIndex((i) => i + 1);
         }, 900);
       }
     };
@@ -64,9 +68,10 @@ export const FloatingMiniDock: React.FC<FloatingMiniDockProps> = ({
 
     return () => {
       cancelled = true;
+      window.clearTimeout(nextTimer);
       stopSpeaking();
     };
-  }, [audioLooping, bilingualLoop, loopIndex, cards]);
+  }, [audioLooping, bilingualLoop, loopIndex]);
 
   const mm = String(Math.floor(secondsLeft / 60)).padStart(2, '0');
   const ss = String(secondsLeft % 60).padStart(2, '0');

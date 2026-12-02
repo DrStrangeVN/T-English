@@ -35,6 +35,7 @@ const speechListeners = new Set<(state: SpeechRuntimeState) => void>();
 // 40-entry LRU audio cache for instant replay in Shadowing, Flashcards & Vocab Notifications
 const audioBlobCache = new Map<string, Blob>();
 const MAX_AUDIO_CACHE = 40;
+const audioServerSpeed = new WeakMap<Blob, number>();
 
 function emitSpeechState(next: Partial<SpeechRuntimeState>): void {
   runtimeState = { ...runtimeState, ...next };
@@ -143,6 +144,7 @@ export interface NativeHttpResult {
   status: number;
   contentType: string;
   sampleRate: number;
+  vieneuIgnored?: string;
   buffer: ArrayBuffer;
   text: string;
   error?: string;
@@ -196,6 +198,7 @@ export async function nativeHttpRequest(params: {
           status: number;
           contentType?: string;
           sampleRate?: number;
+          vieneuIgnored?: string;
           bodyBase64?: string;
           error?: string;
         }>).detail;
@@ -223,6 +226,7 @@ export async function nativeHttpRequest(params: {
           status: detail.status ?? 0,
           contentType: detail.contentType ?? 'application/octet-stream',
           sampleRate: detail.sampleRate ?? 48_000,
+          vieneuIgnored: detail.vieneuIgnored,
           buffer,
           text,
           error: detail.error,
@@ -311,6 +315,7 @@ export async function nativeHttpRequest(params: {
       status: res.status,
       contentType,
       sampleRate,
+      vieneuIgnored: getHeader('X-VieNeu-Ignored') ?? undefined,
       buffer,
       text,
       error: res.ok ? undefined : `HTTP ${res.status}`,
@@ -333,7 +338,7 @@ export async function nativeHttpRequest(params: {
   }
 }
 
-export async function startLocalVieneuDaemon(port = 8766): Promise<{
+async function requestLocalVieneuDaemon(action: 'startLocalVieneu' | 'checkLocalVieneuStatus', port = 8766): Promise<{
   ok: boolean;
   running: boolean;
   message: string;
@@ -378,11 +383,19 @@ export async function startLocalVieneuDaemon(port = 8766): Promise<{
       webkit: { messageHandlers: { tenglish: { postMessage: (msg: unknown) => void } } };
     };
     win.webkit.messageHandlers.tenglish.postMessage({
-      action: 'startLocalVieneu',
+      action,
       requestId,
       port,
     });
   });
+}
+
+export function startLocalVieneuDaemon(port = 8766) {
+  return requestLocalVieneuDaemon('startLocalVieneu', port);
+}
+
+export function checkLocalVieneuStatus() {
+  return requestLocalVieneuDaemon('checkLocalVieneuStatus');
 }
 
 export async function stopLocalVieneuDaemon(): Promise<{ ok: boolean; message: string }> {
@@ -411,7 +424,8 @@ function normalizeBaseUrl(raw: string): string {
 
 export async function checkVieneuHealth(
   vieneuUrl: string,
-  token = ''
+  token = '',
+  timeoutMs = 8_000
 ): Promise<{
   ok: boolean;
   status: number;
@@ -427,7 +441,7 @@ export async function checkVieneuHealth(
     url: `${base}/health`,
     method: 'GET',
     token,
-    timeoutMs: 8_000,
+    timeoutMs,
     eventChannel: 'vieneu',
   });
   if (resp.ok) {
@@ -482,6 +496,23 @@ export async function checkVieneuHealth(
     status: resp.status,
     message: resp.error || `Không thể kết nối tới ${base}`,
   };
+}
+
+export async function waitForVieneuHealth(url: string, token = '', signal?: AbortSignal): Promise<Awaited<ReturnType<typeof checkVieneuHealth>>> {
+  const deadline = Date.now() + 15_000;
+  while (!signal?.aborted && Date.now() < deadline) {
+    const started = Date.now();
+    const health = await checkVieneuHealth(url, token, Math.min(800, deadline - started));
+    if (signal?.aborted) break;
+    if (health.ok) return health;
+    const delay = Math.min(Math.max(0, 800 - (Date.now() - started)), deadline - Date.now());
+    if (delay > 0) await new Promise<void>((resolve) => {
+      const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
+      const timer = setTimeout(done, delay);
+      signal?.addEventListener('abort', done, { once: true });
+    });
+  }
+  return { ok: false, status: 0, message: signal?.aborted ? 'Đã dừng chờ VieNeu Direct.' : 'VieNeu Direct chưa sẵn sàng sau 15 giây.' };
 }
 
 export async function fetchVieneuVoices(
@@ -615,7 +646,7 @@ export async function synthesizeVieneuAudio(
   const base = normalizeBaseUrl(config.vieneuUrl);
   if (!cleanText || !base) return null;
 
-  // VieNeu HA audio_speed.py accepts 0.75..1.5; finer speed changes happen client-side via playbackRate
+  // HA applies 0.75..1.5 on the server; retain that factor to avoid doubling tempo on replay.
   const requestedSpeed = speedOverride ?? config.speed ?? 1.0;
   const serverSpeed = Math.min(1.5, Math.max(0.75, requestedSpeed));
   const cacheKey = `${base}|${config.voiceId}|${serverSpeed.toFixed(2)}|${cleanText}`;
@@ -713,6 +744,8 @@ export async function synthesizeVieneuAudio(
   }
 
   if (!blob) return null;
+  const isDirect = resp.status !== 202 && !looksLikeJsonBuffer(resp.buffer, resp.contentType);
+  audioServerSpeed.set(blob, isDirect && /\bspeed\b/i.test(resp.vieneuIgnored ?? '') ? 1 : serverSpeed);
 
   if (audioBlobCache.size >= MAX_AUDIO_CACHE) {
     const oldestKey = audioBlobCache.keys().next().value;
@@ -870,10 +903,8 @@ function speakInternal(
 
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
-      // Apply client-side fine tempo if outside server bounds (< 0.75x)
-      if (requestedRate < 0.75) {
-        audio.playbackRate = Math.max(0.55, requestedRate / 0.75);
-      }
+      const targetRate = Math.min(1.75, Math.max(0.55, requestedRate));
+      audio.playbackRate = targetRate / (audioServerSpeed.get(blob) ?? 1);
       activeAudio = audio;
       activeAudioUrl = url;
 
@@ -979,6 +1010,7 @@ export function showNativeVocabNotification(payload: {
   meaningVi: string;
   example: string;
   cefr: string;
+  hideMeaning?: boolean;
 }): boolean {
   if (hasNativeMacBridge()) {
     try {
@@ -1040,6 +1072,7 @@ export function startSpeechCapture(callbacks: {
   onInterim?: (text: string) => void;
   onFinal: (text: string) => void;
   onError?: (reason: string) => void;
+  onEnd?: () => void;
 }): SpeechRecognitionSession | null {
   if (typeof window === 'undefined') return null;
   const win = window as unknown as {
@@ -1100,6 +1133,7 @@ export function startSpeechCapture(callbacks: {
     rec.onerror = (ev) => callbacks.onError?.(ev.error || 'microphone_unavailable');
     rec.onend = () => {
       if (latest) deliverOnce(latest);
+      callbacks.onEnd?.();
     };
     rec.start();
     return {

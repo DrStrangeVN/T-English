@@ -1,5 +1,33 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
+#import <arpa/inet.h>
+#import <sys/socket.h>
+#import <unistd.h>
+
+static BOOL IsAllowedNativeURL(NSURL *url) {
+    NSString *scheme = url.scheme.lowercaseString;
+    NSString *host = url.host.lowercaseString;
+    if (!url || url.user.length || url.password.length ||
+        (! [scheme isEqualToString:@"http"] && ! [scheme isEqualToString:@"https"])) return NO;
+    if ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"] ||
+        [host isEqualToString:@"::1"] || [host isEqualToString:@"[::1]"] ||
+        [host isEqualToString:@"api.openai.com"] || [host isEqualToString:@"generativelanguage.googleapis.com"]) return YES;
+    struct in_addr address;
+    return inet_pton(AF_INET, host.UTF8String ?: "", &address) == 1 &&
+        (ntohl(address.s_addr) & 0xffc00000U) == 0x64400000U;
+}
+
+static BOOL LocalVieneuPortInUse(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return YES;
+    struct sockaddr_in addr = {};
+    addr.sin_family = AF_INET; addr.sin_port = htons(8766);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    BOOL inUse = connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0;
+    close(fd);
+    return inUse;
+}
+
 
 @interface BundleSchemeHandler : NSObject <WKURLSchemeHandler>
 @property (nonatomic, copy) NSString *webRoot;
@@ -89,7 +117,24 @@
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
 
-@interface TEnglishAppDelegate : NSObject <NSApplicationDelegate, WKScriptMessageHandler, WKUIDelegate>
+@interface VocabHudContentView : NSVisualEffectView
+@property (nonatomic, copy) void (^hoverChanged)(BOOL);
+@property (nonatomic, strong) NSTrackingArea *hoverTracking;
+@end
+@implementation VocabHudContentView
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.hoverTracking) [self removeTrackingArea:self.hoverTracking];
+    self.hoverTracking = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+        owner:self userInfo:nil];
+    [self addTrackingArea:self.hoverTracking];
+}
+- (void)mouseEntered:(NSEvent *)event { if (self.hoverChanged) self.hoverChanged(YES); }
+- (void)mouseExited:(NSEvent *)event { if (self.hoverChanged) self.hoverChanged(NO); }
+@end
+
+@interface TEnglishAppDelegate : NSObject <NSApplicationDelegate, WKScriptMessageHandler, WKUIDelegate, NSURLSessionTaskDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSVisualEffectView *vibrancy;
 @property (nonatomic, strong) WKWebView *webView;
@@ -100,6 +145,9 @@
 @property (nonatomic, strong) NSTask *localVieneuTask;
 @property (nonatomic, strong) VocabHudPanel *vocabHudPanel;
 @property (nonatomic, strong) NSTimer *vocabHudTimer;
+@property (nonatomic, assign) NSTimeInterval vocabHudRemaining;
+@property (nonatomic, strong) NSTextField *hudMeaningField;
+@property (nonatomic, strong) NSTextField *hudExampleField;
 @property (nonatomic, copy) NSString *activeHudCardId;
 @property (nonatomic, assign) BOOL lightMode;
 @property (nonatomic, copy) NSString *glassMode;
@@ -239,6 +287,18 @@
     }];
 }
 
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+    completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    completionHandler(IsAllowedNativeURL(request.URL) ? request : nil);
+}
+
+- (void)updateStatusSummary:(NSString *)summary {
+    if ([summary isKindOfClass:[NSString class]] && self.statusItem.button) {
+        self.statusItem.button.toolTip = [NSString stringWithFormat:@"T-English — %@", summary];
+    }
+}
+
 // Universal native HTTP proxy (eliminates WKWebView CORS / PNA issues for VieNeu 8765/8766 & Ollama 11434)
 - (void)handleNativeHttpRequest:(NSDictionary *)dict eventName:(NSString *)eventName fromWebView:(WKWebView *)sourceWebView {
     NSString *requestId = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
@@ -248,16 +308,15 @@
     NSString *bodyStr = [dict[@"body"] isKindOfClass:[NSString class]] ? dict[@"body"] : nil;
     NSDictionary *extraHeaders = [dict[@"headers"] isKindOfClass:[NSDictionary class]] ? dict[@"headers"] : nil;
     NSNumber *timeoutMsNum = [dict[@"timeoutMs"] isKindOfClass:[NSNumber class]] ? dict[@"timeoutMs"] : nil;
-    NSTimeInterval timeoutSec = timeoutMsNum ? MAX(3.0, MIN(60.0, [timeoutMsNum doubleValue] / 1000.0)) : 25.0;
+    NSTimeInterval timeoutSec = timeoutMsNum ? MAX(0.1, MIN(60.0, [timeoutMsNum doubleValue] / 1000.0)) : 25.0;
 
     NSURL *url = [NSURL URLWithString:urlString];
-    NSString *scheme = url.scheme.lowercaseString;
-    if (!url || (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"])) {
+    if (!IsAllowedNativeURL(url)) {
         [self dispatchEventName:eventName payload:@{
             @"requestId": requestId,
             @"ok": @NO,
             @"status": @0,
-            @"error": @"Invalid HTTP URL scheme"
+            @"error": @"HTTP URL host is not allowed"
         } toWebView:sourceWebView];
         return;
     }
@@ -285,7 +344,8 @@
         req.HTTPBody = [bodyStr dataUsingEncoding:NSUTF8StringEncoding];
     }
 
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:self delegateQueue:nil];
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:req
         completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
             if (error || !response) {
                 [self dispatchEventName:eventName payload:@{
@@ -300,7 +360,8 @@
             NSInteger status = httpResp.statusCode;
             BOOL ok = (status >= 200 && status < 300);
             NSString *contentType = httpResp.MIMEType ?: @"application/octet-stream";
-            NSString *sampleRateHeader = httpResp.allHeaderFields[@"X-Sample-Rate"] ?: httpResp.allHeaderFields[@"x-sample-rate"];
+            NSString *sampleRateHeader = [httpResp valueForHTTPHeaderField:@"X-Sample-Rate"];
+            NSString *ignoredHeader = [httpResp valueForHTTPHeaderField:@"X-VieNeu-Ignored"] ?: @"";
             NSInteger sampleRate = sampleRateHeader ? [sampleRateHeader integerValue] : 48000;
             NSString *b64 = data ? [data base64EncodedStringWithOptions:0] : @"";
 
@@ -309,20 +370,21 @@
                 @"ok": @(ok),
                 @"status": @(status),
                 @"contentType": contentType,
+                @"vieneuIgnored": ignoredHeader,
                 @"sampleRate": @(sampleRate > 0 ? sampleRate : 48000),
                 @"bodyBase64": b64
             } toWebView:sourceWebView];
         }];
     [task resume];
+    [session finishTasksAndInvalidate];
 }
 
 // 1-Click Local Direct VieNeu-TTS v3 Turbo Engine Launcher (port 8766, 48kHz ONNX int8, 108 voices)
 - (void)handleStartLocalVieneu:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
     NSString *requestId = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
-    NSNumber *portNum = [dict[@"port"] isKindOfClass:[NSNumber class]] ? dict[@"port"] : @(8766);
-    NSInteger port = [portNum integerValue] > 1024 ? [portNum integerValue] : 8766;
+    NSInteger port = 8766;
 
-    if (self.localVieneuTask && self.localVieneuTask.isRunning) {
+    if ((self.localVieneuTask && self.localVieneuTask.isRunning) || LocalVieneuPortInUse()) {
         [self dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
             @"requestId": requestId,
             @"ok": @YES,
@@ -409,6 +471,14 @@
     }
 }
 
+- (void)handleCheckLocalVieneuStatus:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
+    BOOL running = LocalVieneuPortInUse();
+    [self dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
+        @"requestId": dict[@"requestId"] ?: @"", @"ok": @YES, @"running": @(running), @"port": @8766,
+        @"message": running ? @"Cổng VieNeu Direct 8766 đang hoạt động." : @"Cổng VieNeu Direct 8766 chưa mở."
+    } toWebView:sourceWebView];
+}
+
 - (void)handleStopLocalVieneu:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
     NSString *requestId = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
     if (self.localVieneuTask && self.localVieneuTask.isRunning) {
@@ -430,6 +500,30 @@
     if (self.vocabHudPanel) {
         [self.vocabHudPanel orderOut:nil];
     }
+}
+
+- (void)hudHoverChanged:(BOOL)hovering {
+    if (hovering) {
+        if (self.vocabHudTimer) self.vocabHudRemaining = MAX(0.1, self.vocabHudTimer.fireDate.timeIntervalSinceNow);
+        [self.vocabHudTimer invalidate];
+        self.vocabHudTimer = nil;
+    } else if (self.vocabHudPanel.isVisible && !self.vocabHudTimer) {
+        self.vocabHudTimer = [NSTimer scheduledTimerWithTimeInterval:MAX(0.1, self.vocabHudRemaining)
+            target:self selector:@selector(dismissVocabHud) userInfo:nil repeats:NO];
+    }
+}
+
+- (void)hudRevealClicked:(NSButton *)sender {
+    self.hudMeaningField.hidden = NO;
+    self.hudExampleField.hidden = NO;
+    sender.hidden = YES;
+}
+
+- (void)hudSnoozeClicked:(id)sender {
+    NSString *cid = self.activeHudCardId;
+    [self dismissVocabHud];
+    if (cid) [self dispatchEventName:@"tenglish-vocab-hud-action"
+        payload:@{@"type": @"snooze", @"cardId": cid} toWebView:self.webView];
 }
 
 - (void)hudSpeakClicked:(id)sender {
@@ -489,7 +583,7 @@
     NSScreen *screen = [NSScreen mainScreen];
     NSRect visible = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
     CGFloat w = 368.0;
-    CGFloat h = 176.0;
+    CGFloat h = 210.0;
     NSRect frame = NSMakeRect(NSMaxX(visible) - w - 18.0, NSMaxY(visible) - h - 18.0, w, h);
 
     VocabHudPanel *panel = [[VocabHudPanel alloc] initWithContentRect:frame
@@ -503,7 +597,9 @@
     panel.hasShadow = YES;
     panel.appearance = [NSAppearance appearanceNamed:(self.lightMode ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua)];
 
-    NSVisualEffectView *bg = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+    VocabHudContentView *bg = [[VocabHudContentView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+    __weak TEnglishAppDelegate *weakSelf = self;
+    bg.hoverChanged = ^(BOOL hovering) { [weakSelf hudHoverChanged:hovering]; };
     bg.material = self.lightMode ? NSVisualEffectMaterialPopover : NSVisualEffectMaterialHUDWindow;
     bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     bg.state = NSVisualEffectStateActive;
@@ -550,12 +646,26 @@
 
     // Example
     NSTextField *exField = [NSTextField wrappingLabelWithString:example];
-    exField.frame = NSMakeRect(16, 46, w - 32, 28);
+    exField.frame = NSMakeRect(16, 72, w - 32, 28);
     exField.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
     exField.textColor = [NSColor secondaryLabelColor];
     exField.maximumNumberOfLines = 2;
     exField.lineBreakMode = NSLineBreakByTruncatingTail;
     [bg addSubview:exField];
+    self.hudMeaningField = meaningField;
+    self.hudExampleField = exField;
+    BOOL hideMeaning = [dict[@"hideMeaning"] boolValue];
+    meaningField.hidden = hideMeaning;
+    exField.hidden = hideMeaning;
+    NSButton *revealBtn = [NSButton buttonWithTitle:@"Xem nghĩa" target:self action:@selector(hudRevealClicked:)];
+    revealBtn.frame = NSMakeRect(16, h - 106, 108, 28);
+    revealBtn.bezelStyle = NSBezelStyleRounded;
+    revealBtn.hidden = !hideMeaning;
+    [bg addSubview:revealBtn];
+    NSButton *snoozeBtn = [NSButton buttonWithTitle:@"Hoãn 10p" target:self action:@selector(hudSnoozeClicked:)];
+    snoozeBtn.frame = NSMakeRect(16, 41, 100, 28);
+    snoozeBtn.bezelStyle = NSBezelStyleRounded;
+    [bg addSubview:snoozeBtn];
 
     // Action Buttons
     NSButton *speakBtn = [NSButton buttonWithTitle:@"Nghe" target:self action:@selector(hudSpeakClicked:)];
@@ -583,6 +693,7 @@
     self.vocabHudPanel = panel;
     [panel orderFrontRegardless];
 
+    self.vocabHudRemaining = 18.0;
     self.vocabHudTimer = [NSTimer scheduledTimerWithTimeInterval:18.0
                                                           target:self
                                                         selector:@selector(dismissVocabHud)
@@ -603,6 +714,11 @@
 
     if ([action isEqualToString:@"nativeHttpRequest"]) {
         [self handleNativeHttpRequest:dict eventName:@"tenglish-http-response" fromWebView:message.webView];
+        return;
+    }
+
+    if ([action isEqualToString:@"checkLocalVieneuStatus"]) {
+        [self handleCheckLocalVieneuStatus:dict fromWebView:message.webView];
         return;
     }
 
@@ -643,19 +759,21 @@
     NSString *summary = dict[@"statusSummary"];
     NSNumber *reduceNum = dict[@"reduceTransparency"];
 
+    BOOL appearanceChanged = NO;
     if ([theme isKindOfClass:[NSString class]]) {
+        appearanceChanged |= self.lightMode != [theme isEqualToString:@"light"];
         self.lightMode = [theme isEqualToString:@"light"];
     }
     if ([glass isKindOfClass:[NSString class]]) {
+        appearanceChanged |= ![self.glassMode isEqualToString:glass];
         self.glassMode = glass;
     }
     if ([reduceNum isKindOfClass:[NSNumber class]]) {
+        appearanceChanged |= self.userReduceTransparency != [reduceNum boolValue];
         self.userReduceTransparency = [reduceNum boolValue];
     }
-    if ([summary isKindOfClass:[NSString class]] && self.statusItem.button) {
-        self.statusItem.button.toolTip = [NSString stringWithFormat:@"T-English — %@", summary];
-    }
-    [self applyVibrancyAndAppearance];
+    [self updateStatusSummary:summary];
+    if (appearanceChanged) [self applyVibrancyAndAppearance];
 }
 
 // Lazy-create popoverWebView on first Menu Bar click (saves ~150MB RAM on cold launch)

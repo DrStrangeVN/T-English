@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ROLEPLAY_SCENARIOS, type RoleplayScenario } from '../../data/roleplayScenarios';
 import {
   generateTutorReply,
@@ -6,7 +6,7 @@ import {
   type MemoryLedgerItem,
 } from '../../core/ai/tutorService';
 import type { SavedChatTurn, SavedTutorSession } from '../../core/storage/db';
-import { speakEnglish, speakVietnamese, startSpeechCapture, triggerHaptic } from '../../core/phonetics/speechIO';
+import { speakEnglish, speakVietnamese, startSpeechCapture, triggerHaptic, type SpeechRecognitionSession } from '../../core/phonetics/speechIO';
 import { playSuccessSound } from '../../core/phonetics/soundEffects';
 import { IconCheck, IconMic, IconPlus, IconSend, IconVolume } from '../icons/Icons';
 
@@ -65,6 +65,12 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   const [draft, setDraft] = useState('');
   const [loading, setLoading] = useState(false);
   const [expandedExplainId, setExpandedExplainId] = useState<string | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionSession | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; recognitionRef.current?.stop(); recognitionRef.current = null; };
+  }, []);
   const [listening, setListening] = useState(false);
   const [handsFreeCall, setHandsFreeCall] = useState(false);
   const [ieltsSeconds, setIeltsSeconds] = useState(60);
@@ -98,11 +104,19 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   };
 
   const handleVoiceMic = () => {
-    if (listening) return;
+    if (!mountedRef.current) return;
+    if (recognitionRef.current) {
+      recognitionRef.current.stop();
+      recognitionRef.current = null;
+      setListening(false);
+      return;
+    }
     setListening(true);
-    startSpeechCapture({
-      onInterim: (txt) => setDraft(txt),
+    recognitionRef.current = startSpeechCapture({
+      onInterim: (txt) => { if (mountedRef.current) setDraft(txt); },
       onFinal: (txt) => {
+        if (!mountedRef.current) return;
+        recognitionRef.current = null;
         setListening(false);
         setDraft(txt);
         if (handsFreeCall && txt.trim()) {
@@ -110,10 +124,17 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
         }
       },
       onError: (err) => {
+        if (!mountedRef.current) return;
+        recognitionRef.current = null;
         setListening(false);
         onShowToast(`Voice capture: ${err}`);
       },
+      onEnd: () => {
+        recognitionRef.current = null;
+        if (mountedRef.current) setListening(false);
+      },
     });
+    if (!recognitionRef.current) setListening(false);
   };
 
   const handleSend = async (overrideText?: string) => {
@@ -481,6 +502,7 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
                 background: listening ? 'var(--rose-s)' : 'var(--raised)',
               }}
               onClick={handleVoiceMic}
+              aria-pressed={listening}
               aria-label="Thu âm bằng Micro"
               title="Nói bằng Micro"
             >

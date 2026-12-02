@@ -159,9 +159,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       { short: 'Vocab', name: 'Từ vựng', score: Math.round(metrics.avgRet), tab: 'fsrs' as NavTab, color: 'var(--green)' },
       { short: 'Speak', name: 'Nói AI', score: cefrBase, tab: 'tutor' as NavTab, color: 'var(--cyan)' },
       { short: 'IPA', name: 'Âm IPA', score: metrics.avgPron, tab: 'shadowing' as NavTab, color: 'var(--indigo)' },
-      { short: 'Read', name: 'Đọc báo', score: readerKnownRatio, tab: 'reader' as NavTab, color: 'var(--cyan)' },
-      { short: 'Write', name: 'Viết IELTS', score: curriculumScore, tab: 'writing' as NavTab, color: 'var(--amber)' },
-      { short: 'Listen', name: 'Nghe chép', score: typingScore, tab: 'qwerty' as NavTab, color: 'var(--green)' },
+      { short: 'Read', name: 'Đọc', score: readerKnownRatio, tab: 'reader' as NavTab, color: 'var(--cyan)' },
+      { short: 'Write', name: 'Viết', score: curriculumScore, tab: 'writing' as NavTab, color: 'var(--amber)' },
+      { short: 'Listen', name: 'Nghe', score: typingScore, tab: 'qwerty' as NavTab, color: 'var(--green)' },
     ];
   }, [stats, metrics]);
 
@@ -291,7 +291,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div className="hero-actions">
             <button type="button" className="pb" style={{ height: 35, padding: '0 14px' }} onClick={() => onNavigate('fsrs')}>
               <IconPlay size={13} />
               <span>Ôn nhanh FSRS</span>
@@ -466,7 +466,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <svg width="164" height="156" viewBox="0 0 184 176" style={{ flexShrink: 0 }} aria-label="Biểu đồ Radar 6 kỹ năng">
+            <svg width="138" height="134" viewBox="0 0 184 176" style={{ flexShrink: 0 }} aria-label="Biểu đồ Radar 6 kỹ năng">
               {[0.35, 0.68, 1].map((scale) => {
                 const pts = Array.from({ length: 6 }, (_, i) => {
                   const a = (Math.PI * 2 * i) / 6 - Math.PI / 2;
@@ -527,7 +527,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     gap: 6,
                   }}
                 >
-                  <span style={{ color: 'var(--muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  <span style={{ color: 'var(--muted)', whiteSpace: 'nowrap' }}>
                     {sk.name}
                   </span>
                   <b style={{ color: sk.color }}>{sk.score}%</b>

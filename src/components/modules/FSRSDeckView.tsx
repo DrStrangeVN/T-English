@@ -904,6 +904,24 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
                   </label>
                 </div>
 
+                <div className="grid2">
+                  {([
+                    ['quietStartHour', 'Giờ bắt đầu im lặng', 0, 23],
+                    ['quietEndHour', 'Giờ kết thúc im lặng', 0, 23],
+                    ['dailyCap', 'Giới hạn thông báo mỗi ngày', 1, 500],
+                  ] as const).map(([key, label, min, max]) => (
+                    <label key={key} style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                      <span style={{ fontSize: 12, color: 'var(--muted)' }}>{label}</span>
+                      <input type="number" className="input-field" aria-label={label}
+                        min={min} max={max} value={vocabNotifications[key]}
+                        onChange={(e) => {
+                          const value = e.currentTarget.valueAsNumber;
+                          if (Number.isFinite(value)) onUpdateVocabNotifications({ [key]: Math.max(min, Math.min(max, Math.trunc(value))) });
+                        }} />
+                    </label>
+                  ))}
+                </div>
+
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: 12, borderRadius: 14, background: 'var(--raised)', border: '1px solid var(--line)' }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
                     <div>

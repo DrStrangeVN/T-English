@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildVocabQuizChoices,
@@ -268,4 +272,241 @@ describe('T-English v3.0 Upgrades: Vocab Notifier, Dual-Voice VieNeu 48kHz, Core
     const task1WithCharts = WRITING_PROMPTS.filter((p) => p.category === 'IELTS Task 1' && p.chart);
     expect(task1WithCharts.length).toBeGreaterThanOrEqual(2);
   });
+});
+
+describe('Snapshot ordering and persistent IndexedDB connection', () => {
+  afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+  it('preserves explicit card deletions in timestamped snapshots and migrates legacy timestamps', () => {
+    const state = createDefaultState();
+    expect(hydrateState({ ...state, updatedAt: 200, cards: [] }).cards).toEqual([]);
+    expect(hydrateState({ ...state, updatedAt: 200, cards: state.cards.slice(0, 1) }).cards).toHaveLength(1);
+    expect(hydrateState({ ...state, updatedAt: undefined }).updatedAt).toBe(0);
+    expect(hydrateState({ ...state, updatedAt: NaN }).updatedAt).toBe(0);
+  });
+
+  it('shares concurrent opens, keeps the database open, handles abort and reopens on version changes', async () => {
+    const { loadStateFromIdb, saveStateToIdb } = await import('../src/core/storage/indexedDbStore');
+    let record: unknown = { updatedAt: 42 };
+    let abort = false;
+    const close = vi.fn();
+    const db = {
+      close, onversionchange: () => {}, onclose: () => {},
+      transaction: vi.fn(() => {
+        const tx = {
+          oncomplete: () => {}, onerror: () => {}, onabort: () => {},
+          objectStore: () => ({
+            get: () => {
+              const req = { result: record, onsuccess: () => {}, onerror: () => {} };
+              queueMicrotask(() => req.onsuccess());
+              return req;
+            },
+            put: (value: unknown) => {
+              record = value;
+              queueMicrotask(() => abort ? tx.onabort() : tx.oncomplete());
+            },
+          }),
+        };
+        return tx;
+      }),
+    };
+    const open = vi.fn(() => {
+      const req = { result: db, onsuccess: () => {}, onerror: () => {} };
+      queueMicrotask(() => req.onsuccess());
+      return req;
+    });
+    vi.stubGlobal('indexedDB', { open });
+    expect(await Promise.all([loadStateFromIdb(), loadStateFromIdb()])).toEqual([{ updatedAt: 42 }, { updatedAt: 42 }]);
+    expect(await saveStateToIdb({ updatedAt: 99 })).toBe(true);
+    expect(await loadStateFromIdb()).toEqual({ updatedAt: 99 });
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(close).not.toHaveBeenCalled();
+    abort = true;
+    expect(await saveStateToIdb({ updatedAt: 100 })).toBe(false);
+    db.onversionchange();
+    expect(close).toHaveBeenCalledOnce();
+    await loadStateFromIdb();
+    expect(open).toHaveBeenCalledTimes(2);
+    db.onclose();
+  });
+});
+
+describe('Direct health readiness polling', () => {
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it('polls every 800ms until ready and stops at 15 seconds', async () => {
+    const { waitForVieneuHealth } = await import('../src/core/phonetics/speechIO');
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 503, headers: { get: () => 'text/plain' }, arrayBuffer: async () => new ArrayBuffer(0) });
+    vi.stubGlobal('fetch', fetchMock);
+    const pending = waitForVieneuHealth('http://127.0.0.1:8766');
+    await vi.advanceTimersByTimeAsync(799);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    fetchMock.mockResolvedValue({ ok: true, status: 200, headers: { get: () => 'application/json' }, arrayBuffer: async () => new TextEncoder().encode('{"status":"ok"}').buffer });
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await pending).ok).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    fetchMock.mockResolvedValue({ ok: false, status: 503, headers: { get: () => 'text/plain' }, arrayBuffer: async () => new ArrayBuffer(0) });
+    fetchMock.mockClear();
+    const timeout = waitForVieneuHealth('http://127.0.0.1:8766');
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect((await timeout).message).toContain('15 giây');
+    expect(fetchMock).toHaveBeenCalledTimes(19);
+  });
+
+  it('cancels polling when the settings screen closes', async () => {
+    const { waitForVieneuHealth } = await import('../src/core/phonetics/speechIO');
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 503, headers: { get: () => '' }, arrayBuffer: async () => new ArrayBuffer(0) }));
+    const controller = new AbortController();
+    const pending = waitForVieneuHealth('http://127.0.0.1:8766', '', controller.signal);
+    await vi.advanceTimersByTimeAsync(0);
+    controller.abort();
+    expect((await pending).ok).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('macOS native host regression harness', () => {
+  it.skipIf(process.platform !== 'darwin')('executes the host allowlist, redirect guard, daemon status, appearance sync and interactive HUD', () => {
+    const folder = mkdtempSync(join(tmpdir(), 'tenglish-native-test-'));
+    const source = join(folder, 'host-tests.mm');
+    const binary = join(folder, 'host-tests');
+    const hostPath = resolve('macos-host/TEnglishApp.mm');
+    writeFileSync(source, `
+#define main TEnglishProductionMain
+#import "${hostPath}"
+#undef main
+@interface TestMessage : NSObject
+@property (nonatomic, strong) NSDictionary *payload;
+@end
+@implementation TestMessage
+- (id)body { return self.payload; }
+- (WKWebView *)webView { return nil; }
+@end
+@interface TestDelegate : TEnglishAppDelegate
+@property (nonatomic) NSInteger appearanceCalls;
+@property (nonatomic, strong) NSDictionary *lastPayload;
+@end
+@implementation TestDelegate
+- (void)applyVibrancyAndAppearance { self.appearanceCalls += 1; }
+- (void)dispatchEventName:(NSString *)name payload:(NSDictionary *)payload toWebView:(WKWebView *)view {
+    if ([NSThread isMainThread]) self.lastPayload = payload;
+    else dispatch_async(dispatch_get_main_queue(), ^{ self.lastPayload = payload; });
+}
+@end
+static void check(BOOL condition, const char *message) {
+    if (!condition) { fprintf(stderr, "%s\\n", message); exit(1); }
+}
+int main() {
+  @autoreleasepool {
+    for (NSString *host in @[@"127.0.0.1", @"localhost", @"[::1]", @"100.64.0.0", @"100.127.255.255", @"api.openai.com", @"generativelanguage.googleapis.com"]) {
+      check(IsAllowedNativeURL([NSURL URLWithString:[@"http://" stringByAppendingString:host]]), "allowlisted host rejected");
+    }
+    for (NSString *url in @[@"https://evil.test", @"https://api.openai.com.evil.test", @"http://100.63.255.255", @"http://100.128.0.0", @"http://192.168.1.1", @"file:///etc/passwd", @"http://user:password@localhost", @"http://127.0.0.2"]) {
+      check(!IsAllowedNativeURL([NSURL URLWithString:url]), "forbidden host accepted");
+    }
+    [NSApplication sharedApplication];
+    TestDelegate *delegate = [TestDelegate new];
+    [delegate handleNativeHttpRequest:@{@"requestId": @"blocked", @"url": @"https://evil.test"} eventName:@"test" fromWebView:nil];
+    check(![delegate.lastPayload[@"ok"] boolValue], "native request bypassed allowlist");
+    __block BOOL redirectBlocked = NO;
+    [delegate URLSession:nil task:nil willPerformHTTPRedirection:nil newRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"https://evil.test"]] completionHandler:^(NSURLRequest *request) { redirectBlocked = request == nil; }];
+    check(redirectBlocked, "redirect bypassed allowlist");
+
+
+    int httpListener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in httpAddr = {}; httpAddr.sin_family = AF_INET;
+    inet_pton(AF_INET, "127.0.0.1", &httpAddr.sin_addr);
+    check(bind(httpListener, (struct sockaddr *)&httpAddr, sizeof(httpAddr)) == 0, "HTTP fixture bind failed");
+    listen(httpListener, 1);
+    socklen_t httpAddrLength = sizeof(httpAddr);
+    getsockname(httpListener, (struct sockaddr *)&httpAddr, &httpAddrLength);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+      int client = accept(httpListener, nullptr, nullptr);
+      if (client >= 0) {
+        char request[4096]; recv(client, request, sizeof(request), 0);
+        const char *reply = "HTTP/1.1 200 OK\\r\\nContent-Type: application/octet-stream\\r\\nX-VieNeu-Ignored: speed\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nAB";
+        send(client, reply, strlen(reply), 0); close(client);
+      }
+      close(httpListener);
+    });
+    delegate.lastPayload = nil;
+    [delegate handleNativeHttpRequest:@{@"requestId": @"header", @"url": [NSString stringWithFormat:@"http://127.0.0.1:%u/speech", ntohs(httpAddr.sin_port)]} eventName:@"test" fromWebView:nil];
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:3];
+    while (!delegate.lastPayload && deadline.timeIntervalSinceNow > 0) {
+      [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+    check([delegate.lastPayload[@"ok"] boolValue] && [delegate.lastPayload[@"vieneuIgnored"] isEqualToString:@"speed"], "native proxy lost X-VieNeu-Ignored");
+
+    delegate.glassMode = @"balanced";
+    TestMessage *message = [TestMessage new];
+    message.payload = @{@"theme": @"dark", @"glass": @"balanced", @"reduceTransparency": @NO, @"statusSummary": @"one"};
+    [delegate userContentController:nil didReceiveScriptMessage:(WKScriptMessage *)message];
+    message.payload = @{@"statusSummary": @"two"};
+    [delegate userContentController:nil didReceiveScriptMessage:(WKScriptMessage *)message];
+    check(delegate.appearanceCalls == 0, "status update reset appearance");
+    message.payload = @{@"theme": @"light"};
+    [delegate userContentController:nil didReceiveScriptMessage:(WKScriptMessage *)message];
+    [delegate userContentController:nil didReceiveScriptMessage:(WKScriptMessage *)message];
+    check(delegate.appearanceCalls == 1, "appearance changes are not deduplicated");
+
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {}; addr.sin_family = AF_INET; addr.sin_port = htons(8766);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    BOOL ownsPort = bind(listener, (struct sockaddr *)&addr, sizeof(addr)) == 0;
+    if (ownsPort) listen(listener, 8);
+    check(LocalVieneuPortInUse(), "occupied port not detected");
+    [delegate handleStartLocalVieneu:@{@"requestId": @"start"} fromWebView:nil];
+    check([delegate.lastPayload[@"running"] boolValue] && !delegate.localVieneuTask, "duplicate daemon spawned");
+    message.payload = @{@"action": @"checkLocalVieneuStatus", @"requestId": @"status"};
+    [delegate userContentController:nil didReceiveScriptMessage:(WKScriptMessage *)message];
+    check([delegate.lastPayload[@"running"] boolValue], "daemon status action failed");
+    close(listener);
+
+    [delegate showNativeVocabHud:@{@"cardId": @"card-test", @"word": @"test", @"meaningVi": @"nghĩa", @"hideMeaning": @YES}];
+    check(delegate.hudMeaningField.hidden && delegate.hudExampleField.hidden, "quiz leaked meaning");
+    NSButton *reveal = nil; NSButton *snooze = nil;
+    for (NSView *view in delegate.vocabHudPanel.contentView.subviews) {
+      if ([view isKindOfClass:[NSButton class]]) {
+        NSButton *button = (NSButton *)view;
+        if ([button.title isEqualToString:@"Xem nghĩa"]) reveal = button;
+        if ([button.title isEqualToString:@"Hoãn 10p"]) snooze = button;
+      }
+    }
+    check(reveal && snooze, "HUD actions missing");
+    [reveal performClick:nil];
+    check(!delegate.hudMeaningField.hidden && reveal.hidden, "reveal failed");
+    delegate.vocabHudTimer.fireDate = [NSDate dateWithTimeIntervalSinceNow:5];
+    VocabHudContentView *content = (VocabHudContentView *)delegate.vocabHudPanel.contentView;
+    [content updateTrackingAreas];
+    check(content.hoverTracking != nil, "hover tracking area missing");
+    [content mouseEntered:nil];
+    check(!delegate.vocabHudTimer && delegate.vocabHudRemaining > 4 && delegate.vocabHudRemaining <= 5, "hover did not pause timer");
+    [content mouseExited:nil];
+    check(delegate.vocabHudTimer && delegate.vocabHudTimer.fireDate.timeIntervalSinceNow <= 5, "timer did not resume remaining lifetime");
+    [snooze performClick:nil];
+    check([delegate.lastPayload[@"type"] isEqualToString:@"snooze"] && [delegate.lastPayload[@"cardId"] isEqualToString:@"card-test"], "snooze did not preserve card id");
+    check(!delegate.vocabHudPanel.isVisible, "snooze did not hide HUD");
+    [delegate showNativeVocabHud:@{@"hideMeaning": @NO}];
+    check(!delegate.hudMeaningField.hidden, "flash meaning hidden");
+    [delegate dismissVocabHud];
+    puts("native host regression harness passed");
+  }
+  return 0;
+}
+`);
+    try {
+      execFileSync('clang++', ['-std=c++17', '-ObjC++', '-fobjc-arc', '-Wno-nonnull', '-framework', 'Cocoa', '-framework', 'WebKit', source, '-o', binary], { timeout: 20_000 });
+      try {
+        expect(execFileSync(binary, { encoding: 'utf8', timeout: 15_000 })).toContain('native host regression harness passed');
+      } catch (error) {
+        const failure = error as { status?: number; signal?: string; stderr?: string };
+        throw new Error(`Native harness status=${failure.status}, signal=${failure.signal}, stderr=${failure.stderr}`);
+      }
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  }, 40_000);
 });

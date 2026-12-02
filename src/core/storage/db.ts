@@ -99,6 +99,7 @@ export interface StudyStats {
 }
 
 export interface TEnglishState {
+  updatedAt: number;
   cards: FsrsCard[];
   settings: AppSettings;
   stats: StudyStats;
@@ -231,6 +232,7 @@ export const DEFAULT_VOCAB_NOTIFICATION_CONFIG: VocabNotificationConfig = {
 export function createDefaultState(): TEnglishState {
   const seededLog = buildSeededActivityLog(14);
   return {
+    updatedAt: 0,
     cards: INITIAL_FSRS_CARDS,
     settings: {
       theme: 'dark',
@@ -335,8 +337,8 @@ export function hydrateState(parsed: Partial<TEnglishState>): TEnglishState {
         : fallback.stats.dailyActivityLog;
 
   // Merge new built-in cards seamlessly if upgrading from older version with fewer cards
-  let mergedCards = Array.isArray(parsed.cards) && parsed.cards.length > 0 ? parsed.cards : fallback.cards;
-  if (Array.isArray(parsed.cards) && parsed.cards.length > 0 && parsed.cards.length < 35) {
+  let mergedCards = Array.isArray(parsed.cards) && (parsed.cards.length > 0 || (parsed.updatedAt ?? 0) > 0) ? parsed.cards : fallback.cards;
+  if (!parsed.updatedAt && Array.isArray(parsed.cards) && parsed.cards.length > 0 && parsed.cards.length < 35) {
     const existingWords = new Set(parsed.cards.map((c) => c.word.toLowerCase()));
     const extras = INITIAL_FSRS_CARDS.filter((c) => !existingWords.has(c.word.toLowerCase()));
     if (extras.length > 0) {
@@ -351,6 +353,7 @@ export function hydrateState(parsed: Partial<TEnglishState>): TEnglishState {
   const realStreak = computeRealStreakDays(activityLog);
 
   return {
+    updatedAt: Number.isFinite(parsed.updatedAt) ? Math.max(0, parsed.updatedAt!) : 0,
     cards: mergedCards,
     settings: {
       ...fallback.settings,
@@ -412,14 +415,15 @@ export function loadState(): TEnglishState {
 }
 
 export function saveState(state: TEnglishState): void {
+  const snapshot = { ...state, updatedAt: state.updatedAt || Date.now() };
   if (typeof window !== 'undefined' && window.localStorage) {
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
     } catch {
       // If localStorage hits 5MB quota, IndexedDB below still stores the full state safely
     }
   }
-  void saveStateToIdb(state);
+  void saveStateToIdb(snapshot);
 }
 
 export function exportStateBackup(state: TEnglishState, includeSecrets = false): string {

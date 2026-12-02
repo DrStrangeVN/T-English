@@ -7,23 +7,33 @@ const DB_NAME = 't-english-v3-idb';
 const STORE_NAME = 'state_snapshots';
 const STATE_RECORD_KEY = 'primary';
 
+let connection: Promise<IDBDatabase | null> | null = null;
+
 function openDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve) => {
+  if (connection) return connection;
+  connection = new Promise((resolve) => {
     try {
       const req = indexedDB.open(DB_NAME, 1);
       req.onupgradeneeded = () => {
-        const db = req.result;
-        if (!db.objectStoreNames.contains(STORE_NAME)) {
-          db.createObjectStore(STORE_NAME);
+        if (!req.result.objectStoreNames.contains(STORE_NAME)) {
+          req.result.createObjectStore(STORE_NAME);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onversionchange = () => { db.close(); connection = null; };
+        db.onclose = () => { connection = null; };
+        resolve(db);
+      };
+      req.onerror = () => { connection = null; resolve(null); };
     } catch {
       resolve(null);
     }
   });
+  // A failed open can be retried on the next request.
+  void connection.then((db) => { if (!db) connection = null; });
+  return connection;
 }
 
 export async function saveStateToIdb<T>(state: T): Promise<boolean> {
@@ -34,15 +44,12 @@ export async function saveStateToIdb<T>(state: T): Promise<boolean> {
       const tx = db.transaction(STORE_NAME, 'readwrite');
       tx.objectStore(STORE_NAME).put(state, STATE_RECORD_KEY);
       tx.oncomplete = () => {
-        db.close();
         resolve(true);
       };
-      tx.onerror = () => {
-        db.close();
+      tx.onabort = tx.onerror = () => {
         resolve(false);
       };
     } catch {
-      db.close();
       resolve(false);
     }
   });
@@ -56,15 +63,12 @@ export async function loadStateFromIdb<T>(): Promise<T | null> {
       const tx = db.transaction(STORE_NAME, 'readonly');
       const req = tx.objectStore(STORE_NAME).get(STATE_RECORD_KEY);
       req.onsuccess = () => {
-        db.close();
         resolve((req.result as T | undefined) ?? null);
       };
-      req.onerror = () => {
-        db.close();
+      tx.onabort = req.onerror = () => {
         resolve(null);
       };
     } catch {
-      db.close();
       resolve(null);
     }
   });

@@ -153,7 +153,15 @@ const TAB_META: Record<
 };
 
 export const App: React.FC = () => {
-  const [state, setState] = useState<TEnglishState>(() => loadState());
+  const [state, setSnapshot] = useState<TEnglishState>(() => loadState());
+  const [hydrated, setHydrated] = useState(false);
+  const hydratedRef = useRef(false);
+  const setState = useCallback((action: React.SetStateAction<TEnglishState>) => {
+    setSnapshot((prev) => {
+      const next = typeof action === 'function' ? action(prev) : action;
+      return { ...next, updatedAt: Math.max(Date.now(), prev.updatedAt + 1) };
+    });
+  }, []);
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
@@ -171,9 +179,10 @@ export const App: React.FC = () => {
   const [activeNotifCard, setActiveNotifCard] = useState<FsrsCard | null>(null);
   const [lastRatedSnapshot, setLastRatedSnapshot] = useState<FsrsCard | null>(null);
 
-  const syncSourceRef = useRef<'local' | 'external'>('local');
   const saveTimerRef = useRef<number | null>(null);
-  const lastNotifyAtRef = useRef<number>(Date.now());
+  const lastNotifyAtRef = useRef<number>(state.notificationHistory[0]?.notifiedAt ?? Date.now());
+  const snoozeUntilRef = useRef(0);
+  const snoozedCardIdRef = useRef<string | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
 
@@ -195,32 +204,26 @@ export const App: React.FC = () => {
   // Subscribe to global TTS playback runtime state
   useEffect(() => subscribeSpeechState(setSpeechRuntime), []);
 
-  // Hydrate larger snapshots from IndexedDB on initial mount if available
+  // Never persist the synchronous fallback before the durable snapshot is loaded.
   useEffect(() => {
     let mounted = true;
     void loadStateFromIdb<Partial<TEnglishState>>().then((idbState) => {
-      if (!mounted || !idbState || !Array.isArray(idbState.cards)) return;
-      // Only adopt IDB state if it has strictly more cards/history/articles than localStorage
-      const cur = stateRef.current;
-      const idbRicher =
-        idbState.cards.length > cur.cards.length ||
-        (idbState.customArticles?.length ?? 0) > cur.customArticles.length;
-      if (idbRicher) {
-        syncSourceRef.current = 'external';
-        setState(hydrateState(idbState));
-      }
+      if (!mounted) return;
+      setSnapshot((cur) => {
+        const next = idbState && Array.isArray(idbState.cards) && (idbState.updatedAt ?? 0) > cur.updatedAt
+          ? hydrateState(idbState) : cur;
+        lastNotifyAtRef.current = next.notificationHistory[0]?.notifiedAt ?? lastNotifyAtRef.current;
+        return next.updatedAt > 0 ? next : { ...next, updatedAt: Date.now() };
+      });
+      hydratedRef.current = true;
+      setHydrated(true);
     });
-    return () => {
-      mounted = false;
-    };
+    return () => { mounted = false; hydratedRef.current = false; };
   }, []);
 
   // Debounced persistence (350ms) prevents keystroke lag while keeping IndexedDB + localStorage synced
   useEffect(() => {
-    if (syncSourceRef.current === 'external') {
-      syncSourceRef.current = 'local';
-      return;
-    }
+    if (!hydrated) return;
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
       saveState(state);
@@ -229,19 +232,23 @@ export const App: React.FC = () => {
     return () => {
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     };
-  }, [state]);
+  }, [state, hydrated]);
 
   // Ensure immediate flush on unload
   useEffect(() => {
-    const flush = () => saveState(stateRef.current);
+    const flush = () => { if (hydratedRef.current) saveState(stateRef.current); };
     window.addEventListener('beforeunload', flush);
     return () => window.removeEventListener('beforeunload', flush);
   }, []);
 
   useEffect(() => {
     const handleExternalSync = () => {
-      syncSourceRef.current = 'external';
-      setState(loadState());
+      const incoming = loadState();
+      setSnapshot((cur) => {
+        if (incoming.updatedAt <= cur.updatedAt) return cur;
+        lastNotifyAtRef.current = incoming.notificationHistory[0]?.notifiedAt ?? lastNotifyAtRef.current;
+        return incoming;
+      });
     };
     const onStorage = (e: StorageEvent) => {
       if (e.key === null || e.key === STORAGE_KEY) {
@@ -352,7 +359,7 @@ export const App: React.FC = () => {
 
   // Trigger a Smart Vocabulary Notification (In-App Floating Card + Optional Native macOS Desktop HUD)
   const triggerVocabNotification = useCallback(
-    (manual = false) => {
+    (manual = false, cardId?: string) => {
       const cur = stateRef.current;
       const cfg = cur.settings.vocabNotifications;
       const now = Date.now();
@@ -362,7 +369,7 @@ export const App: React.FC = () => {
         if (countNotificationsToday(cur.notificationHistory, now) >= cfg.dailyCap) return;
       }
 
-      const card = pickNextNotificationCard(cur.cards, cfg, cur.notificationHistory, now);
+      const card = cardId ? cur.cards.find((c) => c.id === cardId) : pickNextNotificationCard(cur.cards, cfg, cur.notificationHistory, now);
       if (!card) {
         if (manual) showToast('Kho thẻ đang trống — hãy thêm thẻ từ vựng mới.');
         return;
@@ -394,6 +401,7 @@ export const App: React.FC = () => {
           meaningVi: card.meaningVi,
           example: card.clozeSentence.replace(/\{\{|\}\}/g, ''),
           cefr: card.cefr,
+          hideMeaning: cfg.style === 'quiz',
         });
       }
 
@@ -404,19 +412,35 @@ export const App: React.FC = () => {
     [showToast]
   );
 
-  // Background Vocabulary Notification Scheduler (checks every 30s)
+  const snoozeCard = useCallback((cardId: string) => {
+    snoozedCardIdRef.current = cardId;
+    snoozeUntilRef.current = Date.now() + 10 * 60_000;
+    setActiveNotifCard(null);
+    showToast('Sẽ nhắc lại từ vựng sau 10 phút');
+  }, [showToast]);
+
+  // The snooze deadline takes precedence over the regular notification interval.
   useEffect(() => {
-    if (isMenuBarUrlMode) return;
+    if (isMenuBarUrlMode || !hydrated) return;
     const id = window.setInterval(() => {
+      if (snoozedCardIdRef.current) {
+        if (Date.now() >= snoozeUntilRef.current) {
+          const cardId = snoozedCardIdRef.current;
+          snoozedCardIdRef.current = null;
+          snoozeUntilRef.current = 0;
+          triggerVocabNotification(true, cardId);
+        }
+        return;
+      }
       const cfg = stateRef.current.settings.vocabNotifications;
       if (!cfg.enabled) return;
       const intervalMs = Math.max(1, cfg.intervalMinutes) * 60_000;
       if (Date.now() - lastNotifyAtRef.current >= intervalMs) {
         triggerVocabNotification(false);
       }
-    }, 30_000);
+    }, 1000);
     return () => window.clearInterval(id);
-  }, [isMenuBarUrlMode, triggerVocabNotification]);
+  }, [isMenuBarUrlMode, hydrated, triggerVocabNotification]);
 
   // Listen for actions clicked inside the Native macOS Floating Glass Vocab HUD
   useEffect(() => {
@@ -434,13 +458,15 @@ export const App: React.FC = () => {
       } else if (detail.type === 'open') {
         setActiveNotifCard(null);
         setActiveTab('fsrs');
+      } else if (detail.type === 'snooze' && card) {
+        snoozeCard(card.id);
       } else if (detail.type === 'dismiss') {
         setActiveNotifCard(null);
       }
     };
     window.addEventListener('tenglish-vocab-hud-action', onHudAction);
     return () => window.removeEventListener('tenglish-vocab-hud-action', onHudAction);
-  }, [handleRateCard, showToast]);
+  }, [handleRateCard, showToast, snoozeCard]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1188,12 +1214,7 @@ export const App: React.FC = () => {
                 : `Đã xếp "${activeNotifCard.word}" vào hàng đợi ôn lại sớm`
             );
           }}
-          onSnooze={() => {
-            lastNotifyAtRef.current =
-              Date.now() - Math.max(0, state.settings.vocabNotifications.intervalMinutes - 10) * 60_000;
-            setActiveNotifCard(null);
-            showToast('Sẽ nhắc lại từ vựng sau 10 phút');
-          }}
+          onSnooze={() => snoozeCard(activeNotifCard.id)}
           onDismiss={() => {
             const cid = activeNotifCard.id;
             setState((prev) => ({

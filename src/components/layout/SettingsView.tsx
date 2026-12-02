@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   exportStateBackup,
   importStateBackup,
@@ -14,6 +14,7 @@ import type { FsrsCard } from '../../core/fsrs/fsrsEngine';
 import { exportCardsToAnkiCsv } from '../../core/fsrs/fsrsEngine';
 import {
   checkVieneuHealth,
+  waitForVieneuHealth,
   clearSpeechCache,
   exportTextFile,
   fetchVieneuVoices,
@@ -51,6 +52,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onCleanStart,
   onResetAll,
 }) => {
+  const launchAbortRef = useRef<AbortController | null>(null);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  useEffect(() => () => launchAbortRef.current?.abort(), []);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [vieneuStatus, setVieneuStatus] = useState<{
     state: 'idle' | 'checking' | 'ok' | 'error';
@@ -65,7 +70,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const updateTts = (patch: Partial<AppSettings['ttsConfig']>) => {
     clearSpeechCache();
     onUpdateSettings({
-      ttsConfig: { ...settings.ttsConfig, ...patch },
+      ttsConfig: { ...settingsRef.current.ttsConfig, ...patch },
     });
   };
 
@@ -80,10 +85,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     );
   }, [vieneuVoices, voiceFilter]);
 
-  const handleCheckVieneu = async (overrideUrl?: string) => {
+  const handleCheckVieneu = async (overrideUrl?: string, readyHealth?: Awaited<ReturnType<typeof checkVieneuHealth>>) => {
     const targetUrl = overrideUrl ?? settings.ttsConfig.vieneuUrl;
     setVieneuStatus({ state: 'checking', message: 'Đang kết nối VieNeu Local Engine...' });
-    const health = await checkVieneuHealth(targetUrl, settings.ttsConfig.vieneuToken);
+    const health = readyHealth ?? await checkVieneuHealth(targetUrl, settings.ttsConfig.vieneuToken);
     if (!health.ok) {
       setVieneuStatus({ state: 'error', message: health.message });
       onShowToast(health.message);
@@ -108,22 +113,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   const handleLaunchDirectVieneu = async () => {
+    if (launchingDirect) return;
+    launchAbortRef.current?.abort();
+    const controller = new AbortController();
+    launchAbortRef.current = controller;
     setLaunchingDirect(true);
     const directUrl = 'http://127.0.0.1:8766';
     updateTts({ vieneuUrl: directUrl, engine: 'hybrid', vieneuMode: 'direct' });
     const res = await startLocalVieneuDaemon(8766);
+    if (controller.signal.aborted) return;
     onShowToast(res.message);
     setVieneuStatus({ state: res.ok ? 'checking' : 'error', message: res.message });
     if (res.ok) {
-      window.setTimeout(() => {
-        void handleCheckVieneu(directUrl).finally(() => setLaunchingDirect(false));
-      }, 3600);
-    } else {
-      setLaunchingDirect(false);
+      const health = await waitForVieneuHealth(directUrl, settings.ttsConfig.vieneuToken, controller.signal);
+      if (controller.signal.aborted) return;
+      if (health.ok) await handleCheckVieneu(directUrl, health);
+      else {
+        setVieneuStatus({ state: 'error', message: health.message });
+        onShowToast(health.message);
+      }
     }
+    setLaunchingDirect(false);
   };
 
   const handleStopDirectVieneu = async () => {
+    launchAbortRef.current?.abort();
+    setLaunchingDirect(false);
     const res = await stopLocalVieneuDaemon();
     setVieneuStatus({ state: 'idle', message: res.message });
     onShowToast(res.message);

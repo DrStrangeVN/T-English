@@ -37,6 +37,9 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
   const [isRecording, setIsRecording] = useState(false);
   const [spokenText, setSpokenText] = useState('');
   const [micNote, setMicNote] = useState('');
+  const [recordingNote, setRecordingNote] = useState('');
+  const mountedRef = useRef(true);
+  const recordedUrlRef = useRef<string | null>(null);
   const [recordedAudioUrl, setRecordedAudioUrl] = useState<string | null>(null);
   const [inspectedPhoneme, setInspectedPhoneme] = useState('θ');
   const [result, setResult] = useState<SentencePronunciationResult>(() =>
@@ -108,10 +111,19 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
   };
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       stopSpeaking();
       if (loopTimerRef.current) window.clearTimeout(loopTimerRef.current);
       if (pitchTimerRef.current) window.clearInterval(pitchTimerRef.current);
+      const recorder = mediaRecorderRef.current;
+      if (recorder) {
+        recorder.onstop = null;
+        recorder.ondataavailable = null;
+        if (recorder.state !== 'inactive') recorder.stop();
+      }
+      if (recordedUrlRef.current) URL.revokeObjectURL(recordedUrlRef.current);
       recSessionRef.current?.stop();
       streamRef.current?.getTracks().forEach((t) => t.stop());
       audioCtxRef.current?.close().catch(() => undefined);
@@ -141,8 +153,7 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
 
     const textToScore = (finalTranscript || spokenText).trim();
     if (!textToScore) {
-      setMicNote('Chưa nhận diện được giọng nói — hãy nói gần micro hơn hoặc nhập câu đọc thử vào ô bên dưới để chấm điểm.');
-      onShowToast('Không có dữ liệu giọng nói để chấm điểm');
+      setMicNote((note) => note || 'Chưa có bản chép lời — nhập câu đọc thử để chấm IPA.');
       return;
     }
 
@@ -175,6 +186,7 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
     }
 
     setMicNote('');
+    setRecordingNote('');
     setSpokenText('');
     pitchSamplesRef.current = [];
     setIsRecording(true);
@@ -182,22 +194,30 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
     try {
       if (navigator.mediaDevices?.getUserMedia) {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (!mountedRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
         streamRef.current = stream;
         if (typeof MediaRecorder !== 'undefined') {
           try {
             recordedChunksRef.current = [];
-            const mr = new MediaRecorder(stream);
+            const mimeType = ['audio/mp4', 'audio/webm;codecs=opus'].find(
+              (type) => MediaRecorder.isTypeSupported?.(type)
+            );
+            const mr = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
             mr.ondataavailable = (ev) => {
               if (ev.data && ev.data.size > 0) recordedChunksRef.current.push(ev.data);
             };
             mr.onstop = () => {
               if (recordedChunksRef.current.length > 0 && typeof URL !== 'undefined') {
-                const blob = new Blob(recordedChunksRef.current, { type: mr.mimeType || 'audio/webm' });
+                const blob = new Blob(recordedChunksRef.current, { type: mr.mimeType || recordedChunksRef.current[0]?.type || '' });
                 const nextUrl = URL.createObjectURL(blob);
-                setRecordedAudioUrl((prevUrl) => {
-                  if (prevUrl) URL.revokeObjectURL(prevUrl);
-                  return nextUrl;
-                });
+                if (!mountedRef.current) { URL.revokeObjectURL(nextUrl); return; }
+                if (recordedUrlRef.current) URL.revokeObjectURL(recordedUrlRef.current);
+                recordedUrlRef.current = nextUrl;
+                setRecordedAudioUrl(nextUrl);
+                setRecordingNote('Đã lưu bản ghi Voice Mirror A/B — sẵn sàng nghe lại.');
               }
             };
             mr.start();
@@ -231,13 +251,14 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
     }
 
     const session = startSpeechCapture({
-      onInterim: (txt) => setSpokenText(txt),
+      onInterim: (txt) => { if (mountedRef.current) setSpokenText(txt); },
       onFinal: (txt) => {
+        if (!mountedRef.current) return;
         setSpokenText(txt);
         stopRecordingAndScore(txt);
       },
       onError: (err) => {
-        setMicNote(`Ghi âm giọng nói: ${err}`);
+        if (mountedRef.current) setMicNote(`Nhận diện lời nói: ${err}`);
       },
     });
     recSessionRef.current = session;
@@ -578,6 +599,7 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
                       Chấm điểm
                     </button>
                   </div>
+                  {recordingNote && <div role="status" style={{ fontSize: 11, color: 'var(--green)' }}>{recordingNote}</div>}
                   {micNote && <div style={{ fontSize: 11, color: 'var(--amber)' }}>{micNote}</div>}
                 </div>
               </div>
