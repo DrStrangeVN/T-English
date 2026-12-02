@@ -1,8 +1,31 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect x="3" y="3" width="58" height="58" rx="15" fill="#181D2A" stroke="rgba(255,255,255,0.28)" stroke-width="1.8"/>
-  <path d="M14 19H38M23 19V40M19 40H27" stroke="#F4F7FC" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M35 28H48M35 34H45M35 40H49" stroke="#38BDF8" stroke-width="3.6" stroke-linecap="round"/>
-  <circle cx="46" cy="19" r="2.6" fill="#38BDF8"/>
-  <rect x="13" y="45" width="38" height="10.5" rx="5.25" fill="#1E2536" stroke="#38BDF8" stroke-opacity="0.65" stroke-width="1.2"/>
-  <text x="32" y="52.3" text-anchor="middle" fill="#E0F2FE" font-family="ui-rounded, -apple-system, BlinkMacSystemFont, sans-serif" font-size="6.4" font-weight="700" letter-spacing="1.4">ENGLISH</text>
+<svg viewBox="0 0 128 128" width="128" height="128" xmlns="http://www.w3.org/2000/svg">
+  <style>
+    .bg-top { stop-color: #151923; }
+    .bg-bot { stop-color: #0E1118; }
+    .lens { fill: rgba(255,255,255,0.06); stroke: rgba(255,255,255,0.12); }
+    .glyph { color: #F4F6FA; }
+    @media (prefers-color-scheme: light) {
+      .bg-top { stop-color: #FFFFFF; }
+      .bg-bot { stop-color: #E8ECF3; }
+      .lens { fill: rgba(255,255,255,0.70); stroke: rgba(15,23,42,0.10); }
+      .glyph { color: #111827; }
+    }
+  </style>
+  <defs>
+    <linearGradient id="fbg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" class="bg-top"/>
+      <stop offset="100%" class="bg-bot"/>
+    </linearGradient>
+    <radialGradient id="famb" cx="50%" cy="88%" r="60%">
+      <stop offset="0%" stop-color="#F43F5E" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#F43F5E" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#fbg)"/>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#famb)"/>
+  <rect x="18" y="18" width="92" height="92" rx="21" class="lens" stroke-width="1.4"/>
+  <circle cx="96" cy="30" r="4.8" fill="#F43F5E"/>
+  <g transform="translate(22,22) scale(1.3125)" class="glyph">
+    <path d="M17 20 H47 V39 H30 L22 46 V39 H17 Z" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linejoin="round"/><path d="M26 26 L23 33 H29 M24.2 31 H27.8" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><line x1="34" y1="27" x2="41" y2="27" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/><line x1="34" y1="32" x2="39" y2="32" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/>
+  </g>
 </svg>
