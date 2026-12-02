@@ -165,12 +165,12 @@ static BOOL LocalVieneuPortInUse(void) {
         if (resPath) bundled = [[NSImage alloc] initWithContentsOfFile:resPath];
     }
     if (bundled) {
-        [bundled setSize:NSMakeSize(18, 18)];
+        [bundled setSize:NSMakeSize(20, 20)];
         [bundled setTemplate:YES];
         return bundled;
     }
 
-    NSSize size = NSMakeSize(18, 18);
+    NSSize size = NSMakeSize(20, 20);
     NSImage *img = [[NSImage alloc] initWithSize:size];
     [img lockFocus];
     [[NSColor blackColor] setStroke];
