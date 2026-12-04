@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -9,9 +9,11 @@ import {
   enrichVocabCardWithAI,
   generateTutorReply,
   GRAMMAR_RULES,
+  normalizeConversationMessages,
   parseJsonSafe,
   testAIConnection,
 } from '../src/core/ai/tutorService';
+import { scheduleCard } from '../src/core/fsrs/fsrsEngine';
 import { evaluateWriting, evaluateWritingWithAI } from '../src/core/ai/writingEvaluator';
 import {
   clearSpeechCache,
@@ -22,6 +24,7 @@ import {
 } from '../src/core/phonetics/speechIO';
 import {
   applyStreakFreeze,
+  createCleanStartState,
   createDefaultState,
   DEFAULT_TTS_CONFIG,
   getTodayIsoDate,
@@ -30,7 +33,7 @@ import {
 import { WRITING_PROMPTS } from '../src/data/writingPrompts';
 import { PHRASAL_VERBS_VAULT } from '../src/data/phrasalVerbs';
 // @ts-expect-error ESM JS MCP core module
-import { executeTool, handleMcpRequest, MCP_PROMPTS, MCP_RESOURCES, MCP_TOOLS } from '../mcp-server/mcpCore.mjs';
+import { executeTool, handleMcpRequest, MCP_PROMPTS, MCP_RESOURCES, MCP_TOOLS, readPendingMcpInbox, scheduleFsrsCard } from '../mcp-server/mcpCore.mjs';
 
 describe('T-English v4.0 AI Engine, Lexicon Enrichment, Streak Shield & Prefetch', () => {
   afterEach(() => {
@@ -61,6 +64,44 @@ describe('T-English v4.0 AI Engine, Lexicon Enrichment, Streak Shield & Prefetch
     expect(cond.some((c) => c.role === 'Conditional Clause')).toBe(true);
     expect(cond.some((c) => c.role === 'Passive Voice Structure')).toBe(true);
     expect(cond.some((c) => c.role === 'Infinitive Purpose Clause')).toBe(true);
+
+    // Multi-error + regex-spanning grammar rules highlight ALL error spans accurately
+    expect(res.highlightedIssues.filter((h) => h.isError).length).toBeGreaterThanOrEqual(4);
+    const spanned = analyzeUtteranceLocally('Although latency is low but throughput dropped.');
+    expect(spanned.highlightedIssues.some((h) => h.isError && /although/i.test(h.text))).toBe(true);
+  });
+
+  it('normalizes AI-first roleplay history so Claude and Gemini always receive user-first alternating turns', async () => {
+    const norm = normalizeConversationMessages([
+      { role: 'assistant', content: 'Welcome! Tell me about your architecture.' },
+      { role: 'user', content: 'First message' },
+      { role: 'user', content: 'Follow-up message' },
+    ]);
+    expect(norm.leadingContext).toContain('Welcome! Tell me about your architecture.');
+    expect(norm.messages).toEqual([{ role: 'user', content: 'First message\n\nFollow-up message' }]);
+
+    const claudeFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          content: [{ text: JSON.stringify({ aiText: 'Great answer!', aiTextVi: 'Trả lời hay!', score: 90 }) }],
+        }),
+    });
+    vi.stubGlobal('fetch', claudeFetch);
+
+    const reply = await generateTutorReply({
+      scenarioTitle: 'System Design',
+      scenarioPrompt: 'Staff Engineer',
+      userText: 'We partition by tenant ID.',
+      history: [{ sender: 'ai', text: 'Hi, walk me through your sharding design.' }],
+      memoryLedger: [],
+      config: { provider: 'claude', apiKey: 'sk-ant-test', model: 'claude-3-5-sonnet-latest', ollamaUrl: '' },
+    });
+    expect(reply.source).toBe('live');
+    const sentBody = JSON.parse(String((claudeFetch.mock.calls[0][1] as RequestInit).body));
+    expect(sentBody.messages[0].role).toBe('user');
+    expect(sentBody.system).toContain('walk me through your sharding design');
   });
 
   it('supports Claude and OpenAI-Compatible (agy-forge) providers for Tutor, Writing & Connection Test', async () => {
@@ -199,6 +240,10 @@ describe('T-English v4.0 AI Engine, Lexicon Enrichment, Streak Shield & Prefetch
     expect(shielded.streakDays).toBe(2); // yesterday filled + 2 days ago = 2-day streak restored
     // Calling twice for same missed day is idempotent
     expect(applyStreakFreeze(shielded, now).streakFreezesLeft).toBe(1);
+    // Clean empty profile must NOT burn a freeze to invent a fake streak
+    const cleanStats = createCleanStartState().stats;
+    expect(applyStreakFreeze(cleanStats, now).streakFreezesLeft).toBe(cleanStats.streakFreezesLeft);
+    expect(applyStreakFreeze(cleanStats, now).streakDays).toBe(0);
 
     // Prefetch deduplication
     const wav = pcm16ToWavBytes(new Uint8Array([0, 1, 2, 3]).buffer);
@@ -296,8 +341,8 @@ describe('T-English v4.0 MCP Server (Core + Live Stdio JSON-RPC E2E)', () => {
       expect(imported.imported).toBe(true);
       expect(imported.sentenceCount).toBe(2);
 
-      // Verify inbox queued all commands atomically
-      const inbox = JSON.parse(readFileSync(join(dir, 'mcp-inbox.json'), 'utf8'));
+      // Verify race-free per-command inbox directory queued all commands in exact order
+      const inbox = readPendingMcpInbox(dir);
       expect(inbox.map((c: { type: string }) => c.type)).toEqual([
         'add_flashcard',
         'review_flashcard',
@@ -305,7 +350,49 @@ describe('T-English v4.0 MCP Server (Core + Live Stdio JSON-RPC E2E)', () => {
         'import_article',
       ]);
 
-      // Verify JSON-RPC resource & prompt handlers + error paths
+      // Verify strict input validation (reject invalid ratings, never poison outputs with NaN)
+      expect(() => executeTool('review_flashcard', { word: 'ephemeral', rating: 99 }, { dataDir: dir })).toThrow();
+      expect(() => executeTool('review_flashcard', { word: 'ephemeral', rating: 'invalid' }, { dataDir: dir })).toThrow();
+      expect(() => executeTool('review_flashcard', { word: 'ephemeral', rating: 2.5 }, { dataDir: dir })).toThrow();
+
+      const gradeNaN = executeTool(
+        'grade_ielts_writing',
+        { essay: 'Although technology accelerates learning, consistency matters greatly.', minWords: 'abc' },
+        { dataDir: dir }
+      );
+      expect(Number.isFinite(gradeNaN.overallBand)).toBe(true);
+      const planNaN = executeTool('generate_study_plan', { minutes: 'abc' }, { dataDir: dir });
+      expect(planNaN.blocks.every((b: { minutes: number }) => Number.isFinite(b.minutes) && b.minutes > 0)).toBe(true);
+
+      // Verify same-millisecond unique IDs and review stats update
+      const sameMsA = executeTool('add_flashcard', { word: 'candor', meaningVi: 'sự thẳng thắn' }, { dataDir: dir, now: 9999 });
+      const sameMsB = executeTool('add_flashcard', { word: 'nuance', meaningVi: 'sắc thái' }, { dataDir: dir, now: 9999 });
+      expect(sameMsA.card.id).not.toBe(sameMsB.card.id);
+      const dashAfterReview = executeTool('get_learning_dashboard', {}, { dataDir: dir });
+      expect(dashAfterReview.xpTotal).toBeGreaterThanOrEqual(15);
+
+      // Verify FSRS v5 short-term stability parity with fsrsEngine.ts on same-day learning reviews
+      const learningCard = createDefaultState().cards[0];
+      const nowTs = Date.now();
+      const firstStepTs = scheduleCard({ ...learningCard, state: 'new', lastReview: null }, 1, nowTs);
+      const tsSecond = scheduleCard(firstStepTs, 3, nowTs + 600_000);
+      const mcpSecond = scheduleFsrsCard(firstStepTs, 3, nowTs + 600_000);
+      expect(mcpSecond.stability).toBe(tsSecond.stability);
+      expect(mcpSecond.scheduledDays).toBe(tsSecond.scheduledDays);
+
+      // Verify JSON-RPC resource, template, prompt, version negotiation & generic notification handlers
+      const init2025 = handleMcpRequest(
+        { jsonrpc: '2.0', id: 9, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
+        { dataDir: dir }
+      );
+      expect(init2025.result.protocolVersion).toBe('2025-03-26');
+
+      const templates = handleMcpRequest(
+        { jsonrpc: '2.0', id: 90, method: 'resources/templates/list' },
+        { dataDir: dir }
+      );
+      expect(templates.result.resourceTemplates).toEqual([]);
+
       const resRead = handleMcpRequest(
         { jsonrpc: '2.0', id: 10, method: 'resources/read', params: { uri: 't-english://state/summary' } },
         { dataDir: dir }
@@ -325,6 +412,7 @@ describe('T-English v4.0 MCP Server (Core + Live Stdio JSON-RPC E2E)', () => {
       expect(toolErr.result.isError).toBe(true);
 
       expect(handleMcpRequest({ jsonrpc: '2.0', method: 'notifications/initialized' }, { dataDir: dir })).toBeNull();
+      expect(handleMcpRequest({ jsonrpc: '2.0', method: '$/cancelRequest', params: { id: 1 } }, { dataDir: dir })).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -357,7 +445,7 @@ describe('T-English v4.0 MCP Server (Core + Live Stdio JSON-RPC E2E)', () => {
       const toolPayload = JSON.parse(lines[2].result.content[0].text);
       expect(toolPayload.added).toBe(true);
       expect(lines[3].error.code).toBe(-32700);
-      expect(existsSync(join(dir, 'mcp-inbox.json'))).toBe(true);
+      expect(readPendingMcpInbox(dir)).toHaveLength(1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -388,6 +476,12 @@ describe('macOS native host v4.0 regression harness (MCP bridge, Claude/OpenRout
 static void check(BOOL cond, const char *msg) {
     if (!cond) { fprintf(stderr, "%s\\n", msg); exit(1); }
 }
+static void pumpUntil(BOOL (^pred)(void)) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+    while (!pred() && deadline.timeIntervalSinceNow > 0) {
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+}
 int main() {
   @autoreleasepool {
     check(IsAllowedNativeURL([NSURL URLWithString:@"https://api.anthropic.com/v1/messages"]), "Anthropic rejected");
@@ -404,17 +498,47 @@ int main() {
 
     [d handleSyncMcpState:@{@"content": @"{\\"cards\\":[{\\"word\\":\\"resilient\\"}]}"}];
     [d handleGetMcpBridgeStatus:@{@"requestId": @"req-1"} fromWebView:nil];
+    pumpUntil(^BOOL{ return d.events.count >= 1; });
     check(d.events.count == 1, "Status event missing");
     NSDictionary *st = d.events[0][@"payload"];
     check([st[@"stateExists"] boolValue] && [st[@"stateBytes"] unsignedLongLongValue] > 10, "mcp-state.json not written");
+    check([st[@"mcpServerPath"] length] > 0, "mcpServerPath missing");
 
-    NSString *inboxPath = st[@"inboxPath"];
-    [@"[{\\"type\\":\\"add_flashcard\\",\\"payload\\":{\\"word\\":\\"pragmatic\\"}}]" writeToFile:inboxPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    // 1. Test race-free per-command directory queue (multiple concurrent files + ignoring .tmp)
+    NSString *inboxDir = st[@"inboxDir"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:inboxDir withIntermediateDirectories:YES attributes:nil error:nil];
+    [@"{\\"type\\":\\"add_flashcard\\",\\"payload\\":{\\"word\\":\\"pragmatic\\"}}" writeToFile:[inboxDir stringByAppendingPathComponent:@"0001-a.json"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [@"{\\"type\\":\\"trigger_vocab_hud\\",\\"payload\\":{\\"word\\":\\"pragmatic\\",\\"style\\":\\"flash\\"}}" writeToFile:[inboxDir stringByAppendingPathComponent:@"0002-b.json"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [@"{\\"incomplete\\":" writeToFile:[inboxDir stringByAppendingPathComponent:@"0003-inflight.json.tmp"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    // 2. Test cold-start mcpReady gating: commands must stay intact while webView != nil && !mcpWebReady
+    d.webView = (WKWebView *)[NSObject new];
+    d.mcpWebReady = NO;
     [d pollMcpInbox];
-    check(d.events.count == 2 && [d.events[1][@"name"] isEqualToString:@"tenglish-mcp-command"], "Inbox command not dispatched");
-    check([d.events[1][@"payload"][@"type"] isEqualToString:@"add_flashcard"], "Inbox payload mismatch");
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+    check(d.events.count == 1, "pollMcpInbox drained before mcpReady");
+    check([fm fileExistsAtPath:[inboxDir stringByAppendingPathComponent:@"0001-a.json"]], "Queued command deleted before mcpReady");
+
+    // Signal mcpReady -> drains both .json commands in order and leaves .tmp untouched
+    d.mcpWebReady = YES;
+    [d pollMcpInbox];
+    pumpUntil(^BOOL{ return d.events.count >= 3; });
+    check(d.events.count == 3, "Directory queue commands not dispatched");
+    check([d.events[1][@"payload"][@"type"] isEqualToString:@"add_flashcard"], "First dir cmd mismatch");
+    check([d.events[2][@"payload"][@"type"] isEqualToString:@"trigger_vocab_hud"], "Second dir cmd mismatch");
+    check(![fm fileExistsAtPath:[inboxDir stringByAppendingPathComponent:@"0001-a.json"]], "Command file 1 not deleted");
+    check(![fm fileExistsAtPath:[inboxDir stringByAppendingPathComponent:@"0002-b.json"]], "Command file 2 not deleted");
+    check([fm fileExistsAtPath:[inboxDir stringByAppendingPathComponent:@"0003-inflight.json.tmp"]], "In-flight .tmp file should not be touched");
+
+    // 3. Test legacy mcp-inbox.json fallback compatibility
+    NSString *inboxPath = st[@"inboxPath"];
+    [@"[{\\"type\\":\\"add_flashcard\\",\\"payload\\":{\\"word\\":\\"legacy\\"}}]" writeToFile:inboxPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    [d pollMcpInbox];
+    pumpUntil(^BOOL{ return d.events.count >= 4; });
+    check(d.events.count == 4 && [d.events[3][@"payload"][@"type"] isEqualToString:@"add_flashcard"], "Legacy inbox command not dispatched");
     NSString *drained = [NSString stringWithContentsOfFile:inboxPath encoding:NSUTF8StringEncoding error:nil];
-    check([drained isEqualToString:@"[]"], "Inbox not drained atomically");
+    check([drained isEqualToString:@"[]"], "Legacy inbox not drained atomically");
     puts("v4 native host harness passed");
   }
   return 0;

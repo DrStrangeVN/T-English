@@ -408,11 +408,20 @@ export async function stopLocalVieneuDaemon(): Promise<{ ok: boolean; message: s
   if (!hasNativeMacBridge() || typeof window === 'undefined') {
     return { ok: false, message: 'Chỉ hỗ trợ trên ứng dụng macOS.' };
   }
-  const requestId = `vds-${Date.now()}`;
+  const requestId = `vds-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   return new Promise((resolve) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('tenglish-vieneu-daemon', onResp);
+      resolve({ ok: false, message: 'Hết thời gian chờ phản hồi tắt VieNeu Direct Engine.' });
+    }, 4000);
     const onResp = (ev: Event) => {
       const detail = (ev as CustomEvent<{ requestId: string; ok: boolean; message?: string }>).detail;
-      if (!detail || detail.requestId !== requestId) return;
+      if (!detail || detail.requestId !== requestId || settled) return;
+      settled = true;
+      window.clearTimeout(timer);
       window.removeEventListener('tenglish-vieneu-daemon', onResp);
       resolve({ ok: Boolean(detail.ok), message: detail.message || 'Đã tắt VieNeu Direct Engine.' });
     };
@@ -1226,10 +1235,25 @@ export function syncMcpStateToMacHost(sanitizedStateJson: string): boolean {
   }
 }
 
+export function signalMcpReadyToMacHost(): boolean {
+  try {
+    const win = window as unknown as {
+      webkit?: { messageHandlers?: { tenglish?: { postMessage: (msg: unknown) => void } } };
+    };
+    if (!win.webkit?.messageHandlers?.tenglish) return false;
+    win.webkit.messageHandlers.tenglish.postMessage({ action: 'mcpReady' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export interface MacMcpBridgeStatus {
   available: boolean;
   statePath: string;
   inboxPath: string;
+  mcpServerPath: string;
+  pendingInboxCount: number;
   stateExists: boolean;
   stateBytes: number;
 }
@@ -1238,7 +1262,9 @@ export async function requestMcpStatusFromMacHost(): Promise<MacMcpBridgeStatus>
   const fallback: MacMcpBridgeStatus = {
     available: false,
     statePath: '~/Library/Application Support/T-English/mcp-state.json',
-    inboxPath: '~/Library/Application Support/T-English/mcp-inbox.json',
+    inboxPath: '~/Library/Application Support/T-English/mcp-inbox',
+    mcpServerPath: '/Applications/T-English.app/Contents/Resources/mcp-server/t-english-mcp.mjs',
+    pendingInboxCount: 0,
     stateExists: false,
     stateBytes: 0,
   };
@@ -1258,6 +1284,8 @@ export async function requestMcpStatusFromMacHost(): Promise<MacMcpBridgeStatus>
         requestId: string;
         statePath?: string;
         inboxPath?: string;
+        mcpServerPath?: string;
+        pendingInboxCount?: number;
         stateExists?: boolean;
         stateBytes?: number;
       }>).detail;
@@ -1269,6 +1297,8 @@ export async function requestMcpStatusFromMacHost(): Promise<MacMcpBridgeStatus>
         available: true,
         statePath: detail.statePath || fallback.statePath,
         inboxPath: detail.inboxPath || fallback.inboxPath,
+        mcpServerPath: detail.mcpServerPath || fallback.mcpServerPath,
+        pendingInboxCount: Number(detail.pendingInboxCount || 0),
         stateExists: Boolean(detail.stateExists),
         stateBytes: Number(detail.stateBytes || 0),
       });

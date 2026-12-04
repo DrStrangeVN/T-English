@@ -77,22 +77,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     void requestMcpStatusFromMacHost().then(setMcpStatus);
   }, []);
 
-  const mcpSnippetJson = useMemo(
-    () =>
-      JSON.stringify(
-        {
-          mcpServers: {
-            't-english': {
-              command: 'node',
-              args: ['/Users/steven/Downloads/T-English/mcp-server/t-english-mcp.mjs'],
-            },
+  const mcpSnippetJson = useMemo(() => {
+    const serverPath =
+      mcpStatus?.mcpServerPath ||
+      '/Applications/T-English.app/Contents/Resources/mcp-server/t-english-mcp.mjs';
+    return JSON.stringify(
+      {
+        mcpServers: {
+          't-english': {
+            command: 'node',
+            args: [serverPath],
           },
         },
-        null,
-        2
-      ),
-    []
-  );
+      },
+      null,
+      2
+    );
+  }, [mcpStatus?.mcpServerPath]);
 
   const handleTestAI = async () => {
     setAiTestStatus({ state: 'checking', message: 'Đang kiểm tra kết nối AI Provider...' });
@@ -896,7 +897,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           >
             {mcpStatus?.available
               ? mcpStatus.stateExists
-                ? `MCP Synced (${Math.max(1, Math.round(mcpStatus.stateBytes / 1024))} KB)`
+                ? `MCP Synced (${Math.max(1, Math.round(mcpStatus.stateBytes / 1024))} KB${mcpStatus.pendingInboxCount > 0 ? ` · ${mcpStatus.pendingInboxCount} queued` : ''})`
                 : 'Native Bridge sẵn sàng'
               : 'Stdio MCP Ready'}
           </span>

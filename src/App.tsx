@@ -15,6 +15,7 @@ import {
   notifyMacNativeHost,
   notifyMacStateSync,
   showNativeVocabNotification,
+  signalMcpReadyToMacHost,
   speakBilingual,
   stopSpeaking,
   subscribeSpeechState,
@@ -36,6 +37,7 @@ import {
   type AppSettings,
   type TEnglishState,
   type ViewportPreview,
+  type VocabNotifyStyle,
 } from './core/storage/db';
 import type { ReaderArticle } from './data/readerArticles';
 import { loadStateFromIdb } from './core/storage/indexedDbStore';
@@ -162,6 +164,68 @@ const TAB_META: Record<
   },
 };
 
+let cardIdCounter = 0;
+function nextUniqueCardId(prefix = 'card'): string {
+  cardIdCounter += 1;
+  return `${prefix}-${Date.now()}-${cardIdCounter}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function ensureClozeSentence(word: string, rawSentence: string): string {
+  const cleanWord = word.trim();
+  const trimmed = rawSentence.trim();
+  if (!trimmed) return `We should use {{${cleanWord}}} naturally in real contexts.`;
+  if (trimmed.includes('{{') && trimmed.includes('}}')) return trimmed;
+  const re = new RegExp(`\\b${escapeRegExp(cleanWord)}\\b`, 'i');
+  return re.test(trimmed) ? trimmed.replace(re, `{{${cleanWord}}}`) : `${trimmed} ({{${cleanWord}}})`;
+}
+
+function normalizeIncomingMcpCard(payload: Record<string, unknown>): FsrsCard {
+  const word = String(payload.word ?? '').trim();
+  const meaningVi = String(payload.meaningVi ?? '').trim();
+  const now = Date.now();
+  const ipa = typeof payload.ipa === 'string' && payload.ipa.trim() ? payload.ipa.trim() : `/${wordToIpa(word)}/`;
+  const clozeSentence = ensureClozeSentence(word, typeof payload.clozeSentence === 'string' ? payload.clozeSentence : '');
+  const cefrRaw = String(payload.cefr ?? 'B2').toUpperCase();
+  const cefr: FsrsCard['cefr'] =
+    cefrRaw === 'A1' || cefrRaw === 'A2' || cefrRaw === 'B1' || cefrRaw === 'B2' || cefrRaw === 'C1' || cefrRaw === 'C2'
+      ? cefrRaw
+      : 'B2';
+  const stateRaw = String(payload.state ?? 'new');
+  const cardState: FsrsCard['state'] =
+    stateRaw === 'learning' || stateRaw === 'review' || stateRaw === 'relearning' ? stateRaw : 'new';
+
+  return {
+    id: typeof payload.id === 'string' && payload.id.trim() ? payload.id.trim() : nextUniqueCardId('mcp-card'),
+    word,
+    ipa,
+    pos: typeof payload.pos === 'string' && payload.pos.trim() ? payload.pos.trim() : 'vocab',
+    meaningVi,
+    meaningEn: typeof payload.meaningEn === 'string' && payload.meaningEn.trim() ? payload.meaningEn.trim() : 'Captured via T-English MCP',
+    clozeSentence,
+    clozeAnswer: typeof payload.clozeAnswer === 'string' && payload.clozeAnswer.trim() ? payload.clozeAnswer.trim() : word,
+    translationVi: typeof payload.translationVi === 'string' && payload.translationVi.trim() ? payload.translationVi.trim() : meaningVi,
+    wordFamily: Array.isArray(payload.wordFamily) && payload.wordFamily.length > 0 ? payload.wordFamily.map(String) : [word],
+    collocations: Array.isArray(payload.collocations) && payload.collocations.length > 0 ? payload.collocations.map(String) : [`${word} in context`],
+    nuance: typeof payload.nuance === 'string' && payload.nuance.trim() ? payload.nuance.trim() : 'Thẻ được đồng bộ từ MCP.',
+    mnemonic: typeof payload.mnemonic === 'string' && payload.mnemonic.trim() ? payload.mnemonic.trim() : `Gắn "${word}" với ngữ cảnh: ${clozeSentence.replace(/\{\{|\}\}/g, '')}`,
+    deck: typeof payload.deck === 'string' && payload.deck.trim() ? payload.deck.trim() : 'MCP Mined Deck',
+    cefr,
+    state: cardState,
+    stability: Number.isFinite(Number(payload.stability)) ? Number(payload.stability) : 0,
+    difficulty: Number.isFinite(Number(payload.difficulty)) ? Number(payload.difficulty) : 0,
+    elapsedDays: Number.isFinite(Number(payload.elapsedDays)) ? Number(payload.elapsedDays) : 0,
+    scheduledDays: Number.isFinite(Number(payload.scheduledDays)) ? Number(payload.scheduledDays) : 0,
+    reps: Number.isFinite(Number(payload.reps)) ? Number(payload.reps) : 0,
+    lapses: Number.isFinite(Number(payload.lapses)) ? Number(payload.lapses) : 0,
+    lastReview: typeof payload.lastReview === 'number' && Number.isFinite(payload.lastReview) ? payload.lastReview : null,
+    due: typeof payload.due === 'number' && Number.isFinite(payload.due) ? payload.due : now - 1000,
+  };
+}
+
 export const App: React.FC = () => {
   const [state, setSnapshot] = useState<TEnglishState>(() => loadState());
   const [hydrated, setHydrated] = useState(false);
@@ -189,6 +253,8 @@ export const App: React.FC = () => {
     engineUsed: 'system',
   });
   const [activeNotifCard, setActiveNotifCard] = useState<FsrsCard | null>(null);
+  const [activeNotifStyleOverride, setActiveNotifStyleOverride] = useState<VocabNotifyStyle | undefined>(undefined);
+  const [activeNotifNonce, setActiveNotifNonce] = useState(0);
   const [lastRatedSnapshot, setLastRatedSnapshot] = useState<FsrsCard | null>(null);
 
   const saveTimerRef = useRef<number | null>(null);
@@ -318,10 +384,12 @@ export const App: React.FC = () => {
       cardId: string,
       rating: FsrsRating,
       notifOutcome?: 'remembered' | 'again' | 'quiz-correct' | 'quiz-wrong'
-    ) => {
+    ): boolean => {
+      const targetBefore = stateRef.current.cards.find((c) => c.id === cardId) ?? null;
+      if (!targetBefore) return false;
+      setLastRatedSnapshot(targetBefore);
       setState((prev) => {
-        const before = prev.cards.find((c) => c.id === cardId) ?? null;
-        if (before) setLastRatedSnapshot(before);
+        if (!prev.cards.some((c) => c.id === cardId)) return prev;
         const now = Date.now();
         const nextLog = bumpDailyActivity(prev.stats.dailyActivityLog, 1, now);
         const nextHistory = notifOutcome
@@ -349,8 +417,9 @@ export const App: React.FC = () => {
           notificationHistory: nextHistory,
         };
       });
+      return true;
     },
-    []
+    [setState]
   );
 
   const handleUndoLastRating = useCallback(() => {
@@ -377,7 +446,7 @@ export const App: React.FC = () => {
 
   // Trigger a Smart Vocabulary Notification (In-App Floating Card + Optional Native macOS Desktop HUD)
   const triggerVocabNotification = useCallback(
-    (manual = false, cardId?: string) => {
+    (manual = false, cardId?: string, styleOverride?: VocabNotifyStyle) => {
       const cur = stateRef.current;
       const cfg = cur.settings.vocabNotifications;
       const now = Date.now();
@@ -387,19 +456,24 @@ export const App: React.FC = () => {
         if (countNotificationsToday(cur.notificationHistory, now) >= cfg.dailyCap) return;
       }
 
-      const card = cardId ? cur.cards.find((c) => c.id === cardId) : pickNextNotificationCard(cur.cards, cfg, cur.notificationHistory, now);
+      const card = cardId
+        ? cur.cards.find((c) => c.id === cardId)
+        : pickNextNotificationCard(cur.cards, cfg, cur.notificationHistory, now);
       if (!card) {
         if (manual) showToast('Kho thẻ đang trống — hãy thêm thẻ từ vựng mới.');
         return;
       }
 
+      const effectiveStyle = styleOverride ?? cfg.style;
       lastNotifyAtRef.current = now;
+      setActiveNotifStyleOverride(styleOverride);
       setActiveNotifCard(card);
+      setActiveNotifNonce((n) => n + 1);
       setState((prev) => ({
         ...prev,
         notificationHistory: [
           {
-            id: `vn-${now}`,
+            id: `vn-${now}-${Math.random().toString(36).slice(2, 5)}`,
             cardId: card.id,
             word: card.word,
             ipa: card.ipa,
@@ -419,7 +493,7 @@ export const App: React.FC = () => {
           meaningVi: card.meaningVi,
           example: card.clozeSentence.replace(/\{\{|\}\}/g, ''),
           cefr: card.cefr,
-          hideMeaning: cfg.style === 'quiz',
+          hideMeaning: effectiveStyle === 'quiz',
         });
       }
 
@@ -427,7 +501,7 @@ export const App: React.FC = () => {
         speakBilingual(card.word, card.meaningVi);
       }
     },
-    [showToast]
+    [showToast, setState]
   );
 
   const snoozeCard = useCallback((cardId: string) => {
@@ -495,17 +569,28 @@ export const App: React.FC = () => {
 
       if (cmd.type === 'add_flashcard' && typeof payload.word === 'string' && typeof payload.meaningVi === 'string') {
         const word = payload.word.trim();
+        if (!word) return;
+        const alreadyExists = stateRef.current.cards.some(
+          (c) => c.word.toLowerCase() === word.toLowerCase()
+        );
+        if (alreadyExists) return;
+        const card = normalizeIncomingMcpCard(payload);
+        // Update stateRef synchronously so same-batch trigger_vocab_hud / review_flashcard sees the card immediately
+        stateRef.current = {
+          ...stateRef.current,
+          cards: [card, ...stateRef.current.cards],
+        };
         setState((prev) => {
           if (prev.cards.some((c) => c.word.toLowerCase() === word.toLowerCase())) return prev;
-          const card = payload as unknown as FsrsCard;
           return { ...prev, cards: [card, ...prev.cards] };
         });
         showToast(`MCP đã thêm thẻ "${word}" vào FSRS v5`);
       } else if (cmd.type === 'review_flashcard' && typeof payload.cardId === 'string') {
         const ratingVal = Number(payload.rating);
-        if (ratingVal >= 1 && ratingVal <= 4) {
-          handleRateCard(payload.cardId, ratingVal as FsrsRating);
-          showToast('MCP đã đồng bộ kết quả ôn FSRS');
+        if (Number.isInteger(ratingVal) && ratingVal >= 1 && ratingVal <= 4) {
+          if (handleRateCard(payload.cardId, ratingVal as FsrsRating)) {
+            showToast('MCP đã đồng bộ kết quả ôn FSRS');
+          }
         }
       } else if (cmd.type === 'trigger_vocab_hud') {
         const byId = typeof payload.cardId === 'string' && payload.cardId ? payload.cardId : undefined;
@@ -513,9 +598,18 @@ export const App: React.FC = () => {
           !byId && typeof payload.word === 'string' && payload.word
             ? stateRef.current.cards.find((c) => c.word.toLowerCase() === String(payload.word).toLowerCase())?.id
             : undefined;
-        triggerVocabNotification(true, byId ?? byWord);
+        const requestedStyle: VocabNotifyStyle | undefined =
+          payload.style === 'flash' ? 'flash' : payload.style === 'quiz' ? 'quiz' : undefined;
+        triggerVocabNotification(true, byId ?? byWord, requestedStyle);
       } else if (cmd.type === 'import_article' && typeof payload.title === 'string') {
         const art = payload as unknown as ReaderArticle;
+        if (!art.id || !Array.isArray(art.sentences) || art.sentences.length === 0) return;
+        const dup = stateRef.current.customArticles.some((a) => a.id === art.id);
+        if (dup) return;
+        stateRef.current = {
+          ...stateRef.current,
+          customArticles: [art, ...stateRef.current.customArticles].slice(0, 30),
+        };
         setState((prev) => {
           if (prev.customArticles.some((a) => a.id === art.id)) return prev;
           return { ...prev, customArticles: [art, ...prev.customArticles].slice(0, 30) };
@@ -524,8 +618,11 @@ export const App: React.FC = () => {
       }
     };
     window.addEventListener('tenglish-mcp-command', onMcpCommand);
+    if (hydrated && !isMenuBarUrlMode) {
+      signalMcpReadyToMacHost();
+    }
     return () => window.removeEventListener('tenglish-mcp-command', onMcpCommand);
-  }, [handleRateCard, showToast, triggerVocabNotification, setState]);
+  }, [hydrated, isMenuBarUrlMode, handleRateCard, showToast, triggerVocabNotification, setState]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -581,7 +678,7 @@ export const App: React.FC = () => {
     }));
   };
 
-  const handleAddCard = (input: {
+  const buildCardFromInput = (input: {
     word: string;
     ipa: string;
     meaningVi: string;
@@ -589,31 +686,25 @@ export const App: React.FC = () => {
     deck: string;
     translationVi?: string;
     sourceTitle?: string;
-  }) => {
-    const exists = state.cards.some(
-      (c) => c.word.toLowerCase() === input.word.trim().toLowerCase()
-    );
-    if (exists) {
-      showToast(`Từ "${input.word}" đã có sẵn trong FSRS Deck`);
-      return;
-    }
-
-    const ipaFormatted = input.ipa || `/${wordToIpa(input.word)}/`;
-    const newCard: FsrsCard = {
-      id: `card-${Date.now()}`,
-      word: input.word,
+  }): FsrsCard => {
+    const cleanWord = input.word.trim();
+    const ipaFormatted = input.ipa.trim() || `/${wordToIpa(cleanWord)}/`;
+    const cloze = ensureClozeSentence(cleanWord, input.clozeSentence);
+    return {
+      id: nextUniqueCardId('card'),
+      word: cleanWord,
       ipa: ipaFormatted,
       pos: 'vocab',
-      meaningVi: input.meaningVi,
+      meaningVi: input.meaningVi.trim(),
       meaningEn: 'Captured from active immersion study',
-      clozeSentence: input.clozeSentence,
-      clozeAnswer: input.word,
-      translationVi: input.translationVi ?? input.meaningVi,
-      wordFamily: [input.word],
-      collocations: [`${input.word} in context`],
+      clozeSentence: cloze,
+      clozeAnswer: cleanWord,
+      translationVi: input.translationVi ?? input.meaningVi.trim(),
+      wordFamily: [cleanWord],
+      collocations: [`${cleanWord} in context`],
       nuance: 'Thẻ được trích xuất trực tiếp từ quá trình luyện tập thực tế.',
-      mnemonic: `Gắn với ngữ cảnh: ${input.clozeSentence.replace(/\{\{|\}\}/g, '')}`,
-      deck: input.deck,
+      mnemonic: `Gắn với ngữ cảnh: ${cloze.replace(/\{\{|\}\}/g, '')}`,
+      deck: input.deck.trim() || 'Custom Mined Deck',
       cefr: 'B2',
       sourceTitle: input.sourceTitle,
       youglishContexts: [
@@ -621,19 +712,19 @@ export const App: React.FC = () => {
           accent: 'US',
           speaker: 'Immersion Clip',
           timestamp: '01:05',
-          sentence: input.clozeSentence.replace(/\{\{|\}\}/g, ''),
+          sentence: cloze.replace(/\{\{|\}\}/g, ''),
         },
         {
           accent: 'UK',
           speaker: 'BBC Study Context',
           timestamp: '03:20',
-          sentence: `Notice how "${input.word}" clarifies meaning in natural prose.`,
+          sentence: `Notice how "${cleanWord}" clarifies meaning in natural prose.`,
         },
         {
           accent: 'AUS',
           speaker: 'Melbourne Talk',
           timestamp: '04:12',
-          sentence: `Try using "${input.word}" during your next speaking session.`,
+          sentence: `Try using "${cleanWord}" during your next speaking session.`,
         },
       ],
       state: 'new',
@@ -646,9 +737,78 @@ export const App: React.FC = () => {
       lastReview: null,
       due: Date.now() - 1000,
     };
+  };
 
-    setState((prev) => ({ ...prev, cards: [newCard, ...prev.cards] }));
-    showToast(`Đã thêm "${input.word}" vào FSRS Deck`);
+  const handleAddCard = (input: {
+    word: string;
+    ipa: string;
+    meaningVi: string;
+    clozeSentence: string;
+    deck: string;
+    translationVi?: string;
+    sourceTitle?: string;
+  }) => {
+    const cleanWord = input.word.trim();
+    if (!cleanWord) return;
+    const exists = stateRef.current.cards.some(
+      (c) => c.word.toLowerCase() === cleanWord.toLowerCase()
+    );
+    if (exists) {
+      showToast(`Từ "${cleanWord}" đã có sẵn trong FSRS Deck`);
+      return;
+    }
+
+    const newCard = buildCardFromInput(input);
+    stateRef.current = { ...stateRef.current, cards: [newCard, ...stateRef.current.cards] };
+    setState((prev) => {
+      if (prev.cards.some((c) => c.word.toLowerCase() === cleanWord.toLowerCase())) return prev;
+      return { ...prev, cards: [newCard, ...prev.cards] };
+    });
+    showToast(`Đã thêm "${cleanWord}" vào FSRS Deck`);
+  };
+
+  const handleAddCardsBatch = (
+    inputs: Array<{
+      word: string;
+      ipa: string;
+      meaningVi: string;
+      clozeSentence: string;
+      deck: string;
+      translationVi?: string;
+      sourceTitle?: string;
+    }>
+  ) => {
+    const existingWords = new Set(stateRef.current.cards.map((c) => c.word.toLowerCase()));
+    const freshCards: FsrsCard[] = [];
+    let skipped = 0;
+
+    for (const inp of inputs) {
+      const cleanWord = inp.word.trim();
+      const key = cleanWord.toLowerCase();
+      if (!cleanWord || existingWords.has(key)) {
+        skipped += 1;
+        continue;
+      }
+      existingWords.add(key);
+      freshCards.push(buildCardFromInput(inp));
+    }
+
+    if (freshCards.length > 0) {
+      stateRef.current = { ...stateRef.current, cards: [...freshCards, ...stateRef.current.cards] };
+      setState((prev) => {
+        const prevWords = new Set(prev.cards.map((c) => c.word.toLowerCase()));
+        const unique = freshCards.filter((c) => !prevWords.has(c.word.toLowerCase()));
+        return unique.length > 0 ? { ...prev, cards: [...unique, ...prev.cards] } : prev;
+      });
+    }
+
+    showToast(
+      freshCards.length > 0
+        ? skipped > 0
+          ? `Đã nhập ${freshCards.length} từ mới vào FSRS v5 (bỏ qua ${skipped} từ trùng).`
+          : `Đã nhập ${freshCards.length} từ mới vào FSRS v5!`
+        : 'Tất cả các từ nhập vào đều đã tồn tại trong FSRS Deck.'
+    );
   };
 
   const handleRecordPronunciation = (score: number, weakSymbols: string[]) => {
@@ -1114,6 +1274,7 @@ export const App: React.FC = () => {
                   onEditCard={handleEditCard}
                   onRateCard={(id, r) => handleRateCard(id, r)}
                   onAddCard={(inp) => handleAddCard(inp)}
+                  onAddCardsBatch={handleAddCardsBatch}
                   onBatchDelete={(ids) => {
                     setState((prev) => ({
                       ...prev,
@@ -1215,7 +1376,7 @@ export const App: React.FC = () => {
                   }}
                   onResetAll={() => {
                     setState(createDefaultState());
-                    showToast('Đã khôi phục toàn bộ dữ liệu mẫu T-English v3.0');
+                    showToast('Đã khôi phục toàn bộ dữ liệu mẫu T-English v4.0');
                   }}
                 />
               )}
@@ -1282,9 +1443,10 @@ export const App: React.FC = () => {
       {/* Smart Interactive Floating Vocabulary Notification Card */}
       {activeNotifCard && (
         <VocabNotificationPopup
+          key={`${activeNotifCard.id}-${activeNotifNonce}`}
           card={activeNotifCard}
           allCards={state.cards}
-          styleMode={state.settings.vocabNotifications.style}
+          styleMode={activeNotifStyleOverride ?? state.settings.vocabNotifications.style}
           soundEffectsEnabled={state.settings.soundEffectsEnabled}
           onRate={(cardId, rating, outcome) => {
             handleRateCard(cardId, rating, outcome);

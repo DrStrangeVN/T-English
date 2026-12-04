@@ -147,6 +147,8 @@ static BOOL LocalVieneuPortInUse(void) {
 @property (nonatomic, strong) VocabHudPanel *vocabHudPanel;
 @property (nonatomic, strong) NSTimer *vocabHudTimer;
 @property (nonatomic, strong) NSTimer *mcpInboxTimer;
+@property (nonatomic, strong) dispatch_queue_t mcpQueue;
+@property (nonatomic, assign) BOOL mcpWebReady;
 @property (nonatomic, assign) NSTimeInterval vocabHudRemaining;
 @property (nonatomic, strong) NSTextField *hudMeaningField;
 @property (nonatomic, strong) NSTextField *hudExampleField;
@@ -297,7 +299,14 @@ static BOOL LocalVieneuPortInUse(void) {
     }
 }
 
-// MCP Bridge Storage Helpers (~/Library/Application Support/T-English/{mcp-state,mcp-inbox}.json)
+// MCP Bridge Storage Helpers (~/Library/Application Support/T-English/{mcp-state.json, mcp-inbox/})
+- (dispatch_queue_t)ensureMcpQueue {
+    if (!self.mcpQueue) {
+        self.mcpQueue = dispatch_queue_create("com.drstrangevn.tenglish.mcp", DISPATCH_QUEUE_SERIAL);
+    }
+    return self.mcpQueue;
+}
+
 - (NSString *)mcpDataDirectory {
     NSString *envDir = [NSProcessInfo processInfo].environment[@"T_ENGLISH_DATA_DIR"];
     if (envDir.length > 0) return envDir;
@@ -305,57 +314,119 @@ static BOOL LocalVieneuPortInUse(void) {
     return appSupport;
 }
 
+- (NSString *)resolvedMcpServerPath {
+    NSString *bundled = [[NSBundle mainBundle].resourcePath stringByAppendingPathComponent:@"mcp-server/t-english-mcp.mjs"];
+    if (bundled.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:bundled]) {
+        return bundled;
+    }
+    return @"/Applications/T-English.app/Contents/Resources/mcp-server/t-english-mcp.mjs";
+}
+
 - (void)handleSyncMcpState:(NSDictionary *)dict {
     NSString *content = [dict[@"content"] isKindOfClass:[NSString class]] ? dict[@"content"] : nil;
     if (!content || content.length == 0 || content.length > 8 * 1024 * 1024) return;
     NSString *dir = [self mcpDataDirectory];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:dir]) {
-        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    }
-    NSString *statePath = [dir stringByAppendingPathComponent:@"mcp-state.json"];
     NSData *data = [content dataUsingEncoding:NSUTF8StringEncoding];
-    if (data) {
+    if (!data) return;
+    dispatch_async([self ensureMcpQueue], ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:dir]) {
+            [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        }
+        NSString *statePath = [dir stringByAppendingPathComponent:@"mcp-state.json"];
         [data writeToFile:statePath atomically:YES];
-    }
+    });
 }
 
 - (void)handleGetMcpBridgeStatus:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
     NSString *requestId = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
     NSString *dir = [self mcpDataDirectory];
-    NSString *statePath = [dir stringByAppendingPathComponent:@"mcp-state.json"];
-    NSString *inboxPath = [dir stringByAppendingPathComponent:@"mcp-inbox.json"];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    BOOL exists = [fm fileExistsAtPath:statePath];
-    unsigned long long bytes = exists ? [[[fm attributesOfItemAtPath:statePath error:nil] objectForKey:NSFileSize] unsignedLongLongValue] : 0;
-    [self dispatchEventName:@"tenglish-mcp-status" payload:@{
-        @"requestId": requestId,
-        @"statePath": statePath,
-        @"inboxPath": inboxPath,
-        @"stateExists": @(exists),
-        @"stateBytes": @(bytes)
-    } toWebView:sourceWebView];
+    NSString *mcpServerPath = [self resolvedMcpServerPath];
+    dispatch_async([self ensureMcpQueue], ^{
+        NSString *statePath = [dir stringByAppendingPathComponent:@"mcp-state.json"];
+        NSString *inboxDir = [dir stringByAppendingPathComponent:@"mcp-inbox"];
+        NSString *legacyInboxPath = [dir stringByAppendingPathComponent:@"mcp-inbox.json"];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        BOOL exists = [fm fileExistsAtPath:statePath];
+        unsigned long long bytes = exists ? [[[fm attributesOfItemAtPath:statePath error:nil] objectForKey:NSFileSize] unsignedLongLongValue] : 0;
+        NSUInteger pendingCount = 0;
+        if ([fm fileExistsAtPath:inboxDir]) {
+            for (NSString *fname in [fm contentsOfDirectoryAtPath:inboxDir error:nil]) {
+                if ([fname hasSuffix:@".json"] && ![fname hasSuffix:@".tmp"]) pendingCount += 1;
+            }
+        }
+        NSDictionary *payload = @{
+            @"requestId": requestId,
+            @"statePath": statePath,
+            @"inboxPath": legacyInboxPath,
+            @"inboxDir": inboxDir,
+            @"mcpServerPath": mcpServerPath,
+            @"pendingInboxCount": @(pendingCount),
+            @"stateExists": @(exists),
+            @"stateBytes": @(bytes)
+        };
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self dispatchEventName:@"tenglish-mcp-status" payload:payload toWebView:sourceWebView];
+        });
+    });
 }
 
 - (void)pollMcpInbox {
-    NSString *inboxPath = [[self mcpDataDirectory] stringByAppendingPathComponent:@"mcp-inbox.json"];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:inboxPath]) return;
-    NSData *raw = [NSData dataWithContentsOfFile:inboxPath];
-    if (!raw || raw.length <= 2) return;
-    NSError *err = nil;
-    id parsed = [NSJSONSerialization JSONObjectWithData:raw options:0 error:&err];
-    if (err || ![parsed isKindOfClass:[NSArray class]]) return;
-    NSArray *commands = (NSArray *)parsed;
-    if (commands.count == 0) return;
+    // Wait until WKWebView React shell signals mcpReady so cold-start queued commands are never dropped
+    if (self.webView != nil && !self.mcpWebReady) return;
+    NSString *dir = [self mcpDataDirectory];
+    dispatch_async([self ensureMcpQueue], ^{
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSMutableArray<NSDictionary *> *collected = [NSMutableArray array];
 
-    // Drain inbox atomically before dispatching to prevent duplicate processing
-    [@"[]" writeToFile:inboxPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    for (id item in commands) {
-        if ([item isKindOfClass:[NSDictionary class]]) {
-            [self dispatchEventName:@"tenglish-mcp-command" payload:(NSDictionary *)item toWebView:self.webView];
+        // 1. Race-free per-command directory queue (mcp-inbox/*.json)
+        NSString *inboxDir = [dir stringByAppendingPathComponent:@"mcp-inbox"];
+        if ([fm fileExistsAtPath:inboxDir]) {
+            NSArray<NSString *> *entries = [[fm contentsOfDirectoryAtPath:inboxDir error:nil]
+                sortedArrayUsingSelector:@selector(compare:)];
+            for (NSString *fname in entries) {
+                if (![fname hasSuffix:@".json"] || [fname hasSuffix:@".tmp"]) continue;
+                NSString *fullPath = [inboxDir stringByAppendingPathComponent:fname];
+                NSData *raw = [NSData dataWithContentsOfFile:fullPath];
+                // Remove only this exact command file immediately after reading (zero race with concurrent producers)
+                [fm removeItemAtPath:fullPath error:nil];
+                if (!raw || raw.length == 0) continue;
+                NSError *err = nil;
+                id parsed = [NSJSONSerialization JSONObjectWithData:raw options:0 error:&err];
+                if (!err && [parsed isKindOfClass:[NSDictionary class]]) {
+                    [collected addObject:(NSDictionary *)parsed];
+                }
+            }
         }
-    }
+
+        // 2. Legacy array file compatibility (mcp-inbox.json)
+        NSString *legacyInboxPath = [dir stringByAppendingPathComponent:@"mcp-inbox.json"];
+        if ([fm fileExistsAtPath:legacyInboxPath]) {
+            NSData *raw = [NSData dataWithContentsOfFile:legacyInboxPath];
+            if (raw && raw.length > 2) {
+                NSError *err = nil;
+                id parsed = [NSJSONSerialization JSONObjectWithData:raw options:0 error:&err];
+                if (!err && [parsed isKindOfClass:[NSArray class]]) {
+                    NSArray *commands = (NSArray *)parsed;
+                    if (commands.count > 0) {
+                        [@"[]" writeToFile:legacyInboxPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                        for (id item in commands) {
+                            if ([item isKindOfClass:[NSDictionary class]]) {
+                                [collected addObject:(NSDictionary *)item];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (collected.count == 0) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            for (NSDictionary *cmd in collected) {
+                [self dispatchEventName:@"tenglish-mcp-command" payload:cmd toWebView:self.webView];
+            }
+        });
+    });
 }
 
 - (void)setupMainMenu {
@@ -841,6 +912,12 @@ static BOOL LocalVieneuPortInUse(void) {
 
     if ([action isEqualToString:@"syncMcpState"]) {
         [self handleSyncMcpState:dict];
+        return;
+    }
+
+    if ([action isEqualToString:@"mcpReady"]) {
+        self.mcpWebReady = YES;
+        [self pollMcpInbox];
         return;
     }
 

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { FsrsCard, FsrsRating } from '../../core/fsrs/fsrsEngine';
 import { buildVocabQuizChoices } from '../../core/fsrs/vocabNotifier';
 import { speakBilingual, speakEnglish, speakVietnamese } from '../../core/phonetics/speechIO';
@@ -30,6 +30,19 @@ export const VocabNotificationPopup: React.FC<VocabNotificationPopupProps> = ({
   const [revealed, setRevealed] = useState(false);
   const [pickedChoiceId, setPickedChoiceId] = useState<string | null>(null);
   const [mode, setMode] = useState<VocabNotifyStyle>(styleMode);
+  const autoRateTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setRevealed(false);
+    setPickedChoiceId(null);
+    setMode(styleMode);
+    return () => {
+      if (autoRateTimerRef.current) {
+        window.clearTimeout(autoRateTimerRef.current);
+        autoRateTimerRef.current = null;
+      }
+    };
+  }, [card.id, styleMode]);
 
   const choices = useMemo(() => buildVocabQuizChoices(card, allCards), [card, allCards]);
   const cleanExample = card.clozeSentence.replace(/\{\{|\}\}/g, '');
@@ -40,7 +53,8 @@ export const VocabNotificationPopup: React.FC<VocabNotificationPopupProps> = ({
     setRevealed(true);
     if (isCorrect) {
       if (soundEffectsEnabled) playSuccessSound();
-      window.setTimeout(() => {
+      autoRateTimerRef.current = window.setTimeout(() => {
+        autoRateTimerRef.current = null;
         onRate(card.id, 3, 'quiz-correct');
       }, 900);
     } else {

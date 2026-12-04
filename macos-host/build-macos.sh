@@ -31,6 +31,10 @@ fi
 
 cp "$ROOT_DIR/macos-host/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 cp -R "$ROOT_DIR/dist/"* "$APP_BUNDLE/Contents/Resources/web/"
+if [ -d "$ROOT_DIR/mcp-server" ]; then
+  mkdir -p "$APP_BUNDLE/Contents/Resources/mcp-server"
+  cp "$ROOT_DIR/mcp-server/"*.mjs "$APP_BUNDLE/Contents/Resources/mcp-server/"
+fi
 
 clang++ \
   -std=c++17 \

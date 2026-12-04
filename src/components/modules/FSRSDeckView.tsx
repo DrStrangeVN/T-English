@@ -64,6 +64,17 @@ interface FSRSDeckViewProps {
     translationVi?: string;
     sourceTitle?: string;
   }) => void;
+  onAddCardsBatch?: (
+    inputs: Array<{
+      word: string;
+      ipa: string;
+      meaningVi: string;
+      clozeSentence: string;
+      deck: string;
+      translationVi?: string;
+      sourceTitle?: string;
+    }>
+  ) => void;
   onBatchDelete: (ids: string[]) => void;
   onBatchMoveDeck: (ids: string[], deck: string) => void;
   onLaunchTutorWithWords: (words: string[]) => void;
@@ -84,6 +95,7 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
   onEditCard,
   onRateCard,
   onAddCard,
+  onAddCardsBatch,
   onBatchDelete,
   onBatchMoveDeck,
   onLaunchTutorWithWords,
@@ -117,10 +129,20 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
   const [quizScore, setQuizScore] = useState(0);
   const [quizStreak, setQuizStreak] = useState(0);
   const [matchRound, setMatchRound] = useState(0);
+  const [matchBoardIds, setMatchBoardIds] = useState<string[]>([]);
   const [selectedMatchWordId, setSelectedMatchWordId] = useState<string | null>(null);
   const [matchedIds, setMatchedIds] = useState<string[]>([]);
   const [matchWrongId, setMatchWrongId] = useState<string | null>(null);
+  const [matchMistakes, setMatchMistakes] = useState(0);
   const [matchSeconds, setMatchSeconds] = useState(0);
+  const [matchBestSec, setMatchBestSec] = useState<number | null>(null);
+  const matchWrongTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (matchWrongTimerRef.current) window.clearTimeout(matchWrongTimerRef.current);
+    };
+  }, []);
 
   const [newWord, setNewWord] = useState('');
   const [newIpa, setNewIpa] = useState('');
@@ -170,19 +192,52 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
     return base.slice(0, 10);
   }, [dueQueue, cards]);
 
+  // Snapshot a stable 6-card slice per round so live FSRS card updates or external adds never shift active board tiles
+  const startMatchRound = useCallback(
+    (roundNum: number) => {
+      if (cards.length === 0) {
+        setMatchBoardIds([]);
+        return;
+      }
+      const offset = (roundNum * 6) % cards.length;
+      const rotated = [...cards.slice(offset), ...cards.slice(0, offset)];
+      setMatchBoardIds(rotated.slice(0, Math.min(6, rotated.length)).map((c) => c.id));
+      setMatchedIds([]);
+      setSelectedMatchWordId(null);
+      setMatchWrongId(null);
+      setMatchMistakes(0);
+      setMatchSeconds(0);
+    },
+    [cards]
+  );
+
   const matchBoardCards = useMemo(() => {
+    if (matchBoardIds.length > 0) {
+      const byId = new Map(cards.map((c) => [c.id, c]));
+      const resolved = matchBoardIds.map((id) => byId.get(id)).filter((c): c is FsrsCard => Boolean(c));
+      if (resolved.length > 0) return resolved;
+    }
     if (cards.length === 0) return [];
     const offset = (matchRound * 6) % cards.length;
     const rotated = [...cards.slice(offset), ...cards.slice(0, offset)];
     return rotated.slice(0, Math.min(6, rotated.length));
-  }, [cards, matchRound]);
+  }, [cards, matchBoardIds, matchRound]);
 
   const shuffledMatchMeanings = useMemo(() => {
-    return [...matchBoardCards].sort((a, b) => {
-      const ha = a.meaningVi.charCodeAt(0) * 17 + a.word.length + matchRound * 7;
-      const hb = b.meaningVi.charCodeAt(0) * 17 + b.word.length + matchRound * 7;
-      return (ha % 23) - (hb % 23);
-    });
+    const arr = [...matchBoardCards];
+    if (arr.length <= 1) return arr;
+    let seed = (matchRound + 1) * 2654435761;
+    for (let i = arr.length - 1; i > 0; i -= 1) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      const j = seed % (i + 1);
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    // Guarantee non-identical order vs left column when possible
+    if (arr.every((c, idx) => c.id === matchBoardCards[idx]?.id)) {
+      const first = arr.shift();
+      if (first) arr.push(first);
+    }
+    return arr;
   }, [matchBoardCards, matchRound]);
 
   useEffect(() => {
@@ -291,13 +346,23 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
 
   const handleCreateCard = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newWord.trim() || !newMeaning.trim()) return;
+    const cleanWord = newWord.trim();
+    const cleanMeaning = newMeaning.trim();
+    if (!cleanWord || !cleanMeaning) return;
+    const rawCloze = newCloze.trim();
+    const escaped = cleanWord.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const formattedCloze = rawCloze
+      ? rawCloze.includes('{{')
+        ? rawCloze
+        : new RegExp(`\\b${escaped}\\b`, 'i').test(rawCloze)
+          ? rawCloze.replace(new RegExp(`\\b${escaped}\\b`, 'i'), `{{${cleanWord}}}`)
+          : `${rawCloze} ({{${cleanWord}}})`
+      : `We should use {{${cleanWord}}} naturally in real contexts.`;
     onAddCard({
-      word: newWord.trim(),
+      word: cleanWord,
       ipa: newIpa.trim(),
-      meaningVi: newMeaning.trim(),
-      clozeSentence:
-        newCloze.trim() || `We should use {{${newWord.trim()}}} naturally in real contexts.`,
+      meaningVi: cleanMeaning,
+      clozeSentence: formattedCloze,
       deck: newDeck.trim() || 'Custom Mined Deck',
     });
     setNewWord('');
@@ -336,27 +401,43 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
       .filter(Boolean);
     if (lines.length === 0) return;
 
-    let added = 0;
+    const batch: Array<{
+      word: string;
+      ipa: string;
+      meaningVi: string;
+      clozeSentence: string;
+      deck: string;
+    }> = [];
+    const seenWords = new Set<string>();
+
     for (const line of lines.slice(0, 30)) {
-      const sepMatch = line.match(/^([a-zA-Z\s'-]{2,40}?)\s*(?:[-–—:|,\t])\s*(.+)$/);
+      // Require whitespace around ASCII hyphen so hyphenated English terms ("trade-off", "state-of-the-art") are never split
+      const sepMatch = line.match(/^([a-zA-Z][a-zA-Z\s'-]{0,44}?)(?:\s+[-–—]\s+|\s*[:|,\t–—]\s*)(.+)$/);
       const word = (sepMatch ? sepMatch[1] : line.replace(/[^a-zA-Z\s'-]/g, '')).trim();
-      if (!word) continue;
+      if (!word || seenWords.has(word.toLowerCase())) continue;
+      seenWords.add(word.toLowerCase());
       const lex = lookupCoreLexicon(word);
       const meaning = (sepMatch ? sepMatch[2].trim() : lex?.meaningVi) || `Từ vựng nhập hàng loạt (${word})`;
       const ipa = lex?.ipa ?? `/${wordToIpa(word)}/`;
-      onAddCard({
+      batch.push({
         word,
         ipa,
         meaningVi: meaning,
         clozeSentence: `We practiced {{${word}}} in our daily English immersion session.`,
         deck: newDeck.trim() || 'Bulk Imported Deck',
       });
-      added += 1;
+    }
+
+    if (batch.length === 0) return;
+    if (onAddCardsBatch) {
+      onAddCardsBatch(batch);
+    } else {
+      for (const item of batch) onAddCard(item);
+      onShowToast(`Đã xử lý nhập nhanh ${batch.length} từ vựng vào FSRS v5!`);
     }
     setBulkText('');
     setBulkMode(false);
     setShowAddForm(false);
-    onShowToast(`Đã xử lý nhập nhanh ${added} từ vựng vào FSRS v5!`);
   };
 
   const startEditCard = (card: FsrsCard) => {
@@ -897,10 +978,12 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
                   type="button"
                   className={quizStyle === 'match' ? 'on' : ''}
                   onClick={() => {
-                    setQuizStyle('match');
-                    setMatchedIds([]);
-                    setSelectedMatchWordId(null);
-                    setMatchSeconds(0);
+                    if (quizStyle !== 'match') {
+                      setQuizStyle('match');
+                      if (matchBoardIds.length === 0 || matchedIds.length >= matchBoardCards.length) {
+                        startMatchRound(matchRound);
+                      }
+                    }
                   }}
                 >
                   Ghép cặp tốc độ (Match)
@@ -910,7 +993,12 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
                 <span className="pill-stat green">Đúng: {quizScore}</span>
                 <span className="pill-stat amber">Combo: {quizStreak}x</span>
                 {quizStyle === 'match' && (
-                  <span className="pill-stat cyan mono">{matchSeconds}s</span>
+                  <>
+                    <span className="pill-stat cyan mono">{matchSeconds}s</span>
+                    {matchBestSec !== null && (
+                      <span className="tag mono">Kỷ lục: {matchBestSec}s</span>
+                    )}
+                  </>
                 )}
               </div>
             </div>
@@ -1049,16 +1137,22 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
                             }
                             if (selectedMatchWordId === c.id) {
                               playSuccessSound();
-                              setMatchedIds((prev) => [...prev, c.id]);
+                              const nextMatched = matchedIds.includes(c.id) ? matchedIds : [...matchedIds, c.id];
+                              setMatchedIds(nextMatched);
                               setSelectedMatchWordId(null);
                               setQuizScore((s) => s + 1);
                               setQuizStreak((s) => s + 1);
                               onRateCard(c.id, 3);
+                              if (nextMatched.length >= matchBoardCards.length && matchBoardCards.length > 0) {
+                                setMatchBestSec((best) => (best === null ? matchSeconds : Math.min(best, matchSeconds)));
+                              }
                             } else {
                               playErrorSound();
                               setQuizStreak(0);
+                              setMatchMistakes((m) => m + 1);
                               setMatchWrongId(c.id);
-                              window.setTimeout(() => setMatchWrongId(null), 450);
+                              if (matchWrongTimerRef.current) window.clearTimeout(matchWrongTimerRef.current);
+                              matchWrongTimerRef.current = window.setTimeout(() => setMatchWrongId(null), 450);
                             }
                           }}
                         >
@@ -1084,15 +1178,17 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
                       flexWrap: 'wrap',
                     }}
                   >
-                    <span>Xuất sắc! Hoàn thành bảng ghép cặp trong {matchSeconds} giây (+FSRS cập nhật)</span>
+                    <span>
+                      Xuất sắc! Hoàn thành bảng ghép cặp trong {matchSeconds} giây
+                      {matchMistakes === 0 ? ' (0 lỗi · Chuẩn xác!)' : ` (${matchMistakes} lần nhầm)`}
+                    </span>
                     <button
                       type="button"
                       className="pb sm"
                       onClick={() => {
-                        setMatchRound((r) => r + 1);
-                        setMatchedIds([]);
-                        setSelectedMatchWordId(null);
-                        setMatchSeconds(0);
+                        const nextRound = matchRound + 1;
+                        setMatchRound(nextRound);
+                        startMatchRound(nextRound);
                       }}
                     >
                       Chơi ván mới →

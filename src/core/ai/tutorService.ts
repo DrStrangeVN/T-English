@@ -305,20 +305,65 @@ function upgradeSentenceToC1(text: string): string {
     .replace(/\bget better\b/gi, 'improve markedly');
 }
 
+export function normalizeConversationMessages(
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>
+): { leadingContext: string; messages: Array<{ role: 'user' | 'assistant'; content: string }> } {
+  const cleaned = messages
+    .map((m) => ({ role: m.role, content: String(m.content || '').trim() }))
+    .filter((m) => m.content.length > 0);
+
+  const leadingAssistant: string[] = [];
+  let startIdx = 0;
+  while (startIdx < cleaned.length && cleaned[startIdx].role === 'assistant') {
+    leadingAssistant.push(cleaned[startIdx].content);
+    startIdx += 1;
+  }
+
+  const merged: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  for (let i = startIdx; i < cleaned.length; i += 1) {
+    const item = cleaned[i];
+    const prev = merged[merged.length - 1];
+    if (prev && prev.role === item.role) {
+      prev.content = `${prev.content}\n\n${item.content}`;
+    } else {
+      merged.push({ ...item });
+    }
+  }
+
+  if (merged.length === 0) {
+    merged.push({ role: 'user', content: 'Let us begin the conversation.' });
+  }
+
+  return {
+    leadingContext:
+      leadingAssistant.length > 0
+        ? ` Previous assistant opening already delivered to learner: "${leadingAssistant.join(' ')}".`
+        : '',
+    messages: merged,
+  };
+}
+
 export function analyzeUtteranceLocally(userText: string): TurnCorrection {
   const trimmed = userText.trim() || 'I think this system design is very important.';
   let corrected = trimmed;
   const explanations: string[] = [];
-  const issueSnippets: string[] = [];
+  const matchedSpans: Array<{ start: number; end: number }> = [];
   let detectedMistakePattern: string | undefined;
 
   for (const rule of GRAMMAR_RULES) {
+    rule.pattern.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = rule.pattern.exec(trimmed)) !== null) {
+      if (m[0].length === 0) break;
+      matchedSpans.push({ start: m.index, end: m.index + m[0].length });
+      if (!rule.pattern.global) break;
+    }
+
     rule.pattern.lastIndex = 0;
     if (rule.pattern.test(corrected)) {
       rule.pattern.lastIndex = 0;
       corrected = corrected.replace(rule.pattern, rule.fix);
       explanations.push(rule.explainVi);
-      issueSnippets.push(rule.issueSnippet);
       if (!detectedMistakePattern) detectedMistakePattern = rule.memoryLabel;
     }
   }
@@ -332,18 +377,27 @@ export function analyzeUtteranceLocally(userText: string): TurnCorrection {
   }
 
   const highlightedIssues: Array<{ text: string; isError: boolean }> = [];
-  if (issueSnippets.length > 0) {
-    const lowerOrig = trimmed.toLowerCase();
-    const firstSnippet = issueSnippets[0].toLowerCase();
-    const idx = lowerOrig.indexOf(firstSnippet);
-    if (idx !== -1) {
-      if (idx > 0) highlightedIssues.push({ text: trimmed.slice(0, idx), isError: false });
-      highlightedIssues.push({ text: trimmed.slice(idx, idx + firstSnippet.length), isError: true });
-      if (idx + firstSnippet.length < trimmed.length) {
-        highlightedIssues.push({ text: trimmed.slice(idx + firstSnippet.length), isError: false });
+  if (matchedSpans.length > 0) {
+    matchedSpans.sort((a, b) => a.start - b.start || b.end - a.end);
+    const mergedSpans: Array<{ start: number; end: number }> = [];
+    for (const sp of matchedSpans) {
+      const last = mergedSpans[mergedSpans.length - 1];
+      if (last && sp.start <= last.end) {
+        last.end = Math.max(last.end, sp.end);
+      } else {
+        mergedSpans.push({ ...sp });
       }
-    } else {
-      highlightedIssues.push({ text: trimmed, isError: false });
+    }
+    let cursor = 0;
+    for (const sp of mergedSpans) {
+      if (sp.start > cursor) {
+        highlightedIssues.push({ text: trimmed.slice(cursor, sp.start), isError: false });
+      }
+      highlightedIssues.push({ text: trimmed.slice(sp.start, sp.end), isError: true });
+      cursor = sp.end;
+    }
+    if (cursor < trimmed.length) {
+      highlightedIssues.push({ text: trimmed.slice(cursor), isError: false });
     }
   } else {
     highlightedIssues.push({ text: trimmed, isError: false });
@@ -355,7 +409,7 @@ export function analyzeUtteranceLocally(userText: string): TurnCorrection {
     .filter((w) => w.length >= 6)
     .slice(0, 3);
 
-  const score = Math.max(62, 95 - issueSnippets.length * 14);
+  const score = Math.max(62, 95 - explanations.length * 14);
   const explainVi =
     explanations.length > 0
       ? explanations.join(' ')
@@ -426,6 +480,11 @@ export async function callAIJsonCompletion(params: {
     return { ok: res.ok, status: res.status, text };
   };
 
+  const formatHttpError = (providerLabel: string, resp: { status: number; error?: string }): string => {
+    if (resp.status > 0) return `${providerLabel} HTTP ${resp.status}`;
+    return resp.error ? `${providerLabel}: ${resp.error}` : `${providerLabel} HTTP Network`;
+  };
+
   try {
     if (config.provider === 'openai') {
       if (!config.apiKey.trim()) return { ok: false, reason: 'Chưa nhập OpenAI API Key' };
@@ -438,9 +497,9 @@ export async function callAIJsonCompletion(params: {
           response_format: { type: 'json_object' },
           messages: [{ role: 'system', content: systemPrompt }, ...messages],
         },
-        false
+        true
       );
-      if (!resp.ok) return { ok: false, reason: `OpenAI HTTP ${resp.status || 'Network'}` };
+      if (!resp.ok) return { ok: false, reason: formatHttpError('OpenAI', resp) };
       const outer = parseJsonSafe<{ choices?: Array<{ message?: { content?: string } }> }>(resp.text);
       const parsed = parseJsonSafe<Record<string, unknown>>(outer?.choices?.[0]?.message?.content ?? '');
       return parsed ? { ok: true, data: parsed } : { ok: false, reason: 'OpenAI trả về JSON không hợp lệ' };
@@ -462,7 +521,7 @@ export async function callAIJsonCompletion(params: {
         },
         true
       );
-      if (!resp.ok) return { ok: false, reason: `Gateway HTTP ${resp.status || 'Network'}` };
+      if (!resp.ok) return { ok: false, reason: formatHttpError('Gateway', resp) };
       const outer = parseJsonSafe<{ choices?: Array<{ message?: { content?: string } }> }>(resp.text);
       const parsed = parseJsonSafe<Record<string, unknown>>(outer?.choices?.[0]?.message?.content ?? '');
       return parsed ? { ok: true, data: parsed } : { ok: false, reason: 'Gateway trả về JSON không hợp lệ' };
@@ -472,20 +531,21 @@ export async function callAIJsonCompletion(params: {
       if (!config.apiKey.trim()) return { ok: false, reason: 'Chưa nhập Gemini API Key' };
       const model = config.model || 'gemini-2.0-flash';
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+      const normalized = normalizeConversationMessages(messages);
       const resp = await postJson(
         url,
         { 'x-goog-api-key': config.apiKey.trim() },
         {
-          system_instruction: { parts: [{ text: systemPrompt }] },
-          contents: messages.map((m) => ({
+          system_instruction: { parts: [{ text: `${systemPrompt}${normalized.leadingContext}` }] },
+          contents: normalized.messages.map((m) => ({
             role: m.role === 'assistant' ? 'model' : 'user',
             parts: [{ text: m.content }],
           })),
           generationConfig: { responseMimeType: 'application/json' },
         },
-        false
+        true
       );
-      if (!resp.ok) return { ok: false, reason: `Gemini HTTP ${resp.status || 'Network'}` };
+      if (!resp.ok) return { ok: false, reason: formatHttpError('Gemini', resp) };
       const outer = parseJsonSafe<{ candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> }>(
         resp.text
       );
@@ -497,6 +557,7 @@ export async function callAIJsonCompletion(params: {
 
     if (config.provider === 'claude') {
       if (!config.apiKey.trim()) return { ok: false, reason: 'Chưa nhập Anthropic Claude API Key' };
+      const normalized = normalizeConversationMessages(messages);
       const resp = await postJson(
         'https://api.anthropic.com/v1/messages',
         {
@@ -507,12 +568,12 @@ export async function callAIJsonCompletion(params: {
           model: config.model || 'claude-3-5-sonnet-latest',
           max_tokens: 900,
           temperature,
-          system: `${systemPrompt} Always return valid JSON only with no extra text.`,
-          messages,
+          system: `${systemPrompt}${normalized.leadingContext} Always return valid JSON only with no extra text.`,
+          messages: normalized.messages,
         },
         true
       );
-      if (!resp.ok) return { ok: false, reason: `Claude HTTP ${resp.status || 'Network'}` };
+      if (!resp.ok) return { ok: false, reason: formatHttpError('Claude', resp) };
       const outer = parseJsonSafe<{ content?: Array<{ text?: string }> }>(resp.text);
       const parsed = parseJsonSafe<Record<string, unknown>>(outer?.content?.[0]?.text ?? '');
       return parsed ? { ok: true, data: parsed } : { ok: false, reason: 'Claude trả về JSON không hợp lệ' };
@@ -532,7 +593,7 @@ export async function callAIJsonCompletion(params: {
         },
         true
       );
-      if (!resp.ok) return { ok: false, reason: `Ollama HTTP ${resp.status || 'Network'}` };
+      if (!resp.ok) return { ok: false, reason: formatHttpError('Ollama', resp) };
       const outer = parseJsonSafe<{ message?: { content?: string } }>(resp.text);
       const parsed = parseJsonSafe<Record<string, unknown>>(outer?.message?.content ?? '');
       return parsed ? { ok: true, data: parsed } : { ok: false, reason: 'Ollama trả về JSON không hợp lệ' };

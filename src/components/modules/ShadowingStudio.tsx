@@ -69,6 +69,7 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
   const pitchSamplesRef = useRef<number[]>([]);
   const pitchTimerRef = useRef<number | null>(null);
   const loopTimerRef = useRef<number | null>(null);
+  const playGenRef = useRef(0);
 
   const loopingRef = useRef(looping);
   loopingRef.current = looping;
@@ -82,6 +83,10 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
   const activePair = contrast.pairs[quizPairIdx % contrast.pairs.length];
 
   const handleLoadWeakPhonemeDrill = () => {
+    playGenRef.current += 1;
+    stopSpeaking();
+    if (loopTimerRef.current) window.clearTimeout(loopTimerRef.current);
+    setIsPlaying(false);
     const sortedWeak = phonemeMastery
       ? Object.entries(phonemeMastery)
           .sort((a, b) => a[1] - b[1])
@@ -96,10 +101,12 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
     setInspectedPhoneme(picks[0].symbol);
     setResult(evaluatePronunciation(drillSentence, drillSentence));
     setSpokenText('');
+    setMicNote('');
     onShowToast(`Đã tạo bài tập riêng cho 3 âm yếu nhất: /${picks.map((p) => p.symbol).join('/, /')}/`);
   };
 
   const selectTrack = (idx: number) => {
+    playGenRef.current += 1;
     stopSpeaking();
     if (loopTimerRef.current) window.clearTimeout(loopTimerRef.current);
     setIsPlaying(false);
@@ -114,18 +121,22 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
 
   const handlePlay = () => {
     if (isPlaying) {
+      playGenRef.current += 1;
       stopSpeaking();
       if (loopTimerRef.current) window.clearTimeout(loopTimerRef.current);
       setIsPlaying(false);
       return;
     }
+    const gen = ++playGenRef.current;
     setIsPlaying(true);
-    let stepIdx = Math.max(0, SPEED_LADDER.findIndex((r) => Math.abs(r - rate) < 0.05));
+    let stepIdx = speedLadder ? 0 : Math.max(0, SPEED_LADDER.findIndex((r) => Math.abs(r - rate) < 0.05));
     const playOnce = (curRate: number) => {
+      if (!mountedRef.current || gen !== playGenRef.current) return;
       speakEnglish(customText, {
         accent: track.accent,
         rate: curRate,
         onEnd: () => {
+          if (!mountedRef.current || gen !== playGenRef.current) return;
           if (loopingRef.current || speedLadderRef.current) {
             const nextRate = speedLadderRef.current
               ? SPEED_LADDER[(stepIdx = (stepIdx + 1) % SPEED_LADDER.length)]
@@ -138,8 +149,9 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
         },
       });
     };
-    playOnce(speedLadder ? SPEED_LADDER[0] : rate);
+    const initialRate = speedLadder ? SPEED_LADDER[0] : rate;
     if (speedLadder) setRate(SPEED_LADDER[0]);
+    playOnce(initialRate);
   };
 
   useEffect(() => {
@@ -412,7 +424,7 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
                   </div>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  {[0.75, 0.9, 1.0, 1.25].map((sp) => (
+                  {SPEED_LADDER.map((sp) => (
                     <button
                       key={sp}
                       type="button"

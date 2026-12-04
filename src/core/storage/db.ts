@@ -177,14 +177,26 @@ export function bumpDailyActivity(
 
 /**
  * Applies a Streak Freeze shield to preserve today's or yesterday's streak continuity.
+ * Refuses to consume a freeze if there is no existing streak to bridge or protect.
  */
 export function applyStreakFreeze(stats: StudyStats, now = Date.now()): StudyStats {
   if (stats.streakFreezesLeft <= 0) return stats;
   const todayKey = getTodayIsoDate(now);
   if (stats.streakShieldUsedDate === todayKey) return stats;
   const yesterdayKey = getTodayIsoDate(now - 86_400_000);
-  const targetKey = (stats.dailyActivityLog[yesterdayKey] ?? 0) === 0 ? yesterdayKey : todayKey;
-  if ((stats.dailyActivityLog[targetKey] ?? 0) > 0) return stats;
+  const twoDaysAgoKey = getTodayIsoDate(now - 2 * 86_400_000);
+
+  const hasToday = (stats.dailyActivityLog[todayKey] ?? 0) > 0;
+  const hasYesterday = (stats.dailyActivityLog[yesterdayKey] ?? 0) > 0;
+  const hasTwoDaysAgo = (stats.dailyActivityLog[twoDaysAgoKey] ?? 0) > 0;
+
+  let targetKey: string | null = null;
+  if (!hasYesterday && hasTwoDaysAgo) {
+    targetKey = yesterdayKey;
+  } else if (hasYesterday && !hasToday) {
+    targetKey = todayKey;
+  }
+  if (!targetKey) return stats;
 
   const nextLog = {
     ...stats.dailyActivityLog,

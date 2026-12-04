@@ -373,7 +373,7 @@ export async function evaluateWritingWithAI(
     `You are an IELTS Writing examiner. Grade the essay against prompt "${prompt.title}": "${prompt.promptText}". ` +
     `Return strict JSON with keys: overallBand (number 0-9), taskResponse (number), coherenceCohesion (number), ` +
     `lexicalResource (number), grammaticalRange (number), coachSummaryVi (string), ` +
-    `rewrittenBand85 (optional concise Band 8.5 rewrite of the learner's key paragraph), ` +
+    `rewrittenBand85 (optional complete Band 8.5 upgraded version preserving the learner's arguments), ` +
     `inlineDiffs (optional array of {originalSpan, replacement, category: "Grammar"|"Lexical Upgrade"|"Cohesion", reasonVi}).`;
 
   const completion = await callAIJsonCompletion({

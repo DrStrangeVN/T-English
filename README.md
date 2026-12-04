@@ -11,7 +11,7 @@
 6. **FSRS v5, Speed Match Board, AI Auto-Fill & Bulk Import**: 54+ thẻ A1–C2 kèm YouGlish US/UK/AUS, **Tự điền AI / IPA**, **Nhập nhanh hàng loạt**, **Quiz Sprint + Ghép cặp tốc độ (Match Board)**, **Thông báo từ vựng tự động** (In-App + Native macOS Desktop HUD), Gốc từ Membean & xuất Anki CSV.
 7. **Engoo 5-Step Dual-Sub Reader & Grammar X-Ray**: 8+ bài đọc A1–C2, phím tắt `A`/`S`/`D`, Popover `364px`, phân tích cú pháp sâu (Adverbial, Conditional, Relative, Passive Voice, Infinitive Purpose) & Retell kiểm tra tái sử dụng từ khóa.
 8. **Hiệu năng & Trải nghiệm macOS Native**: Tách data chunks giảm 44% kích thước main bundle, `useDeferredValue` cho tìm kiếm mượt, **Audio Prefetcher** cho VieNeu 48kHz, **macOS Native Edit Menu (`⌘C/⌘V/⌘X/⌘A/⌘Z`)**, **`⌘K` tra từ điển tức thì** & bảng phím tắt `?`.
-9. **T-English Local MCP Server (`mcp-server/t-english-mcp.mjs`)**: Chuẩn JSON-RPC 2.0 over stdio với **10 tools, 4 resources, 3 prompts**, đồng bộ hai chiều thời gian thực với `/Applications/T-English.app` qua `~/Library/Application Support/T-English/{mcp-state,mcp-inbox}.json`.
+9. **T-English Local MCP Server (`mcp-server/t-english-mcp.mjs`)**: Chuẩn JSON-RPC 2.0 over stdio với **10 tools, 4 resources, 3 prompts**, đồng bộ hai chiều không race condition với `/Applications/T-English.app` qua `~/Library/Application Support/T-English/{mcp-state.json, mcp-inbox/}` (được đóng gói sẵn bên trong app bundle).
 
 ## Kết Nối MCP (Antigravity / Claude Desktop / Cursor / Codex)
 
@@ -20,7 +20,7 @@
   "mcpServers": {
     "t-english": {
       "command": "node",
-      "args": ["/Users/steven/Downloads/T-English/mcp-server/t-english-mcp.mjs"]
+      "args": ["/Applications/T-English.app/Contents/Resources/mcp-server/t-english-mcp.mjs"]
     }
   }
 }

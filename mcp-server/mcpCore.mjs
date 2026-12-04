@@ -1,18 +1,40 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 /**
  * T-English MCP Core Engine (Zero-dependency Node ESM)
  * Provides 10 learning tools, 4 live resources, and 3 coaching prompts over MCP JSON-RPC 2.0,
- * synced two-way with T-English.app via ~/Library/Application Support/T-English/{mcp-state,mcp-inbox}.json.
+ * synced two-way with T-English.app via ~/Library/Application Support/T-English/{mcp-state.json, mcp-inbox/}.
  */
 
+export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 export const MCP_PROTOCOL_VERSION = '2024-11-05';
 export const MCP_SERVER_INFO = {
   name: 't-english-mcp',
   version: '4.0.0',
 };
+
+let uniqueIdCounter = 0;
+function nextUniqueSuffix() {
+  uniqueIdCounter += 1;
+  return `${uniqueIdCounter}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function safeFiniteNumber(value, fallback, min, max) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return clamp(num, min, max);
+}
+
+function todayIsoDate(now = Date.now()) {
+  const d = new Date(now);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
 
 const FSRS_WEIGHTS = [
   0.40255, 1.18385, 3.173, 15.69105,
@@ -87,8 +109,18 @@ function nextInterval(stability, desiredRetention = 0.9) {
   return clamp(Math.round(raw), 1, 36500);
 }
 
+export function nextShortTermStability(s, rating) {
+  const w = FSRS_WEIGHTS;
+  const nextS = (s || 1) * Math.exp(w[17] * (rating - 3 + w[18]));
+  return Math.max(0.1, nextS);
+}
+
 export function scheduleFsrsCard(card, rating, now = Date.now(), desiredRetention = 0.9) {
-  const rVal = clamp(Math.trunc(Number(rating) || 3), 1, 4);
+  const rawRating = Number(rating);
+  if (!Number.isInteger(rawRating) || rawRating < 1 || rawRating > 4) {
+    throw new Error('rating must be an integer 1, 2, 3, or 4.');
+  }
+  const rVal = rawRating;
   const w = FSRS_WEIGHTS;
   const elapsedDays = card.lastReview ? Math.max(0, (now - card.lastReview) / MS_PER_DAY) : 0;
   let nextS;
@@ -118,17 +150,27 @@ export function scheduleFsrsCard(card, rating, now = Date.now(), desiredRetentio
     const rawD = (card.difficulty || 5) + deltaD * ((10 - (card.difficulty || 5)) / 9);
     const initD4 = clamp(w[4] - Math.exp(w[5] * 3) + 1, 1, 10);
     nextD = clamp(w[7] * initD4 + (1 - w[7]) * rawD, 1, 10);
+    const isSameDayShortTerm =
+      elapsedDays < 1 && (card.state === 'learning' || card.state === 'relearning');
     if (rVal === 1) {
-      const sMin = w[11] * Math.pow(card.difficulty || 5, -w[12]) * (Math.pow((card.stability || 1) + 1, w[13]) - 1) * Math.exp((1 - r) * w[14]);
-      nextS = Math.max(0.1, Math.min(card.stability || 1, sMin));
+      if (isSameDayShortTerm) {
+        nextS = nextShortTermStability(card.stability || 1, rVal);
+      } else {
+        const sMin = w[11] * Math.pow(card.difficulty || 5, -w[12]) * (Math.pow((card.stability || 1) + 1, w[13]) - 1) * Math.exp((1 - r) * w[14]);
+        nextS = Math.max(0.1, Math.min(card.stability || 1, sMin));
+      }
       nextState = 'relearning';
       if (card.state === 'review') lapses += 1;
       due = now + 10 * 60_000;
     } else {
-      const hardPen = rVal === 2 ? w[15] : 1;
-      const easyBonus = rVal === 4 ? w[16] : 1;
-      const gain = Math.exp(w[8]) * (11 - (card.difficulty || 5)) * Math.pow(card.stability || 1, -w[9]) * (Math.exp((1 - r) * w[10]) - 1) * hardPen * easyBonus;
-      nextS = Math.max(0.1, (card.stability || 1) * (1 + gain));
+      if (isSameDayShortTerm) {
+        nextS = nextShortTermStability(card.stability || 1, rVal);
+      } else {
+        const hardPen = rVal === 2 ? w[15] : 1;
+        const easyBonus = rVal === 4 ? w[16] : 1;
+        const gain = Math.exp(w[8]) * (11 - (card.difficulty || 5)) * Math.pow(card.stability || 1, -w[9]) * (Math.exp((1 - r) * w[10]) - 1) * hardPen * easyBonus;
+        nextS = Math.max(0.1, (card.stability || 1) * (1 + gain));
+      }
       nextState = 'review';
       scheduledDays = nextInterval(nextS, desiredRetention);
       if (rVal === 2) scheduledDays = Math.max(1, Math.min(scheduledDays, Math.round((card.scheduledDays || 1) * 1.2) || 1));
@@ -154,7 +196,7 @@ export function scheduleFsrsCard(card, rating, now = Date.now(), desiredRetentio
 function atomicWriteJson(filePath, data) {
   const dir = join(filePath, '..');
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}-${nextUniqueSuffix()}.tmp`;
   writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
   renameSync(tmpPath, filePath);
 }
@@ -205,19 +247,43 @@ export function readMcpState(dataDir) {
   }
 }
 
-export function enqueueMcpCommand(dataDir, command) {
-  const inboxPath = join(dataDir, 'mcp-inbox.json');
-  let queue = [];
-  if (existsSync(inboxPath)) {
-    try {
-      const existing = JSON.parse(readFileSync(inboxPath, 'utf8'));
-      if (Array.isArray(existing)) queue = existing;
-    } catch {
-      queue = [];
+export function enqueueMcpCommand(dataDir, command, now = Date.now()) {
+  const inboxDir = join(dataDir, 'mcp-inbox');
+  if (!existsSync(inboxDir)) mkdirSync(inboxDir, { recursive: true });
+  const suffix = nextUniqueSuffix();
+  const cmdId = `cmd-${now}-${suffix}`;
+  const entry = { id: cmdId, createdAt: now, ...command };
+  const fileName = `${String(now).padStart(15, '0')}-${process.pid}-${suffix}.json`;
+  atomicWriteJson(join(inboxDir, fileName), entry);
+  return entry;
+}
+
+export function readPendingMcpInbox(dataDir) {
+  const items = [];
+  const inboxDir = join(dataDir, 'mcp-inbox');
+  if (existsSync(inboxDir)) {
+    const files = readdirSync(inboxDir)
+      .filter((f) => f.endsWith('.json') && !f.endsWith('.tmp'))
+      .sort();
+    for (const f of files) {
+      try {
+        const parsed = JSON.parse(readFileSync(join(inboxDir, f), 'utf8'));
+        if (parsed && typeof parsed === 'object') items.push(parsed);
+      } catch {
+        // skip corrupted file
+      }
     }
   }
-  queue.push({ id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, createdAt: Date.now(), ...command });
-  atomicWriteJson(inboxPath, queue.slice(-50));
+  const legacyPath = join(dataDir, 'mcp-inbox.json');
+  if (existsSync(legacyPath)) {
+    try {
+      const legacy = JSON.parse(readFileSync(legacyPath, 'utf8'));
+      if (Array.isArray(legacy)) items.push(...legacy);
+    } catch {
+      // ignore corrupted legacy file
+    }
+  }
+  return items;
 }
 
 function estimateRoughIpa(word) {
@@ -432,7 +498,7 @@ export function executeTool(name, args = {}, options = {}) {
 
     case 'list_due_cards': {
       const filter = args.filter || 'due';
-      const limit = clamp(Number(args.limit || 20), 1, 100);
+      const limit = Math.trunc(safeFiniteNumber(args.limit, 20, 1, 100));
       const q = String(args.query || '').trim().toLowerCase();
       let pool = state.cards;
       if (filter === 'due') pool = pool.filter((c) => c.state === 'new' || c.due <= now);
@@ -491,7 +557,7 @@ export function executeTool(name, args = {}, options = {}) {
       const deck = String(args.deck || 'MCP Mined Deck').trim() || 'MCP Mined Deck';
       const cefr = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'].includes(args.cefr) ? args.cefr : 'B2';
       const newCard = {
-        id: `mcp-card-${now}`,
+        id: `mcp-card-${now}-${nextUniqueSuffix()}`,
         word,
         ipa,
         pos: 'vocab',
@@ -518,13 +584,16 @@ export function executeTool(name, args = {}, options = {}) {
       };
       const nextState = { ...state, updatedAt: Math.max(now, (state.updatedAt || 0) + 1), cards: [newCard, ...state.cards] };
       atomicWriteJson(join(dataDir, 'mcp-state.json'), nextState);
-      enqueueMcpCommand(dataDir, { type: 'add_flashcard', payload: newCard });
+      enqueueMcpCommand(dataDir, { type: 'add_flashcard', payload: newCard }, now);
       return { added: true, syncedToInbox: true, card: newCard };
     }
 
     case 'review_flashcard': {
-      const rating = clamp(Math.trunc(Number(args.rating || 0)), 1, 4);
-      if (!args.rating || rating < 1 || rating > 4) throw new Error('rating must be 1, 2, 3, or 4.');
+      const rawRating = Number(args.rating);
+      if (args.rating === undefined || args.rating === null || args.rating === '' || !Number.isInteger(rawRating) || rawRating < 1 || rawRating > 4) {
+        throw new Error('rating must be an integer 1, 2, 3, or 4.');
+      }
+      const rating = rawRating;
       const target = state.cards.find(
         (c) =>
           (args.cardId && c.id === args.cardId) ||
@@ -532,13 +601,26 @@ export function executeTool(name, args = {}, options = {}) {
       );
       if (!target) throw new Error('Flashcard not found in synced T-English state.');
       const updated = scheduleFsrsCard(target, rating, now, state.settings.desiredRetention || 0.9);
+      const todayKey = todayIsoDate(now);
+      const nextLog = {
+        ...(state.stats.dailyActivityLog || {}),
+        [todayKey]: Number(state.stats.dailyActivityLog?.[todayKey] || 0) + 1,
+      };
       const nextState = {
         ...state,
         updatedAt: Math.max(now, (state.updatedAt || 0) + 1),
         cards: state.cards.map((c) => (c.id === target.id ? updated : c)),
+        stats: {
+          ...state.stats,
+          dailyMinutesDone: Number(state.stats.dailyMinutesDone || 0) + 1,
+          immersionMinutes: Number(state.stats.immersionMinutes || 0) + 1,
+          xpTotal: Number(state.stats.xpTotal || 0) + (rating >= 3 ? 15 : 5),
+          lastActiveDate: todayKey,
+          dailyActivityLog: nextLog,
+        },
       };
       atomicWriteJson(join(dataDir, 'mcp-state.json'), nextState);
-      enqueueMcpCommand(dataDir, { type: 'review_flashcard', payload: { cardId: target.id, rating } });
+      enqueueMcpCommand(dataDir, { type: 'review_flashcard', payload: { cardId: target.id, rating } }, now);
       return {
         reviewed: true,
         word: updated.word,
@@ -554,14 +636,18 @@ export function executeTool(name, args = {}, options = {}) {
       const card = args.word
         ? state.cards.find((c) => String(c.word || '').toLowerCase() === String(args.word).trim().toLowerCase())
         : state.cards.find((c) => c.state === 'new' || c.due <= now) || state.cards[0];
-      enqueueMcpCommand(dataDir, {
-        type: 'trigger_vocab_hud',
-        payload: {
-          cardId: card?.id || '',
-          word: card?.word || args.word || '',
-          style: args.style === 'flash' ? 'flash' : 'quiz',
+      enqueueMcpCommand(
+        dataDir,
+        {
+          type: 'trigger_vocab_hud',
+          payload: {
+            cardId: card?.id || '',
+            word: card?.word || args.word || '',
+            style: args.style === 'flash' ? 'flash' : 'quiz',
+          },
         },
-      });
+        now
+      );
       return {
         queued: true,
         targetWord: card?.word || args.word || 'next-due-card',
@@ -609,7 +695,7 @@ export function executeTool(name, args = {}, options = {}) {
 
     case 'grade_ielts_writing': {
       const essay = String(args.essay || '').trim();
-      const minWords = Math.max(50, Number(args.minWords || 150));
+      const minWords = Math.trunc(safeFiniteNumber(args.minWords, 150, 50, 2000));
       const words = essay ? essay.split(/\s+/).filter(Boolean) : [];
       if (words.length === 0) throw new Error('essay cannot be empty.');
       const analysis = executeTool('analyze_english_text', { text: essay }, options);
@@ -648,7 +734,7 @@ export function executeTool(name, args = {}, options = {}) {
     }
 
     case 'generate_study_plan': {
-      const minutes = clamp(Number(args.minutes || 25), 5, 120);
+      const minutes = Math.trunc(safeFiniteNumber(args.minutes, 25, 5, 120));
       const focus = args.focus || 'balanced';
       const dash = executeTool('get_learning_dashboard', {}, options);
       const topWeak = dash.weakestPhonemes.slice(0, 2).map((p) => p.symbol).join(', ') || '/θ/, /ð/';
@@ -672,7 +758,7 @@ export function executeTool(name, args = {}, options = {}) {
         .filter((l) => l.length > 4);
       if (lines.length === 0) throw new Error('body must contain at least one sentence.');
       const article = {
-        id: `mcp-art-${now}`,
+        id: `mcp-art-${now}-${nextUniqueSuffix()}`,
         kind: 'YouTube Transcript',
         title,
         source: String(args.source || 'Imported via MCP'),
@@ -694,7 +780,7 @@ export function executeTool(name, args = {}, options = {}) {
         customArticles: [article, ...state.customArticles].slice(0, 30),
       };
       atomicWriteJson(join(dataDir, 'mcp-state.json'), nextState);
-      enqueueMcpCommand(dataDir, { type: 'import_article', payload: article });
+      enqueueMcpCommand(dataDir, { type: 'import_article', payload: article }, now);
       return { imported: true, articleId: article.id, sentenceCount: article.sentences.length };
     }
 
@@ -728,7 +814,7 @@ export function readResource(uri, options = {}) {
 export function getPromptMessages(name, args = {}, options = {}) {
   const dash = executeTool('get_learning_dashboard', {}, options);
   if (name === 'daily_coach_briefing') {
-    const mins = Number(args.minutes || 25);
+    const mins = Math.trunc(safeFiniteNumber(args.minutes, 25, 5, 120));
     return {
       description: 'Daily English coaching briefing grounded in live T-English metrics.',
       messages: [
@@ -779,23 +865,35 @@ export function getPromptMessages(name, args = {}, options = {}) {
  * Handles a single MCP JSON-RPC 2.0 request object and returns a JSON-RPC response (or null for notifications).
  */
 export function handleMcpRequest(msg, options = {}) {
-  if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0') {
     return { jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32600, message: 'Invalid JSON-RPC 2.0 request' } };
   }
 
-  const { id, method, params = {} } = msg;
-  // Notifications have no id and require no response
-  if (id === undefined && typeof method === 'string' && method.startsWith('notifications/')) {
+  const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
+  const id = msg.id;
+  const method = msg.method;
+  const params = msg.params && typeof msg.params === 'object' && !Array.isArray(msg.params) ? msg.params : {};
+
+  // JSON-RPC 2.0 notifications omit "id" and must never receive a response
+  if (!hasId) {
     return null;
+  }
+
+  if (typeof method !== 'string' || !method) {
+    return { jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid JSON-RPC 2.0 method' } };
   }
 
   try {
     if (method === 'initialize') {
+      const requestedVersion = typeof params.protocolVersion === 'string' ? params.protocolVersion : '';
+      const negotiatedVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
+        ? requestedVersion
+        : MCP_PROTOCOL_VERSION;
       return {
         jsonrpc: '2.0',
         id,
         result: {
-          protocolVersion: MCP_PROTOCOL_VERSION,
+          protocolVersion: negotiatedVersion,
           capabilities: {
             tools: { listChanged: false },
             resources: { subscribe: false, listChanged: false },
@@ -815,8 +913,11 @@ export function handleMcpRequest(msg, options = {}) {
     }
 
     if (method === 'tools/call') {
-      const toolName = params?.name;
-      const toolArgs = params?.arguments || {};
+      const toolName = params.name;
+      const toolArgs =
+        params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+          ? params.arguments
+          : {};
       try {
         const result = executeTool(toolName, toolArgs, options);
         return {
@@ -842,8 +943,12 @@ export function handleMcpRequest(msg, options = {}) {
       return { jsonrpc: '2.0', id, result: { resources: MCP_RESOURCES } };
     }
 
+    if (method === 'resources/templates/list') {
+      return { jsonrpc: '2.0', id, result: { resourceTemplates: [] } };
+    }
+
     if (method === 'resources/read') {
-      const uri = params?.uri;
+      const uri = params.uri;
       const data = readResource(uri, options);
       return {
         jsonrpc: '2.0',
@@ -859,7 +964,11 @@ export function handleMcpRequest(msg, options = {}) {
     }
 
     if (method === 'prompts/get') {
-      const promptRes = getPromptMessages(params?.name, params?.arguments || {}, options);
+      const promptArgs =
+        params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+          ? params.arguments
+          : {};
+      const promptRes = getPromptMessages(params.name, promptArgs, options);
       return { jsonrpc: '2.0', id, result: promptRes };
     }
 

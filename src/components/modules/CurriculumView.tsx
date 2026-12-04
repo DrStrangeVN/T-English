@@ -489,10 +489,21 @@ export const CurriculumView: React.FC<CurriculumViewProps> = ({
                       className="gb sm hl"
                       style={{ flexShrink: 0 }}
                       onClick={() => {
-                        const escaped = pv.phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                        const cloze = new RegExp(escaped, 'i').test(pv.example)
-                          ? pv.example.replace(new RegExp(escaped, 'i'), `{{${pv.phrase}}}`)
-                          : `${pv.example} ({{${pv.phrase}}})`;
+                        const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                        const parts = pv.phrase.trim().split(/\s+/);
+                        const head = parts[0] ?? pv.phrase;
+                        const tail = parts.slice(1).map(escape).join('\\s+');
+                        const stem = head.endsWith('e') ? head.slice(0, -1) : head;
+                        const headFlex = `${escape(head)}(?:s|es|ed|ing)?|${escape(stem)}(?:ed|ing|es|s)|${escape(head)}[a-z](?:ed|ing)`;
+                        const flexRe = tail
+                          ? new RegExp(`\\b(?:${headFlex})\\s+${tail}\\b`, 'i')
+                          : new RegExp(`\\b(?:${headFlex})\\b`, 'i');
+                        const exactRe = new RegExp(escape(pv.phrase), 'i');
+                        const cloze = exactRe.test(pv.example)
+                          ? pv.example.replace(exactRe, (m) => `{{${m}}}`)
+                          : flexRe.test(pv.example)
+                            ? pv.example.replace(flexRe, (m) => `{{${m}}}`)
+                            : `${pv.example} ({{${pv.phrase}}})`;
                         onSavePhraseToFsrs({
                           word: pv.phrase,
                           ipa: pv.ipa,

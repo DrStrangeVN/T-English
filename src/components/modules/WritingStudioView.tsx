@@ -35,6 +35,7 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
     writingDrafts[initialPrompt.id] ?? initialPrompt.starterDraft
   );
   const [evaluation, setEvaluation] = useState<WritingEvaluationResult | null>(null);
+  const [preRewriteEssay, setPreRewriteEssay] = useState<string | null>(null);
   const [isGrading, setIsGrading] = useState(false);
   const [showModels, setShowModels] = useState(false);
   const [timerActive, setTimerActive] = useState(false);
@@ -61,6 +62,7 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
     const next = WRITING_PROMPTS[idx] ?? WRITING_PROMPTS[0];
     setEssay(writingDrafts[next.id] ?? next.starterDraft);
     setEvaluation(null);
+    setPreRewriteEssay(null);
     setTimerActive(false);
     setSecondsLeft(next.timeLimitMin * 60);
   };
@@ -94,16 +96,32 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
     }
   };
 
-  const handleApplyDiff = (originalSpan: string, replacement: string, reasonVi: string) => {
+  const handleApplyDiff = (diffId: string, originalSpan: string, replacement: string, reasonVi: string) => {
     const firstOpt = replacement.split('/')[0].trim();
     const pattern = new RegExp(escapeRegExp(originalSpan), 'i');
     const nextEssay = pattern.test(essay)
       ? essay.replace(pattern, firstOpt)
       : `${essay.trim()} ${firstOpt}`.trim();
     updateEssayText(nextEssay);
-    onSavePhraseToFsrs(firstOpt, reasonVi, `${firstOpt} (${prompt.title})`);
-    const updatedEval = evaluateWriting(nextEssay, prompt);
-    setEvaluation(updatedEval);
+    onSavePhraseToFsrs(
+      firstOpt,
+      reasonVi,
+      `In academic writing, use {{${firstOpt}}} instead of "${originalSpan}".`
+    );
+    const updatedLocal = evaluateWriting(nextEssay, prompt);
+    setEvaluation((prev) => {
+      if (prev?.source === 'live') {
+        return {
+          ...prev,
+          wordCount: updatedLocal.wordCount,
+          sentenceCount: updatedLocal.sentenceCount,
+          academicWordRatio: updatedLocal.academicWordRatio,
+          cohesiveDeviceCount: updatedLocal.cohesiveDeviceCount,
+          inlineDiffs: prev.inlineDiffs.filter((item) => item.id !== diffId),
+        };
+      }
+      return updatedLocal;
+    });
   };
 
   const mm = String(Math.floor(secondsLeft / 60)).padStart(2, '0');
@@ -524,18 +542,34 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
                     gap: 6,
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                     <b style={{ fontSize: 12, color: 'var(--cyan)' }}>Bản nâng cấp Band 8.5 từ AI Examiner</b>
-                    <button
-                      type="button"
-                      className="gb sm hl"
-                      onClick={() => {
-                        updateEssayText(evaluation.rewrittenBand85!);
-                        onShowToast('Đã nạp bản viết nâng cấp Band 8.5 vào trình soạn thảo');
-                      }}
-                    >
-                      Áp dụng vào bài
-                    </button>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      {preRewriteEssay !== null && (
+                        <button
+                          type="button"
+                          className="gb sm"
+                          onClick={() => {
+                            updateEssayText(preRewriteEssay);
+                            setPreRewriteEssay(null);
+                            onShowToast('Đã hoàn tác về bản viết gốc của bạn');
+                          }}
+                        >
+                          Hoàn tác bản gốc
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="gb sm hl"
+                        onClick={() => {
+                          if (preRewriteEssay === null) setPreRewriteEssay(essay);
+                          updateEssayText(evaluation.rewrittenBand85!);
+                          onShowToast('Đã nạp bản viết nâng cấp Band 8.5 vào trình soạn thảo');
+                        }}
+                      >
+                        Áp dụng vào bài
+                      </button>
+                    </div>
                   </div>
                   <div style={{ fontSize: 12.5, lineHeight: 1.55 }}>{evaluation.rewrittenBand85}</div>
                 </div>
@@ -581,7 +615,7 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
                         <button
                           type="button"
                           className="gb sm"
-                          onClick={() => handleApplyDiff(d.originalSpan, d.replacement, d.reasonVi)}
+                          onClick={() => handleApplyDiff(d.id, d.originalSpan, d.replacement, d.reasonVi)}
                         >
                           Áp dụng &amp; Lưu
                         </button>
