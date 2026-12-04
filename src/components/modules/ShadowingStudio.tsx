@@ -4,6 +4,7 @@ import { MINIMAL_PAIRS_DATA } from '../../data/minimalPairs';
 import {
   estimatePitchHz,
   evaluatePronunciation,
+  IPA_44_PHONEMES,
   tokenizeIpa,
   wordToIpa,
   type SentencePronunciationResult,
@@ -20,11 +21,15 @@ import { VocalTractSVG } from '../common/VocalTractSVG';
 import { IconMic, IconPlay, IconRepeat, IconVolume } from '../icons/Icons';
 
 interface ShadowingStudioProps {
+  phonemeMastery?: Record<string, number>;
   onRecordScore: (score: number, weakSymbols: string[]) => void;
   onShowToast: (msg: string) => void;
 }
 
+const SPEED_LADDER = [0.75, 0.9, 1.0, 1.15] as const;
+
 export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
+  phonemeMastery,
   onRecordScore,
   onShowToast,
 }) => {
@@ -33,6 +38,7 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
   const [customText, setCustomText] = useState(SHADOWING_TRACKS[0].text);
   const [rate, setRate] = useState(1.0);
   const [looping, setLooping] = useState(false);
+  const [speedLadder, setSpeedLadder] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [spokenText, setSpokenText] = useState('');
@@ -66,12 +72,32 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
 
   const loopingRef = useRef(looping);
   loopingRef.current = looping;
+  const speedLadderRef = useRef(speedLadder);
+  speedLadderRef.current = speedLadder;
   const playActionRef = useRef<() => void>(() => undefined);
   const recordActionRef = useRef<() => void>(() => undefined);
 
   const track = SHADOWING_TRACKS[trackIdx];
   const contrast = MINIMAL_PAIRS_DATA[mpIdx] ?? MINIMAL_PAIRS_DATA[0];
   const activePair = contrast.pairs[quizPairIdx % contrast.pairs.length];
+
+  const handleLoadWeakPhonemeDrill = () => {
+    const sortedWeak = phonemeMastery
+      ? Object.entries(phonemeMastery)
+          .sort((a, b) => a[1] - b[1])
+          .slice(0, 3)
+          .map(([sym]) => IPA_44_PHONEMES.find((p) => p.symbol === sym))
+          .filter((p): p is NonNullable<typeof p> => Boolean(p))
+      : [IPA_44_PHONEMES[30], IPA_44_PHONEMES[31], IPA_44_PHONEMES[8]];
+
+    const picks = sortedWeak.length >= 3 ? sortedWeak : [IPA_44_PHONEMES[30], IPA_44_PHONEMES[31], IPA_44_PHONEMES[8]];
+    const drillSentence = `Think carefully about "${picks[0].example}", "${picks[1].example}", and "${picks[2].example}" as you articulate each ending sound clearly.`;
+    setCustomText(drillSentence);
+    setInspectedPhoneme(picks[0].symbol);
+    setResult(evaluatePronunciation(drillSentence, drillSentence));
+    setSpokenText('');
+    onShowToast(`Đã tạo bài tập riêng cho 3 âm yếu nhất: /${picks.map((p) => p.symbol).join('/, /')}/`);
+  };
 
   const selectTrack = (idx: number) => {
     stopSpeaking();
@@ -94,20 +120,26 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
       return;
     }
     setIsPlaying(true);
-    const playOnce = () => {
+    let stepIdx = Math.max(0, SPEED_LADDER.findIndex((r) => Math.abs(r - rate) < 0.05));
+    const playOnce = (curRate: number) => {
       speakEnglish(customText, {
         accent: track.accent,
-        rate,
+        rate: curRate,
         onEnd: () => {
-          if (loopingRef.current) {
-            loopTimerRef.current = window.setTimeout(playOnce, 600);
+          if (loopingRef.current || speedLadderRef.current) {
+            const nextRate = speedLadderRef.current
+              ? SPEED_LADDER[(stepIdx = (stepIdx + 1) % SPEED_LADDER.length)]
+              : curRate;
+            if (speedLadderRef.current) setRate(nextRate);
+            loopTimerRef.current = window.setTimeout(() => playOnce(nextRate), 600);
           } else {
             setIsPlaying(false);
           }
         },
       });
     };
-    playOnce();
+    playOnce(speedLadder ? SPEED_LADDER[0] : rate);
+    if (speedLadder) setRate(SPEED_LADDER[0]);
   };
 
   useEffect(() => {
@@ -339,6 +371,17 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
             Minimal Pairs &amp; Ending Sounds ({MINIMAL_PAIRS_DATA.length} cặp)
           </button>
         </div>
+
+        {studioTab === 'shadowing' && (
+          <button
+            type="button"
+            className="gb sm hl"
+            onClick={handleLoadWeakPhonemeDrill}
+            title="Tự tạo câu luyện phát âm nhắm đúng 3 âm IPA yếu nhất trong hồ sơ của bạn"
+          >
+            Luyện 3 âm yếu nhất
+          </button>
+        )}
       </div>
 
       {studioTab === 'shadowing' ? (
@@ -418,6 +461,14 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
                 >
                   <IconRepeat size={14} />
                   <span>AB-Loop {looping ? 'Bật' : 'Tắt'}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`gb sm ${speedLadder ? 'hl' : ''}`}
+                  onClick={() => setSpeedLadder((v) => !v)}
+                  title="Tự động tăng tốc dần 0.75x → 0.9x → 1.0x → 1.15x sau mỗi vòng lặp"
+                >
+                  <span>Speed Ladder {speedLadder ? 'Bật' : ''}</span>
                 </button>
                 {recordedAudioUrl && (
                   <>

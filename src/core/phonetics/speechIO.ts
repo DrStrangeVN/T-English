@@ -32,10 +32,11 @@ let runtimeState: SpeechRuntimeState = {
 };
 const speechListeners = new Set<(state: SpeechRuntimeState) => void>();
 
-// 40-entry LRU audio cache for instant replay in Shadowing, Flashcards & Vocab Notifications
+// 80-entry LRU audio cache for instant replay & prefetch in Shadowing, Flashcards & Vocab Notifications
 const audioBlobCache = new Map<string, Blob>();
-const MAX_AUDIO_CACHE = 40;
+const MAX_AUDIO_CACHE = 80;
 const audioServerSpeed = new WeakMap<Blob, number>();
+const prefetchInFlight = new Set<string>();
 
 function emitSpeechState(next: Partial<SpeechRuntimeState>): void {
   runtimeState = { ...runtimeState, ...next };
@@ -70,6 +71,11 @@ export function getSpeechEngineConfig(): TtsConfig {
 
 export function clearSpeechCache(): void {
   audioBlobCache.clear();
+  prefetchInFlight.clear();
+}
+
+export function getSpeechCacheSize(): number {
+  return audioBlobCache.size;
 }
 
 export function pcm16ToWavBytes(pcmBuffer: ArrayBuffer, sampleRate = 48_000): Uint8Array {
@@ -755,6 +761,29 @@ export async function synthesizeVieneuAudio(
   return blob;
 }
 
+/**
+ * Silently pre-warms the VieNeu audio cache for the next card/sentence so playback starts with 0ms wait.
+ */
+export function prefetchVieneuAudio(
+  text: string,
+  targetLang: 'en-US' | 'en-GB' | 'en-AU' | 'vi-VN' = 'vi-VN',
+  config: TtsConfig = activeTtsConfig
+): void {
+  const clean = text.trim();
+  if (!clean || !shouldRouteToVieneu(targetLang)) return;
+  const base = normalizeBaseUrl(config.vieneuUrl);
+  if (!base) return;
+  const serverSpeed = Math.min(1.5, Math.max(0.75, config.speed ?? 1.0));
+  const key = `${base}|${config.voiceId}|${serverSpeed.toFixed(2)}|${clean}`;
+  if (audioBlobCache.has(key) || prefetchInFlight.has(key)) return;
+  prefetchInFlight.add(key);
+  void synthesizeVieneuAudio(clean, config, serverSpeed)
+    .catch(() => null)
+    .finally(() => {
+      prefetchInFlight.delete(key);
+    });
+}
+
 function stopActiveVieneuAudio(): void {
   if (activeAudio) {
     try {
@@ -1179,6 +1208,81 @@ export function notifyMacStateSync(): void {
   } catch {
     // Web mode no-op
   }
+}
+
+export function syncMcpStateToMacHost(sanitizedStateJson: string): boolean {
+  try {
+    const win = window as unknown as {
+      webkit?: { messageHandlers?: { tenglish?: { postMessage: (msg: unknown) => void } } };
+    };
+    if (!win.webkit?.messageHandlers?.tenglish) return false;
+    win.webkit.messageHandlers.tenglish.postMessage({
+      action: 'syncMcpState',
+      content: sanitizedStateJson,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface MacMcpBridgeStatus {
+  available: boolean;
+  statePath: string;
+  inboxPath: string;
+  stateExists: boolean;
+  stateBytes: number;
+}
+
+export async function requestMcpStatusFromMacHost(): Promise<MacMcpBridgeStatus> {
+  const fallback: MacMcpBridgeStatus = {
+    available: false,
+    statePath: '~/Library/Application Support/T-English/mcp-state.json',
+    inboxPath: '~/Library/Application Support/T-English/mcp-inbox.json',
+    stateExists: false,
+    stateBytes: 0,
+  };
+  if (!hasNativeMacBridge() || typeof window === 'undefined') return fallback;
+  const requestId = `mcp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('tenglish-mcp-status', onResp);
+      resolve(fallback);
+    }, 3000);
+
+    const onResp = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        requestId: string;
+        statePath?: string;
+        inboxPath?: string;
+        stateExists?: boolean;
+        stateBytes?: number;
+      }>).detail;
+      if (!detail || detail.requestId !== requestId || settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      window.removeEventListener('tenglish-mcp-status', onResp);
+      resolve({
+        available: true,
+        statePath: detail.statePath || fallback.statePath,
+        inboxPath: detail.inboxPath || fallback.inboxPath,
+        stateExists: Boolean(detail.stateExists),
+        stateBytes: Number(detail.stateBytes || 0),
+      });
+    };
+
+    window.addEventListener('tenglish-mcp-status', onResp);
+    const win = window as unknown as {
+      webkit: { messageHandlers: { tenglish: { postMessage: (msg: unknown) => void } } };
+    };
+    win.webkit.messageHandlers.tenglish.postMessage({
+      action: 'getMcpBridgeStatus',
+      requestId,
+    });
+  });
 }
 
 export function exportTextFile(filename: string, content: string, mimeType = 'text/csv;charset=utf-8;'): void {

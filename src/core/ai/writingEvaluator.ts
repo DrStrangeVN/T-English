@@ -1,6 +1,5 @@
 import type { WritingPrompt } from '../../data/writingPrompts';
-import type { AIConfig } from './tutorService';
-import { hasNativeMacBridge, nativeHttpRequest } from '../phonetics/speechIO';
+import { callAIJsonCompletion, type AIConfig } from './tutorService';
 
 export interface WritingInlineDiff {
   id: string;
@@ -22,6 +21,7 @@ export interface WritingEvaluationResult {
   cohesiveDeviceCount: number;
   inlineDiffs: WritingInlineDiff[];
   coachSummaryVi: string;
+  rewrittenBand85?: string;
   source?: 'live' | 'builtin';
   fallbackReason?: string;
 }
@@ -44,6 +44,8 @@ const COHESIVE_DEVICES = [
   'on the other hand',
   'in conclusion',
   'conversely',
+  'notwithstanding',
+  'subsequently',
 ];
 
 const ACADEMIC_WORDS = [
@@ -78,6 +80,11 @@ const ACADEMIC_WORDS = [
   'pronounced',
   'deterministic',
   'intermittent',
+  'substantiate',
+  'ramifications',
+  'viable',
+  'catalyst',
+  'empirical',
 ];
 
 const DIFF_RULES: Array<{
@@ -99,6 +106,12 @@ const DIFF_RULES: Array<{
     reasonVi: '"Discuss" là ngoại động từ không dùng kèm "about".',
   },
   {
+    pattern: /\bdespite of\b/gi,
+    replacement: 'despite / notwithstanding',
+    category: 'Grammar',
+    reasonVi: '"Despite" không đi kèm "of". Có thể thay bằng "despite" hoặc "in spite of".',
+  },
+  {
     pattern: /\bin the other hand\b/gi,
     replacement: 'on the other hand',
     category: 'Cohesion',
@@ -111,10 +124,46 @@ const DIFF_RULES: Array<{
     reasonVi: 'Người bản xứ không viết "according to me" trong văn học thuật/IELTS.',
   },
   {
+    pattern: /\bin my opinion,?\s*i think\b/gi,
+    replacement: 'from my perspective',
+    category: 'Cohesion',
+    reasonVi: 'Lặp nghĩa ("in my opinion" + "I think"). Chỉ giữ một cụm mở đầu quan điểm.',
+  },
+  {
     pattern: /\bmore better\b/gi,
     replacement: 'substantially better / far more effective',
     category: 'Grammar',
     reasonVi: 'Không ghép "more" trước dạng so sánh hơn "better".',
+  },
+  {
+    pattern: /\bmore easier\b/gi,
+    replacement: 'considerably easier / far simpler',
+    category: 'Grammar',
+    reasonVi: 'Không dùng "more" trước tính từ so sánh hơn "easier".',
+  },
+  {
+    pattern: /\binformations\b/gi,
+    replacement: 'information / empirical data',
+    category: 'Grammar',
+    reasonVi: '"Information" là danh từ không đếm được, không thêm hậu tố số nhiều "-s".',
+  },
+  {
+    pattern: /\badvices\b/gi,
+    replacement: 'guidance / recommendations',
+    category: 'Grammar',
+    reasonVi: '"Advice" là danh từ không đếm được; dùng "recommendations" hoặc "guidance" trong IELTS.',
+  },
+  {
+    pattern: /\bmake a research\b/gi,
+    replacement: 'conduct research / carry out empirical studies',
+    category: 'Lexical Upgrade',
+    reasonVi: 'Collocation chuẩn học thuật là "conduct research", không dùng "make a research".',
+  },
+  {
+    pattern: /\bsuggest to ([a-z]+)\b/gi,
+    replacement: 'propose implementing / suggest adopting',
+    category: 'Grammar',
+    reasonVi: 'Sau "suggest" dùng V-ing hoặc mệnh đề "suggest that S + V", không dùng "suggest to V".',
   },
   {
     pattern: /\bvery good\b/gi,
@@ -127,6 +176,18 @@ const DIFF_RULES: Array<{
     replacement: 'paramount / pivotal',
     category: 'Lexical Upgrade',
     reasonVi: 'Thay "very important" bằng "paramount" hoặc "pivotal" chuẩn C1.',
+  },
+  {
+    pattern: /\bvery big\b/gi,
+    replacement: 'substantial / considerable',
+    category: 'Lexical Upgrade',
+    reasonVi: 'Nâng cấp "very big" thành "substantial" hoặc "pronounced" trong văn viết học thuật.',
+  },
+  {
+    pattern: /\bvery bad\b/gi,
+    replacement: 'severely detrimental / adverse',
+    category: 'Lexical Upgrade',
+    reasonVi: 'Thay "very bad" bằng "detrimental" hoặc "adverse" để tăng điểm Lexical Resource.',
   },
   {
     pattern: /\bvery common\b/gi,
@@ -202,6 +263,7 @@ export function evaluateWriting(text: string, prompt: WritingPrompt): WritingEva
 
   const inlineDiffs: WritingInlineDiff[] = [];
   DIFF_RULES.forEach((rule, idx) => {
+    rule.pattern.lastIndex = 0;
     const match = clean.match(rule.pattern);
     if (match) {
       inlineDiffs.push({
@@ -309,142 +371,92 @@ export async function evaluateWritingWithAI(
 
   const sysInstruction =
     `You are an IELTS Writing examiner. Grade the essay against prompt "${prompt.title}": "${prompt.promptText}". ` +
-    `Return strict JSON with keys: overallBand (number 0-9), taskResponse (number), coherenceCohesion (number), lexicalResource (number), grammaticalRange (number), coachSummaryVi (string).`;
+    `Return strict JSON with keys: overallBand (number 0-9), taskResponse (number), coherenceCohesion (number), ` +
+    `lexicalResource (number), grammaticalRange (number), coachSummaryVi (string), ` +
+    `rewrittenBand85 (optional concise Band 8.5 rewrite of the learner's key paragraph), ` +
+    `inlineDiffs (optional array of {originalSpan, replacement, category: "Grammar"|"Lexical Upgrade"|"Cohesion", reasonVi}).`;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 15_000);
+  const completion = await callAIJsonCompletion({
+    config,
+    systemPrompt: sysInstruction,
+    messages: [{ role: 'user', content: text }],
+    temperature: 0.3,
+    timeoutMs: 16_000,
+  });
 
-  try {
-    if (config.provider === 'openai' && config.apiKey.trim()) {
-      const res = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${config.apiKey.trim()}`,
-        },
-        body: JSON.stringify({
-          model: config.model || 'gpt-4o-mini',
-          temperature: 0.3,
-          response_format: { type: 'json_object' },
-          messages: [
-            { role: 'system', content: sysInstruction },
-            { role: 'user', content: text },
-          ],
-        }),
-      });
-      if (!res.ok) {
-        return { ...local, source: 'builtin', fallbackReason: `OpenAI HTTP ${res.status}` };
-      }
-      const data = await res.json();
-      const parsed = JSON.parse(data.choices?.[0]?.message?.content ?? '{}');
-      if (typeof parsed.overallBand === 'number') {
-        return {
-          ...local,
-          overallBand: roundHalfBand(parsed.overallBand, 2.0, 9.0),
-          taskResponse: typeof parsed.taskResponse === 'number' ? roundHalfBand(parsed.taskResponse, 2.0, 9.0) : local.taskResponse,
-          coherenceCohesion: typeof parsed.coherenceCohesion === 'number' ? roundHalfBand(parsed.coherenceCohesion, 2.0, 9.0) : local.coherenceCohesion,
-          lexicalResource: typeof parsed.lexicalResource === 'number' ? roundHalfBand(parsed.lexicalResource, 2.0, 9.0) : local.lexicalResource,
-          grammaticalRange: typeof parsed.grammaticalRange === 'number' ? roundHalfBand(parsed.grammaticalRange, 2.0, 9.0) : local.grammaticalRange,
-          coachSummaryVi: typeof parsed.coachSummaryVi === 'string' && parsed.coachSummaryVi ? parsed.coachSummaryVi : local.coachSummaryVi,
-          source: 'live',
-        };
-      }
-    }
-
-    if (config.provider === 'gemini' && config.apiKey.trim()) {
-      const model = config.model || 'gemini-2.0-flash';
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-      const res = await fetch(url, {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': config.apiKey.trim(),
-        },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: sysInstruction }] },
-          contents: [{ role: 'user', parts: [{ text }] }],
-          generationConfig: { responseMimeType: 'application/json' },
-        }),
-      });
-      if (!res.ok) {
-        return { ...local, source: 'builtin', fallbackReason: `Gemini HTTP ${res.status}` };
-      }
-      const data = await res.json();
-      const parsed = JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}');
-      if (typeof parsed.overallBand === 'number') {
-        return {
-          ...local,
-          overallBand: roundHalfBand(parsed.overallBand, 2.0, 9.0),
-          taskResponse: typeof parsed.taskResponse === 'number' ? roundHalfBand(parsed.taskResponse, 2.0, 9.0) : local.taskResponse,
-          coherenceCohesion: typeof parsed.coherenceCohesion === 'number' ? roundHalfBand(parsed.coherenceCohesion, 2.0, 9.0) : local.coherenceCohesion,
-          lexicalResource: typeof parsed.lexicalResource === 'number' ? roundHalfBand(parsed.lexicalResource, 2.0, 9.0) : local.lexicalResource,
-          grammaticalRange: typeof parsed.grammaticalRange === 'number' ? roundHalfBand(parsed.grammaticalRange, 2.0, 9.0) : local.grammaticalRange,
-          coachSummaryVi: typeof parsed.coachSummaryVi === 'string' && parsed.coachSummaryVi ? parsed.coachSummaryVi : local.coachSummaryVi,
-          source: 'live',
-        };
-      }
-    }
-
-    if (config.provider === 'ollama' && config.ollamaUrl.trim()) {
-      const ollamaPayload = JSON.stringify({
-        model: config.model || 'llama3.2',
-        stream: false,
-        format: 'json',
-        messages: [
-          { role: 'system', content: sysInstruction },
-          { role: 'user', content: text },
-        ],
-      });
-      const endpoint = `${config.ollamaUrl.replace(/\/$/, '')}/api/chat`;
-      let data: { message?: { content?: string } } | null = null;
-      if (hasNativeMacBridge()) {
-        const nr = await nativeHttpRequest({
-          url: endpoint,
-          method: 'POST',
-          body: ollamaPayload,
-          timeoutMs: 18_000,
-          eventChannel: 'http',
-        });
-        if (!nr.ok) {
-          return { ...local, source: 'builtin', fallbackReason: `Ollama HTTP ${nr.status || 'Network'}` };
-        }
-        data = JSON.parse(nr.text || '{}');
-      } else {
-        const res = await fetch(endpoint, {
-          method: 'POST',
-          signal: controller.signal,
-          headers: { 'Content-Type': 'application/json' },
-          body: ollamaPayload,
-        });
-        if (!res.ok) {
-          return { ...local, source: 'builtin', fallbackReason: `Ollama HTTP ${res.status}` };
-        }
-        data = await res.json();
-      }
-      const parsed = JSON.parse(data?.message?.content ?? '{}');
-      if (typeof parsed.overallBand === 'number') {
-        return {
-          ...local,
-          overallBand: roundHalfBand(parsed.overallBand, 2.0, 9.0),
-          coachSummaryVi: typeof parsed.coachSummaryVi === 'string' && parsed.coachSummaryVi ? parsed.coachSummaryVi : local.coachSummaryVi,
-          source: 'live',
-        };
-      }
-    }
-
+  if (!completion.ok) {
     return {
       ...local,
       source: 'builtin',
-      fallbackReason: 'Chưa cấu hình API Key / Endpoint hợp lệ — đang dùng bộ chấm cục bộ.',
+      fallbackReason: completion.reason,
     };
-  } catch (err) {
-    const reason = err instanceof Error && err.name === 'AbortError'
-      ? 'Hết thời gian chờ API (15s)'
-      : 'Không thể kết nối tới AI Provider';
-    return { ...local, source: 'builtin', fallbackReason: reason };
-  } finally {
-    clearTimeout(timer);
   }
+
+  const parsed = completion.data;
+  if (typeof parsed.overallBand !== 'number') {
+    return {
+      ...local,
+      source: 'builtin',
+      fallbackReason: 'AI Provider trả về thiếu overallBand — đang dùng bộ chấm cục bộ.',
+    };
+  }
+
+  const mergedDiffs = [...local.inlineDiffs];
+  if (Array.isArray(parsed.inlineDiffs)) {
+    parsed.inlineDiffs.slice(0, 6).forEach((item, idx) => {
+      if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>;
+        const originalSpan = typeof obj.originalSpan === 'string' ? obj.originalSpan.trim() : '';
+        const replacement = typeof obj.replacement === 'string' ? obj.replacement.trim() : '';
+        const reasonVi = typeof obj.reasonVi === 'string' ? obj.reasonVi.trim() : 'Gợi ý nâng cấp từ AI Examiner.';
+        if (
+          originalSpan &&
+          replacement &&
+          !mergedDiffs.some((d) => d.originalSpan.toLowerCase() === originalSpan.toLowerCase())
+        ) {
+          const catRaw = String(obj.category ?? 'Lexical Upgrade');
+          const category: WritingInlineDiff['category'] =
+            catRaw === 'Grammar' || catRaw === 'Cohesion' ? catRaw : 'Lexical Upgrade';
+          mergedDiffs.push({
+            id: `ai-diff-${idx}`,
+            originalSpan,
+            replacement,
+            category,
+            reasonVi,
+          });
+        }
+      }
+    });
+  }
+
+  return {
+    ...local,
+    overallBand: roundHalfBand(parsed.overallBand, 2.0, 9.0),
+    taskResponse:
+      typeof parsed.taskResponse === 'number'
+        ? roundHalfBand(parsed.taskResponse, 2.0, 9.0)
+        : local.taskResponse,
+    coherenceCohesion:
+      typeof parsed.coherenceCohesion === 'number'
+        ? roundHalfBand(parsed.coherenceCohesion, 2.0, 9.0)
+        : local.coherenceCohesion,
+    lexicalResource:
+      typeof parsed.lexicalResource === 'number'
+        ? roundHalfBand(parsed.lexicalResource, 2.0, 9.0)
+        : local.lexicalResource,
+    grammaticalRange:
+      typeof parsed.grammaticalRange === 'number'
+        ? roundHalfBand(parsed.grammaticalRange, 2.0, 9.0)
+        : local.grammaticalRange,
+    coachSummaryVi:
+      typeof parsed.coachSummaryVi === 'string' && parsed.coachSummaryVi.trim()
+        ? parsed.coachSummaryVi.trim()
+        : local.coachSummaryVi,
+    rewrittenBand85:
+      typeof parsed.rewrittenBand85 === 'string' && parsed.rewrittenBand85.trim()
+        ? parsed.rewrittenBand85.trim()
+        : undefined,
+    inlineDiffs: mergedDiffs,
+    source: 'live',
+  };
 }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { FsrsCard, FsrsRating } from '../../core/fsrs/fsrsEngine';
 import {
   computeRetrievability,
@@ -6,8 +6,12 @@ import {
   getSchedulingOptions,
 } from '../../core/fsrs/fsrsEngine';
 import { buildVocabQuizChoices } from '../../core/fsrs/vocabNotifier';
+import { enrichVocabCardWithAI, type AIConfig } from '../../core/ai/tutorService';
+import { lookupCoreLexicon } from '../../data/coreLexicon';
+import { wordToIpa } from '../../core/phonetics/ipaScorer';
 import {
   exportTextFile,
+  prefetchVieneuAudio,
   speakBilingual,
   speakEnglish,
   speakVietnamese,
@@ -29,6 +33,7 @@ import {
   IconEdit,
   IconHeadphones,
   IconPlus,
+  IconSparkles,
   IconUndo,
   IconVolume,
   IconZap,
@@ -37,6 +42,7 @@ import {
 interface FSRSDeckViewProps {
   cards: FsrsCard[];
   desiredRetention: number;
+  aiConfig?: AIConfig;
   openAddFormNonce?: number;
   canUndo?: boolean;
   vocabNotifications?: VocabNotificationConfig;
@@ -67,6 +73,7 @@ interface FSRSDeckViewProps {
 export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
   cards,
   desiredRetention,
+  aiConfig,
   openAddFormNonce = 0,
   canUndo = false,
   vocabNotifications,
@@ -91,18 +98,29 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
   const [accentIdx, setAccentIdx] = useState(0);
   const [filterDeck, setFilterDeck] = useState('All');
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [showAddForm, setShowAddForm] = useState(false);
+  const [bulkMode, setBulkMode] = useState(false);
+  const [bulkText, setBulkText] = useState('');
+  const [enrichingCard, setEnrichingCard] = useState(false);
+  const [reviewedThisSession, setReviewedThisSession] = useState(0);
   const [editingCardId, setEditingCardId] = useState<string | null>(null);
   const [editMeaning, setEditMeaning] = useState('');
   const [editIpa, setEditIpa] = useState('');
   const [editCloze, setEditCloze] = useState('');
 
-  // Quiz Sprint state (Drops / Quizlet active micro-sprint)
+  // Quiz Sprint state (Classic 4-Choice + Speed Match Board)
+  const [quizStyle, setQuizStyle] = useState<'choice' | 'match'>('choice');
   const [quizIdx, setQuizIdx] = useState(0);
   const [quizPicked, setQuizPicked] = useState<string | null>(null);
   const [quizScore, setQuizScore] = useState(0);
   const [quizStreak, setQuizStreak] = useState(0);
+  const [matchRound, setMatchRound] = useState(0);
+  const [selectedMatchWordId, setSelectedMatchWordId] = useState<string | null>(null);
+  const [matchedIds, setMatchedIds] = useState<string[]>([]);
+  const [matchWrongId, setMatchWrongId] = useState<string | null>(null);
+  const [matchSeconds, setMatchSeconds] = useState(0);
 
   const [newWord, setNewWord] = useState('');
   const [newIpa, setNewIpa] = useState('');
@@ -134,15 +152,45 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
   }, [cards]);
 
   const currentCard = dueQueue[0] ?? null;
+  const nextDueCard = dueQueue[1] ?? null;
   const options = useMemo(
     () => (currentCard ? getSchedulingOptions(currentCard, Date.now(), desiredRetention) : []),
     [currentCard, desiredRetention]
   );
 
+  // Silently warm VieNeu 48kHz audio cache for the next card in queue so flip playback is instant
+  useEffect(() => {
+    if (mode !== 'review') return;
+    if (currentCard?.meaningVi) prefetchVieneuAudio(currentCard.meaningVi, 'vi-VN');
+    if (nextDueCard?.meaningVi) prefetchVieneuAudio(nextDueCard.meaningVi, 'vi-VN');
+  }, [mode, currentCard?.id, currentCard?.meaningVi, nextDueCard?.id, nextDueCard?.meaningVi]);
+
   const quizPool = useMemo(() => {
     const base = dueQueue.length >= 6 ? dueQueue : cards;
     return base.slice(0, 10);
   }, [dueQueue, cards]);
+
+  const matchBoardCards = useMemo(() => {
+    if (cards.length === 0) return [];
+    const offset = (matchRound * 6) % cards.length;
+    const rotated = [...cards.slice(offset), ...cards.slice(0, offset)];
+    return rotated.slice(0, Math.min(6, rotated.length));
+  }, [cards, matchRound]);
+
+  const shuffledMatchMeanings = useMemo(() => {
+    return [...matchBoardCards].sort((a, b) => {
+      const ha = a.meaningVi.charCodeAt(0) * 17 + a.word.length + matchRound * 7;
+      const hb = b.meaningVi.charCodeAt(0) * 17 + b.word.length + matchRound * 7;
+      return (ha % 23) - (hb % 23);
+    });
+  }, [matchBoardCards, matchRound]);
+
+  useEffect(() => {
+    if (mode !== 'quiz' || quizStyle !== 'match') return;
+    if (matchBoardCards.length > 0 && matchedIds.length >= matchBoardCards.length) return;
+    const id = window.setInterval(() => setMatchSeconds((s) => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [mode, quizStyle, matchedIds.length, matchBoardCards.length]);
 
   const activeQuizCard = quizPool[quizIdx % Math.max(1, quizPool.length)] ?? null;
   const quizChoices = useMemo(
@@ -154,6 +202,7 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
     (rating: FsrsRating) => {
       if (!currentCard) return;
       onRateCard(currentCard.id, rating);
+      setReviewedThisSession((n) => n + 1);
       setRevealed(false);
       setRecallInput('');
       setAccentIdx(0);
@@ -199,7 +248,7 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
   }, []);
 
   const filteredCards = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return cards.filter((c) => {
       const matchDeck = filterDeck === 'All' || c.deck === filterDeck;
       const matchQ =
@@ -209,7 +258,7 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
         c.deck.toLowerCase().includes(q);
       return matchDeck && matchQ;
     });
-  }, [cards, filterDeck, search]);
+  }, [cards, filterDeck, deferredSearch]);
 
   const toggleSelect = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -256,6 +305,58 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
     setNewMeaning('');
     setNewCloze('');
     setShowAddForm(false);
+  };
+
+  const handleAutoEnrichNewCard = async () => {
+    if (!newWord.trim() || enrichingCard) {
+      if (!newWord.trim()) onShowToast('Hãy nhập từ tiếng Anh trước khi tự điền AI / IPA.');
+      return;
+    }
+    setEnrichingCard(true);
+    try {
+      const draft = await enrichVocabCardWithAI(newWord.trim(), aiConfig);
+      setNewIpa(draft.ipa);
+      setNewMeaning(draft.meaningVi);
+      setNewCloze(draft.clozeSentence);
+      onShowToast(
+        draft.source === 'live'
+          ? `Đã tự điền thẻ "${draft.word}" bằng Live AI (${draft.cefr})`
+          : `Đã tự điền IPA & ngữ cảnh cho "${draft.word}" từ Core Lexicon`
+      );
+    } finally {
+      setEnrichingCard(false);
+    }
+  };
+
+  const handleBulkImportSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const lines = bulkText
+      .split(/\n+/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return;
+
+    let added = 0;
+    for (const line of lines.slice(0, 30)) {
+      const sepMatch = line.match(/^([a-zA-Z\s'-]{2,40}?)\s*(?:[-–—:|,\t])\s*(.+)$/);
+      const word = (sepMatch ? sepMatch[1] : line.replace(/[^a-zA-Z\s'-]/g, '')).trim();
+      if (!word) continue;
+      const lex = lookupCoreLexicon(word);
+      const meaning = (sepMatch ? sepMatch[2].trim() : lex?.meaningVi) || `Từ vựng nhập hàng loạt (${word})`;
+      const ipa = lex?.ipa ?? `/${wordToIpa(word)}/`;
+      onAddCard({
+        word,
+        ipa,
+        meaningVi: meaning,
+        clozeSentence: `We practiced {{${word}}} in our daily English immersion session.`,
+        deck: newDeck.trim() || 'Bulk Imported Deck',
+      });
+      added += 1;
+    }
+    setBulkText('');
+    setBulkMode(false);
+    setShowAddForm(false);
+    onShowToast(`Đã xử lý nhập nhanh ${added} từ vựng vào FSRS v5!`);
   };
 
   const startEditCard = (card: FsrsCard) => {
@@ -336,62 +437,117 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
       </div>
 
       {showAddForm && (
-        <form onSubmit={handleCreateCard} className="bento-card" style={{ gap: 10 }}>
-          <div style={{ fontWeight: 650, fontSize: 14 }}>Thêm thẻ từ vựng mới vào FSRS v5</div>
-          <div className="grid2">
-            <input
-              id="fsrs-new-word"
-              name="newWord"
-              aria-label="Từ vựng mới"
-              className="input-field"
-              required
-              placeholder="Từ vựng (VD: ephemeral)"
-              value={newWord}
-              onChange={(e) => setNewWord(e.target.value)}
-            />
-            <input
-              id="fsrs-new-ipa"
-              name="newIpa"
-              aria-label="Phiên âm IPA"
-              className="input-field"
-              placeholder="IPA (tự sinh chuẩn nếu bỏ trống)"
-              value={newIpa}
-              onChange={(e) => setNewIpa(e.target.value)}
-            />
-            <input
-              id="fsrs-new-meaning"
-              name="newMeaning"
-              aria-label="Nghĩa tiếng Việt"
-              className="input-field"
-              required
-              placeholder="Nghĩa tiếng Việt theo ngữ cảnh"
-              value={newMeaning}
-              onChange={(e) => setNewMeaning(e.target.value)}
-            />
-            <input
-              id="fsrs-new-deck"
-              name="newDeck"
-              aria-label="Tên bộ thẻ (Deck)"
-              className="input-field"
-              placeholder="Bộ thẻ (Deck)"
-              value={newDeck}
-              onChange={(e) => setNewDeck(e.target.value)}
-            />
+        <div className="bento-card" style={{ gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ fontWeight: 650, fontSize: 14 }}>
+              {bulkMode ? 'Nhập nhanh hàng loạt từ vựng vào FSRS v5' : 'Thêm thẻ từ vựng mới vào FSRS v5'}
+            </div>
+            <div style={{ display: 'flex', gap: 6 }}>
+              {!bulkMode && (
+                <button
+                  type="button"
+                  className="gb sm hl"
+                  disabled={enrichingCard}
+                  onClick={() => void handleAutoEnrichNewCard()}
+                >
+                  <IconSparkles size={12} />
+                  <span>{enrichingCard ? 'Đang tạo...' : 'Tự điền AI / IPA'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className={`gb sm ${bulkMode ? 'hl' : ''}`}
+                onClick={() => setBulkMode((b) => !b)}
+              >
+                {bulkMode ? 'Chế độ 1 thẻ' : 'Nhập hàng loạt'}
+              </button>
+            </div>
           </div>
-          <input
-            id="fsrs-new-cloze"
-            name="newCloze"
-            aria-label="Câu ngữ cảnh Cloze"
-            className="input-field"
-            placeholder="Câu ngữ cảnh Cloze (VD: Containers are {{ephemeral}} workloads.)"
-            value={newCloze}
-            onChange={(e) => setNewCloze(e.target.value)}
-          />
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-            <button type="button" className="gb" onClick={() => setShowAddForm(false)}>Hủy</button>
-            <button type="submit" className="pb">Lưu vào FSRS Deck</button>
-          </div>
-        </form>
+
+          {bulkMode ? (
+            <form onSubmit={handleBulkImportSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <textarea
+                aria-label="Danh sách từ vựng nhập hàng loạt"
+                className="textarea-field mono"
+                rows={4}
+                required
+                value={bulkText}
+                onChange={(e) => setBulkText(e.target.value)}
+                placeholder={'Mỗi dòng 1 từ (hỗ trợ tự tra IPA & nghĩa):\nephemeral - ngắn ngủi, chóng tàn\nubiquitous - có mặt khắp nơi\npragmatic'}
+              />
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <input
+                  className="input-field"
+                  aria-label="Bộ thẻ đích khi nhập hàng loạt"
+                  value={newDeck}
+                  onChange={(e) => setNewDeck(e.target.value)}
+                  placeholder="Tên bộ thẻ (Deck)"
+                  style={{ width: 220 }}
+                />
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" className="gb" onClick={() => setShowAddForm(false)}>Hủy</button>
+                  <button type="submit" className="pb">Nhập toàn bộ vào FSRS</button>
+                </div>
+              </div>
+            </form>
+          ) : (
+            <form onSubmit={handleCreateCard} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="grid2">
+                <input
+                  id="fsrs-new-word"
+                  name="newWord"
+                  aria-label="Từ vựng mới"
+                  className="input-field"
+                  required
+                  placeholder="Từ vựng (VD: ephemeral)"
+                  value={newWord}
+                  onChange={(e) => setNewWord(e.target.value)}
+                />
+                <input
+                  id="fsrs-new-ipa"
+                  name="newIpa"
+                  aria-label="Phiên âm IPA"
+                  className="input-field"
+                  placeholder="IPA (tự sinh chuẩn nếu bỏ trống)"
+                  value={newIpa}
+                  onChange={(e) => setNewIpa(e.target.value)}
+                />
+                <input
+                  id="fsrs-new-meaning"
+                  name="newMeaning"
+                  aria-label="Nghĩa tiếng Việt"
+                  className="input-field"
+                  required
+                  placeholder="Nghĩa tiếng Việt theo ngữ cảnh"
+                  value={newMeaning}
+                  onChange={(e) => setNewMeaning(e.target.value)}
+                />
+                <input
+                  id="fsrs-new-deck"
+                  name="newDeck"
+                  aria-label="Tên bộ thẻ (Deck)"
+                  className="input-field"
+                  placeholder="Bộ thẻ (Deck)"
+                  value={newDeck}
+                  onChange={(e) => setNewDeck(e.target.value)}
+                />
+              </div>
+              <input
+                id="fsrs-new-cloze"
+                name="newCloze"
+                aria-label="Câu ngữ cảnh Cloze"
+                className="input-field"
+                placeholder="Câu ngữ cảnh Cloze (VD: Containers are {{ephemeral}} workloads.)"
+                value={newCloze}
+                onChange={(e) => setNewCloze(e.target.value)}
+              />
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button type="button" className="gb" onClick={() => setShowAddForm(false)}>Hủy</button>
+                <button type="submit" className="pb">Lưu vào FSRS Deck</button>
+              </div>
+            </form>
+          )}
+        </div>
       )}
 
       {editingCardId && (
@@ -431,6 +587,20 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
       {mode === 'review' ? (
         currentCard ? (
           <div className="bento-card-hero" style={{ maxWidth: 820, width: '100%', margin: '0 auto', gap: 16 }}>
+            {reviewedThisSession > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--muted)' }}>
+                  <span>Phiên ôn hiện tại: <b style={{ color: 'var(--green)' }}>{reviewedThisSession} thẻ đã hoàn thành</b></span>
+                  <span>Còn lại {dueQueue.length} thẻ đến hạn</span>
+                </div>
+                <div className="bar">
+                  <div
+                    className="b-ok"
+                    style={{ width: `${Math.min(100, Math.round((reviewedThisSession / Math.max(1, reviewedThisSession + dueQueue.length)) * 100))}%` }}
+                  />
+                </div>
+              </div>
+            )}
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                 <span className="pill-stat cyan">{currentCard.cefr}</span>
@@ -711,91 +881,224 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
           </div>
         )
       ) : mode === 'quiz' ? (
-        /* MODE 2: ACTIVE VOCAB QUIZ SPRINT (Drops / Quizlet Learn style) */
+        /* MODE 2: ACTIVE VOCAB QUIZ SPRINT (4-Choice + Speed Match Board) */
         activeQuizCard ? (
-          <div className="bento-card-hero" style={{ maxWidth: 760, width: '100%', margin: '0 auto', gap: 16 }}>
+          <div className="bento-card-hero" style={{ maxWidth: 780, width: '100%', margin: '0 auto', gap: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <span className="pill-stat cyan">Quiz Sprint · Câu {(quizIdx % quizPool.length) + 1}/{quizPool.length}</span>
-                <span className="pill-stat green">Đúng: {quizScore}</span>
-                <span className="pill-stat amber">Combo: {quizStreak}x</span>
-              </div>
-              <button
-                type="button"
-                className="gb sm"
-                onClick={() => speakEnglish(activeQuizCard.word)}
-              >
-                <IconVolume size={13} />
-                <span>Nghe phát âm</span>
-              </button>
-            </div>
-
-            <div style={{ textAlign: 'center', padding: '16px 12px', borderRadius: 16, background: 'var(--raised)', border: '1px solid var(--line)' }}>
-              <div style={{ fontSize: 28, fontWeight: 760, letterSpacing: '-0.025em' }}>{activeQuizCard.word}</div>
-              <div className="mono" style={{ fontSize: 13, color: 'var(--cyan)', marginTop: 3 }}>
-                {activeQuizCard.ipa} · {activeQuizCard.pos} · {activeQuizCard.cefr}
-              </div>
-              <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 8 }}>
-                &ldquo;{activeQuizCard.clozeSentence.replace(/\{\{|\}\}/g, '')}&rdquo;
-              </div>
-            </div>
-
-            <div className="grid2">
-              {quizChoices.map((ch) => {
-                const showRes = quizPicked !== null;
-                const isPicked = quizPicked === ch.cardId;
-                const cls = showRes
-                  ? ch.isCorrect
-                    ? 'is-correct'
-                    : isPicked
-                      ? 'is-wrong'
-                      : ''
-                  : '';
-                return (
-                  <button
-                    key={ch.cardId}
-                    type="button"
-                    className={`vocab-choice-btn ${cls}`}
-                    style={{ padding: '12px 14px', fontSize: 13.5 }}
-                    onClick={() => {
-                      if (quizPicked) return;
-                      setQuizPicked(ch.cardId);
-                      if (ch.isCorrect) {
-                        playSuccessSound();
-                        setQuizScore((s) => s + 1);
-                        setQuizStreak((s) => s + 1);
-                        onRateCard(activeQuizCard.id, 3);
-                      } else {
-                        playErrorSound();
-                        setQuizStreak(0);
-                        onRateCard(activeQuizCard.id, 1);
-                      }
-                    }}
-                  >
-                    <span>{ch.meaningVi}</span>
-                    {showRes && ch.isCorrect && <IconCheck size={14} />}
-                  </button>
-                );
-              })}
-            </div>
-
-            {quizPicked && (
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-                <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-                  <b>Mẹo nhớ:</b> {activeQuizCard.mnemonic}
-                </div>
+              <div className="seg">
                 <button
                   type="button"
-                  className="pb sm"
+                  className={quizStyle === 'choice' ? 'on' : ''}
+                  onClick={() => setQuizStyle('choice')}
+                >
+                  Trắc nghiệm 4 đáp án
+                </button>
+                <button
+                  type="button"
+                  className={quizStyle === 'match' ? 'on' : ''}
                   onClick={() => {
-                    setQuizPicked(null);
-                    setQuizIdx((i) => i + 1);
-                    const nextCard = quizPool[(quizIdx + 1) % quizPool.length];
-                    if (nextCard) speakEnglish(nextCard.word);
+                    setQuizStyle('match');
+                    setMatchedIds([]);
+                    setSelectedMatchWordId(null);
+                    setMatchSeconds(0);
                   }}
                 >
-                  Câu tiếp theo →
+                  Ghép cặp tốc độ (Match)
                 </button>
+              </div>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <span className="pill-stat green">Đúng: {quizScore}</span>
+                <span className="pill-stat amber">Combo: {quizStreak}x</span>
+                {quizStyle === 'match' && (
+                  <span className="pill-stat cyan mono">{matchSeconds}s</span>
+                )}
+              </div>
+            </div>
+
+            {quizStyle === 'choice' ? (
+              <>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                  <span className="pill-stat cyan">Quiz Sprint · Câu {(quizIdx % quizPool.length) + 1}/{quizPool.length}</span>
+                  <button
+                    type="button"
+                    className="gb sm"
+                    onClick={() => speakEnglish(activeQuizCard.word)}
+                  >
+                    <IconVolume size={13} />
+                    <span>Nghe phát âm</span>
+                  </button>
+                </div>
+
+                <div style={{ textAlign: 'center', padding: '16px 12px', borderRadius: 16, background: 'var(--raised)', border: '1px solid var(--line)' }}>
+                  <div style={{ fontSize: 28, fontWeight: 760, letterSpacing: '-0.025em' }}>{activeQuizCard.word}</div>
+                  <div className="mono" style={{ fontSize: 13, color: 'var(--cyan)', marginTop: 3 }}>
+                    {activeQuizCard.ipa} · {activeQuizCard.pos} · {activeQuizCard.cefr}
+                  </div>
+                  <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 8 }}>
+                    &ldquo;{activeQuizCard.clozeSentence.replace(/\{\{|\}\}/g, '')}&rdquo;
+                  </div>
+                </div>
+
+                <div className="grid2">
+                  {quizChoices.map((ch) => {
+                    const showRes = quizPicked !== null;
+                    const isPicked = quizPicked === ch.cardId;
+                    const cls = showRes
+                      ? ch.isCorrect
+                        ? 'is-correct'
+                        : isPicked
+                          ? 'is-wrong'
+                          : ''
+                      : '';
+                    return (
+                      <button
+                        key={ch.cardId}
+                        type="button"
+                        className={`vocab-choice-btn ${cls}`}
+                        style={{ padding: '12px 14px', fontSize: 13.5 }}
+                        onClick={() => {
+                          if (quizPicked) return;
+                          setQuizPicked(ch.cardId);
+                          if (ch.isCorrect) {
+                            playSuccessSound();
+                            setQuizScore((s) => s + 1);
+                            setQuizStreak((s) => s + 1);
+                            onRateCard(activeQuizCard.id, 3);
+                          } else {
+                            playErrorSound();
+                            setQuizStreak(0);
+                            onRateCard(activeQuizCard.id, 1);
+                          }
+                        }}
+                      >
+                        <span>{ch.meaningVi}</span>
+                        {showRes && ch.isCorrect && <IconCheck size={14} />}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {quizPicked && (
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                    <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+                      <b>Mẹo nhớ:</b> {activeQuizCard.mnemonic}
+                    </div>
+                    <button
+                      type="button"
+                      className="pb sm"
+                      onClick={() => {
+                        setQuizPicked(null);
+                        setQuizIdx((i) => i + 1);
+                        const nextCard = quizPool[(quizIdx + 1) % quizPool.length];
+                        if (nextCard) speakEnglish(nextCard.word);
+                      }}
+                    >
+                      Câu tiếp theo →
+                    </button>
+                  </div>
+                )}
+              </>
+            ) : (
+              /* SPEED MATCH BOARD (Quizlet Match inspired) */
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+                  Chọn 1 từ tiếng Anh bên trái rồi ghép với nghĩa tiếng Việt tương ứng bên phải ({matchedIds.length}/{matchBoardCards.length} cặp).
+                </div>
+                <div className="grid2">
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {matchBoardCards.map((c) => {
+                      const isMatched = matchedIds.includes(c.id);
+                      const isSel = selectedMatchWordId === c.id;
+                      return (
+                        <button
+                          key={`mw-${c.id}`}
+                          type="button"
+                          disabled={isMatched}
+                          className={`vocab-choice-btn ${isMatched ? 'is-correct' : ''}`}
+                          style={{
+                            borderColor: isSel ? 'var(--cyan)' : undefined,
+                            background: isSel ? 'var(--cyan-s)' : undefined,
+                            opacity: isMatched ? 0.55 : 1,
+                          }}
+                          onClick={() => {
+                            setSelectedMatchWordId(c.id);
+                            speakEnglish(c.word);
+                          }}
+                        >
+                          <span style={{ fontWeight: 680 }}>{c.word}</span>
+                          <span className="mono" style={{ fontSize: 11, color: 'var(--cyan)' }}>{c.ipa}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {shuffledMatchMeanings.map((c) => {
+                      const isMatched = matchedIds.includes(c.id);
+                      const isWrong = matchWrongId === c.id;
+                      return (
+                        <button
+                          key={`mm-${c.id}`}
+                          type="button"
+                          disabled={isMatched}
+                          className={`vocab-choice-btn ${isMatched ? 'is-correct' : isWrong ? 'is-wrong' : ''}`}
+                          style={{ opacity: isMatched ? 0.55 : 1 }}
+                          onClick={() => {
+                            if (!selectedMatchWordId) {
+                              onShowToast('Chọn một từ tiếng Anh bên trái trước nhé!');
+                              return;
+                            }
+                            if (selectedMatchWordId === c.id) {
+                              playSuccessSound();
+                              setMatchedIds((prev) => [...prev, c.id]);
+                              setSelectedMatchWordId(null);
+                              setQuizScore((s) => s + 1);
+                              setQuizStreak((s) => s + 1);
+                              onRateCard(c.id, 3);
+                            } else {
+                              playErrorSound();
+                              setQuizStreak(0);
+                              setMatchWrongId(c.id);
+                              window.setTimeout(() => setMatchWrongId(null), 450);
+                            }
+                          }}
+                        >
+                          <span>{c.meaningVi}</span>
+                          {isMatched && <IconCheck size={14} />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                {matchBoardCards.length > 0 && matchedIds.length >= matchBoardCards.length && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '12px 14px',
+                      borderRadius: 12,
+                      background: 'var(--green-s)',
+                      color: 'var(--green)',
+                      fontWeight: 640,
+                      gap: 10,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <span>Xuất sắc! Hoàn thành bảng ghép cặp trong {matchSeconds} giây (+FSRS cập nhật)</span>
+                    <button
+                      type="button"
+                      className="pb sm"
+                      onClick={() => {
+                        setMatchRound((r) => r + 1);
+                        setMatchedIds([]);
+                        setSelectedMatchWordId(null);
+                        setMatchSeconds(0);
+                      }}
+                    >
+                      Chơi ván mới →
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>

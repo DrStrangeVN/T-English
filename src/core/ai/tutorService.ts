@@ -1,18 +1,21 @@
 import { hasNativeMacBridge, nativeHttpRequest } from '../phonetics/speechIO';
+import { wordToIpa } from '../phonetics/ipaScorer';
+import { lookupCoreLexicon } from '../../data/coreLexicon';
 
 /**
- * Multi-Provider AI Tutor & Linguistic Engine
- * Supports live OpenAI / Gemini / Local Ollama endpoints (with native macOS HTTP bridge for zero-CORS Ollama),
- * multi-turn conversation history, transparent fallback reporting, and Memory Ledger.
+ * Multi-Provider AI Tutor & Linguistic Engine (v4.0)
+ * Supports Built-in Offline, OpenAI, Gemini, Claude (Anthropic), OpenAI-Compatible (agy-forge / LM Studio / OpenRouter),
+ * and Local Ollama (via native macOS HTTP proxy for zero-CORS reliability).
  */
 
-export type AIProvider = 'builtin' | 'openai' | 'gemini' | 'ollama';
+export type AIProvider = 'builtin' | 'openai' | 'gemini' | 'claude' | 'openai-compatible' | 'ollama';
 
 export interface AIConfig {
   provider: AIProvider;
   apiKey: string;
   model: string;
   ollamaUrl: string;
+  baseUrl?: string;
 }
 
 export interface MemoryLedgerItem {
@@ -45,12 +48,63 @@ export interface TutorReply {
 }
 
 export interface SyntaxClause {
-  role: 'Main Clause' | 'Relative Clause' | 'Participle / Adverbial Phrase' | 'Prepositional Phrase';
+  role:
+    | 'Main Clause'
+    | 'Relative Clause'
+    | 'Participle / Adverbial Phrase'
+    | 'Conditional Clause'
+    | 'Passive Voice Structure'
+    | 'Infinitive Purpose Clause'
+    | 'Prepositional Phrase';
   text: string;
   explanationVi: string;
 }
 
-const GRAMMAR_RULES: Array<{
+export interface EnrichedVocabDraft {
+  word: string;
+  ipa: string;
+  pos: string;
+  meaningVi: string;
+  meaningEn: string;
+  clozeSentence: string;
+  translationVi: string;
+  collocations: string[];
+  wordFamily: string[];
+  mnemonic: string;
+  cefr: 'A1' | 'A2' | 'B1' | 'B2' | 'C1' | 'C2';
+  source: 'live' | 'lexicon';
+}
+
+export interface AIConnectionTestResult {
+  ok: boolean;
+  provider: AIProvider;
+  latencyMs: number;
+  message: string;
+}
+
+export function parseJsonSafe<T extends Record<string, unknown>>(raw: string): T | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    // Strip markdown code fences (```json ... ```) or locate outer JSON object
+    const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
+    const firstBrace = candidate.indexOf('{');
+    const lastBrace = candidate.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(candidate.slice(firstBrace, lastBrace + 1)) as T;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+export const GRAMMAR_RULES: Array<{
   pattern: RegExp;
   fix: (m: string) => string;
   explainVi: string;
@@ -93,6 +147,13 @@ const GRAMMAR_RULES: Array<{
     explainVi: '"Better" đã là dạng so sánh hơn của "good", không ghép thêm "more". Muốn nhấn mạnh hãy dùng "much better" hoặc "far better".',
   },
   {
+    pattern: /\bmore easier\b/gi,
+    fix: () => 'much easier',
+    issueSnippet: 'more easier',
+    memoryLabel: 'more easier -> much easier',
+    explainVi: '"Easier" đã ở dạng so sánh hơn, không dùng thêm "more". Hãy dùng "much easier" hoặc "far simpler".',
+  },
+  {
     pattern: /\byesterday i go\b/gi,
     fix: () => 'yesterday I went',
     issueSnippet: 'yesterday I go',
@@ -113,6 +174,118 @@ const GRAMMAR_RULES: Array<{
     memoryLabel: 'according to me -> from my perspective',
     explainVi: 'Người bản xứ không dùng "according to me". Hãy thay bằng "In my view" hoặc "From my perspective".',
   },
+  {
+    pattern: /\bdespite of\b/gi,
+    fix: () => 'despite',
+    issueSnippet: 'despite of',
+    memoryLabel: 'despite of -> despite',
+    explainVi: 'Dùng "despite" (không có "of") hoặc "in spite of", tuyệt đối không ghép "despite of".',
+  },
+  {
+    pattern: /\bexplain me\b/gi,
+    fix: () => 'explain to me',
+    issueSnippet: 'explain me',
+    memoryLabel: 'explain me -> explain to me',
+    explainVi: 'Động từ "explain" luôn cần giới từ "to" trước người nghe: "explain something to me".',
+  },
+  {
+    pattern: /\binterested about\b/gi,
+    fix: () => 'interested in',
+    issueSnippet: 'interested about',
+    memoryLabel: 'interested about -> interested in',
+    explainVi: 'Cụm chuẩn là "interested in" (quan tâm đến), không dùng "interested about".',
+  },
+  {
+    pattern: /\bmarried with\b/gi,
+    fix: () => 'married to',
+    issueSnippet: 'married with',
+    memoryLabel: 'married with -> married to',
+    explainVi: 'Kết hôn với ai luôn dùng giới từ "to": "be married to someone".',
+  },
+  {
+    pattern: /\bgo to home\b/gi,
+    fix: () => 'go home',
+    issueSnippet: 'go to home',
+    memoryLabel: 'go to home -> go home',
+    explainVi: '"Home" ở đây là trạng từ chỉ hướng nên không dùng giới từ "to" trước "home".',
+  },
+  {
+    pattern: /\bat the morning\b/gi,
+    fix: () => 'in the morning',
+    issueSnippet: 'at the morning',
+    memoryLabel: 'at the morning -> in the morning',
+    explainVi: 'Buổi trong ngày dùng "in the morning / afternoon / evening" (chỉ dùng "at night").',
+  },
+  {
+    pattern: /\binformations\b/gi,
+    fix: () => 'information',
+    issueSnippet: 'informations',
+    memoryLabel: 'informations -> information',
+    explainVi: '"Information" là danh từ không đếm được, không thêm "s". Dùng "pieces of information" nếu muốn đếm.',
+  },
+  {
+    pattern: /\badvices\b/gi,
+    fix: () => 'advice',
+    issueSnippet: 'advices',
+    memoryLabel: 'advices -> advice',
+    explainVi: '"Advice" là danh từ không đếm được. Dùng "a piece of advice" hoặc "valuable advice".',
+  },
+  {
+    pattern: /\bequipments\b/gi,
+    fix: () => 'equipment',
+    issueSnippet: 'equipments',
+    memoryLabel: 'equipments -> equipment',
+    explainVi: '"Equipment" là danh từ không đếm được trong tiếng Anh, không dùng dạng số nhiều "equipments".',
+  },
+  {
+    pattern: /\bfeedbacks\b/gi,
+    fix: () => 'feedback',
+    issueSnippet: 'feedbacks',
+    memoryLabel: 'feedbacks -> feedback',
+    explainVi: '"Feedback" là danh từ không đếm được. Dùng "constructive feedback" hoặc "comments".',
+  },
+  {
+    pattern: /\bsuggest to ([a-z]+)\b/gi,
+    fix: (m) => {
+      const verb = m.replace(/^suggest to /i, '');
+      const ing = verb.endsWith('e') && !verb.endsWith('ee') ? `${verb.slice(0, -1)}ing` : `${verb}ing`;
+      return `suggest ${ing}`;
+    },
+    issueSnippet: 'suggest to',
+    memoryLabel: 'suggest to V -> suggest V-ing',
+    explainVi: 'Sau "suggest" dùng V-ing hoặc mệnh đề "suggest that + S + V", không dùng "suggest to V".',
+  },
+  {
+    pattern: /\blook forward to (see|hear|meet|work)\b/gi,
+    fix: (m) => {
+      const verb = m.split(' ').pop() ?? 'hearing';
+      return `look forward to ${verb}ing`;
+    },
+    issueSnippet: 'look forward to',
+    memoryLabel: 'look forward to V -> look forward to V-ing',
+    explainVi: 'Trong "look forward to", "to" là giới từ nên động từ phía sau phải chia ở dạng V-ing (seeing/hearing/working).',
+  },
+  {
+    pattern: /\bmake a research\b/gi,
+    fix: () => 'conduct research',
+    issueSnippet: 'make a research',
+    memoryLabel: 'make a research -> conduct research',
+    explainVi: '"Research" không đếm được và đi với động từ "conduct / carry out / do", không dùng "make a research".',
+  },
+  {
+    pattern: /\balthough\b[^.!?]{2,80}\bbut\b/gi,
+    fix: (m) => m.replace(/,?\s*\bbut\b/i, ','),
+    issueSnippet: 'although ... but',
+    memoryLabel: 'although ... but -> although ...',
+    explainVi: 'Trong tiếng Anh đã dùng "Although / Even though" thì KHÔNG dùng thêm "but" ở mệnh đề sau.',
+  },
+  {
+    pattern: /\bbecause\b[^.!?]{2,80}\bso\b/gi,
+    fix: (m) => m.replace(/,?\s*\bso\b/i, ','),
+    issueSnippet: 'because ... so',
+    memoryLabel: 'because ... so -> because ...',
+    explainVi: 'Không dùng đồng thời cả "because" và "so" trong cùng một câu ghép — chỉ giữ một liên từ.',
+  },
 ];
 
 function upgradeSentenceToC1(text: string): string {
@@ -120,13 +293,16 @@ function upgradeSentenceToC1(text: string): string {
     .replace(/\bvery good\b/gi, 'exceptionally compelling')
     .replace(/\bvery important\b/gi, 'paramount')
     .replace(/\bvery hard\b/gi, 'particularly demanding')
+    .replace(/\bvery big\b/gi, 'substantial')
+    .replace(/\bvery bad\b/gi, 'severely detrimental')
     .replace(/\bi think\b/gi, 'From my perspective,')
     .replace(/\bbecause\b/gi, 'primarily due to the fact that')
     .replace(/\bmake it better\b/gi, 'elevate its overall quality')
     .replace(/\bhelp\b/gi, 'facilitate')
     .replace(/\buse\b/gi, 'leverage')
     .replace(/\bproblem\b/gi, 'bottleneck')
-    .replace(/\bfix\b/gi, 'address and remediate');
+    .replace(/\bfix\b/gi, 'address and remediate')
+    .replace(/\bget better\b/gi, 'improve markedly');
 }
 
 export function analyzeUtteranceLocally(userText: string): TurnCorrection {
@@ -137,7 +313,9 @@ export function analyzeUtteranceLocally(userText: string): TurnCorrection {
   let detectedMistakePattern: string | undefined;
 
   for (const rule of GRAMMAR_RULES) {
+    rule.pattern.lastIndex = 0;
     if (rule.pattern.test(corrected)) {
+      rule.pattern.lastIndex = 0;
       corrected = corrected.replace(rule.pattern, rule.fix);
       explanations.push(rule.explainVi);
       issueSnippets.push(rule.issueSnippet);
@@ -195,6 +373,300 @@ export function analyzeUtteranceLocally(userText: string): TurnCorrection {
   };
 }
 
+/**
+ * Shared low-level JSON completion helper across OpenAI, Gemini, Claude, OpenAI-Compatible, and Ollama.
+ * Automatically routes localhost / Claude / OpenAI-compatible calls through macOS native HTTP bridge when available.
+ */
+export async function callAIJsonCompletion(params: {
+  config: AIConfig;
+  systemPrompt: string;
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  temperature?: number;
+  timeoutMs?: number;
+}): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; reason: string }> {
+  const { config, systemPrompt, messages, temperature = 0.35, timeoutMs = 15_000 } = params;
+  if (config.provider === 'builtin') {
+    return { ok: false, reason: 'Đang dùng Built-in Offline Engine' };
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+  const postJson = async (
+    url: string,
+    headers: Record<string, string>,
+    bodyObj: unknown,
+    preferNative = false
+  ): Promise<{ ok: boolean; status: number; text: string; error?: string }> => {
+    const body = JSON.stringify(bodyObj);
+    if (preferNative && hasNativeMacBridge()) {
+      const nr = await nativeHttpRequest({
+        url,
+        method: 'POST',
+        headers,
+        body,
+        timeoutMs: timeoutMs + 2000,
+        eventChannel: 'http',
+      });
+      return { ok: nr.ok, status: nr.status, text: nr.text, error: nr.error };
+    }
+    const res = await fetch(url, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body,
+    });
+    let text = '';
+    if (typeof res.text === 'function') {
+      text = await res.text();
+    } else if (typeof res.json === 'function') {
+      const j = await res.json();
+      text = typeof j === 'string' ? j : JSON.stringify(j);
+    }
+    return { ok: res.ok, status: res.status, text };
+  };
+
+  try {
+    if (config.provider === 'openai') {
+      if (!config.apiKey.trim()) return { ok: false, reason: 'Chưa nhập OpenAI API Key' };
+      const resp = await postJson(
+        'https://api.openai.com/v1/chat/completions',
+        { Authorization: `Bearer ${config.apiKey.trim()}` },
+        {
+          model: config.model || 'gpt-4o-mini',
+          temperature,
+          response_format: { type: 'json_object' },
+          messages: [{ role: 'system', content: systemPrompt }, ...messages],
+        },
+        false
+      );
+      if (!resp.ok) return { ok: false, reason: `OpenAI HTTP ${resp.status || 'Network'}` };
+      const outer = parseJsonSafe<{ choices?: Array<{ message?: { content?: string } }> }>(resp.text);
+      const parsed = parseJsonSafe<Record<string, unknown>>(outer?.choices?.[0]?.message?.content ?? '');
+      return parsed ? { ok: true, data: parsed } : { ok: false, reason: 'OpenAI trả về JSON không hợp lệ' };
+    }
+
+    if (config.provider === 'openai-compatible') {
+      const base = (config.baseUrl || 'http://127.0.0.1:24180/v1').trim().replace(/\/+$/, '');
+      if (!base) return { ok: false, reason: 'Chưa cấu hình Base URL (VD: http://127.0.0.1:24180/v1)' };
+      const headers: Record<string, string> = {};
+      if (config.apiKey.trim()) headers.Authorization = `Bearer ${config.apiKey.trim()}`;
+      const endpoint = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+      const resp = await postJson(
+        endpoint,
+        headers,
+        {
+          model: config.model || 'gpt-4o-mini',
+          temperature,
+          messages: [{ role: 'system', content: systemPrompt }, ...messages],
+        },
+        true
+      );
+      if (!resp.ok) return { ok: false, reason: `Gateway HTTP ${resp.status || 'Network'}` };
+      const outer = parseJsonSafe<{ choices?: Array<{ message?: { content?: string } }> }>(resp.text);
+      const parsed = parseJsonSafe<Record<string, unknown>>(outer?.choices?.[0]?.message?.content ?? '');
+      return parsed ? { ok: true, data: parsed } : { ok: false, reason: 'Gateway trả về JSON không hợp lệ' };
+    }
+
+    if (config.provider === 'gemini') {
+      if (!config.apiKey.trim()) return { ok: false, reason: 'Chưa nhập Gemini API Key' };
+      const model = config.model || 'gemini-2.0-flash';
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+      const resp = await postJson(
+        url,
+        { 'x-goog-api-key': config.apiKey.trim() },
+        {
+          system_instruction: { parts: [{ text: systemPrompt }] },
+          contents: messages.map((m) => ({
+            role: m.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: m.content }],
+          })),
+          generationConfig: { responseMimeType: 'application/json' },
+        },
+        false
+      );
+      if (!resp.ok) return { ok: false, reason: `Gemini HTTP ${resp.status || 'Network'}` };
+      const outer = parseJsonSafe<{ candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> }>(
+        resp.text
+      );
+      const parsed = parseJsonSafe<Record<string, unknown>>(
+        outer?.candidates?.[0]?.content?.parts?.[0]?.text ?? ''
+      );
+      return parsed ? { ok: true, data: parsed } : { ok: false, reason: 'Gemini trả về JSON không hợp lệ' };
+    }
+
+    if (config.provider === 'claude') {
+      if (!config.apiKey.trim()) return { ok: false, reason: 'Chưa nhập Anthropic Claude API Key' };
+      const resp = await postJson(
+        'https://api.anthropic.com/v1/messages',
+        {
+          'x-api-key': config.apiKey.trim(),
+          'anthropic-version': '2023-06-01',
+        },
+        {
+          model: config.model || 'claude-3-5-sonnet-latest',
+          max_tokens: 900,
+          temperature,
+          system: `${systemPrompt} Always return valid JSON only with no extra text.`,
+          messages,
+        },
+        true
+      );
+      if (!resp.ok) return { ok: false, reason: `Claude HTTP ${resp.status || 'Network'}` };
+      const outer = parseJsonSafe<{ content?: Array<{ text?: string }> }>(resp.text);
+      const parsed = parseJsonSafe<Record<string, unknown>>(outer?.content?.[0]?.text ?? '');
+      return parsed ? { ok: true, data: parsed } : { ok: false, reason: 'Claude trả về JSON không hợp lệ' };
+    }
+
+    if (config.provider === 'ollama') {
+      if (!config.ollamaUrl.trim()) return { ok: false, reason: 'Chưa cấu hình Ollama URL' };
+      const endpoint = `${config.ollamaUrl.replace(/\/$/, '')}/api/chat`;
+      const resp = await postJson(
+        endpoint,
+        {},
+        {
+          model: config.model || 'llama3.2',
+          stream: false,
+          format: 'json',
+          messages: [{ role: 'system', content: systemPrompt }, ...messages],
+        },
+        true
+      );
+      if (!resp.ok) return { ok: false, reason: `Ollama HTTP ${resp.status || 'Network'}` };
+      const outer = parseJsonSafe<{ message?: { content?: string } }>(resp.text);
+      const parsed = parseJsonSafe<Record<string, unknown>>(outer?.message?.content ?? '');
+      return parsed ? { ok: true, data: parsed } : { ok: false, reason: 'Ollama trả về JSON không hợp lệ' };
+    }
+
+    return { ok: false, reason: 'AI Provider không được hỗ trợ' };
+  } catch (err) {
+    const reason =
+      err instanceof Error && err.name === 'AbortError'
+        ? `Hết thời gian chờ phản hồi AI (${Math.round(timeoutMs / 1000)}s)`
+        : 'Lỗi mạng hoặc CORS khi gọi AI Provider';
+    return { ok: false, reason };
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+export async function testAIConnection(config: AIConfig): Promise<AIConnectionTestResult> {
+  const started = Date.now();
+  if (config.provider === 'builtin') {
+    return {
+      ok: true,
+      provider: 'builtin',
+      latencyMs: 1,
+      message: 'Built-in Offline Linguistic Engine (24 quy tắc ngữ pháp + C1 Upgrade) luôn sẵn sàng 0ms.',
+    };
+  }
+
+  const res = await callAIJsonCompletion({
+    config,
+    systemPrompt: 'Return strict JSON {"status":"ok","greeting":"ready"} only.',
+    messages: [{ role: 'user', content: 'ping' }],
+    temperature: 0,
+    timeoutMs: 10_000,
+  });
+  const latencyMs = Math.max(1, Date.now() - started);
+  if (res.ok) {
+    return {
+      ok: true,
+      provider: config.provider,
+      latencyMs,
+      message: `Kết nối ${config.provider.toUpperCase()} (${config.model || 'default'}) thành công trong ${latencyMs}ms.`,
+    };
+  }
+  return {
+    ok: false,
+    provider: config.provider,
+    latencyMs,
+    message: res.reason,
+  };
+}
+
+/**
+ * Smart Flashcard Auto-Enricher: given any English word or phrase, fills IPA, Vietnamese meaning,
+ * English definition, Cloze context sentence, collocations, word family, and mnemonic.
+ */
+export async function enrichVocabCardWithAI(
+  rawWord: string,
+  config?: AIConfig
+): Promise<EnrichedVocabDraft> {
+  const word = rawWord.trim();
+  const cleanKey = word.toLowerCase().replace(/[^a-z\s'-]/g, '').trim();
+  const lex = lookupCoreLexicon(cleanKey);
+  const localIpa = lex?.ipa ?? `/${wordToIpa(word)}/`;
+
+  const fallbackDraft: EnrichedVocabDraft = {
+    word,
+    ipa: localIpa,
+    pos: lex?.pos ?? 'vocab',
+    meaningVi: lex?.meaningVi ?? `Từ vựng học thuật / ngữ cảnh (${word})`,
+    meaningEn: lex?.meaningEn ?? `Contextual English vocabulary: ${word}`,
+    clozeSentence: lex
+      ? `In real-world discussions, {{${word}}} is often paired with "${lex.collocation}".`
+      : `Practicing {{${word}}} in daily speaking makes recall effortless.`,
+    translationVi: lex?.meaningVi ?? `Sử dụng "${word}" tự nhiên trong giao tiếp hằng ngày.`,
+    collocations: lex ? [lex.collocation, `${word} effectively`] : [`use ${word} naturally`],
+    wordFamily: [word],
+    mnemonic: lex
+      ? `Liên tưởng cụm cố định "${lex.collocation}" (${lex.meaningVi}).`
+      : `Đọc to "${word}" (${localIpa}) 3 lần cùng câu ví dụ để ghi nhớ âm thanh.`,
+    cefr: word.length >= 9 ? 'C1' : word.length >= 6 ? 'B2' : 'B1',
+    source: 'lexicon',
+  };
+
+  if (!config || config.provider === 'builtin') {
+    return fallbackDraft;
+  }
+
+  const res = await callAIJsonCompletion({
+    config,
+    systemPrompt:
+      'You are an English lexicographer for Vietnamese learners. Return strict JSON with keys: ' +
+      'ipa (string in /.../), pos (string), meaningVi (concise Vietnamese meaning), meaningEn (concise English definition), ' +
+      'clozeSentence (1 natural English sentence wrapping the target word in {{word}}), translationVi (Vietnamese translation of clozeSentence), ' +
+      'collocations (array of 2-3 strings), wordFamily (array of 2-4 strings), mnemonic (short Vietnamese memory hook), cefr (A1|A2|B1|B2|C1|C2).',
+    messages: [{ role: 'user', content: `Create a flashcard entry for: "${word}"` }],
+    temperature: 0.3,
+    timeoutMs: 12_000,
+  });
+
+  if (!res.ok) return fallbackDraft;
+  const d = res.data;
+  const cefrVal = String(d.cefr ?? fallbackDraft.cefr).toUpperCase();
+  const safeCefr: EnrichedVocabDraft['cefr'] =
+    cefrVal === 'A1' || cefrVal === 'A2' || cefrVal === 'B1' || cefrVal === 'B2' || cefrVal === 'C1' || cefrVal === 'C2'
+      ? cefrVal
+      : fallbackDraft.cefr;
+
+  const rawCloze = typeof d.clozeSentence === 'string' && d.clozeSentence.trim() ? d.clozeSentence.trim() : fallbackDraft.clozeSentence;
+  const clozeSentence = rawCloze.includes('{{') ? rawCloze : rawCloze.replace(new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i'), `{{${word}}}`);
+
+  return {
+    word,
+    ipa: typeof d.ipa === 'string' && d.ipa.trim() ? d.ipa.trim() : fallbackDraft.ipa,
+    pos: typeof d.pos === 'string' && d.pos.trim() ? d.pos.trim() : fallbackDraft.pos,
+    meaningVi: typeof d.meaningVi === 'string' && d.meaningVi.trim() ? d.meaningVi.trim() : fallbackDraft.meaningVi,
+    meaningEn: typeof d.meaningEn === 'string' && d.meaningEn.trim() ? d.meaningEn.trim() : fallbackDraft.meaningEn,
+    clozeSentence,
+    translationVi:
+      typeof d.translationVi === 'string' && d.translationVi.trim() ? d.translationVi.trim() : fallbackDraft.translationVi,
+    collocations:
+      Array.isArray(d.collocations) && d.collocations.length > 0
+        ? d.collocations.map(String).slice(0, 4)
+        : fallbackDraft.collocations,
+    wordFamily:
+      Array.isArray(d.wordFamily) && d.wordFamily.length > 0
+        ? d.wordFamily.map(String).slice(0, 5)
+        : fallbackDraft.wordFamily,
+    mnemonic: typeof d.mnemonic === 'string' && d.mnemonic.trim() ? d.mnemonic.trim() : fallbackDraft.mnemonic,
+    cefr: safeCefr,
+    source: 'live',
+  };
+}
+
 export async function generateTutorReply(params: {
   scenarioTitle: string;
   scenarioPrompt: string;
@@ -220,182 +692,54 @@ export async function generateTutorReply(params: {
   let fallbackReason: string | undefined;
 
   if (config.provider !== 'builtin') {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 15_000);
+    const messages: Array<{ role: 'user' | 'assistant'; content: string }> = [
+      ...recentHistory.map((h) => ({
+        role: (h.sender === 'ai' ? 'assistant' : 'user') as 'user' | 'assistant',
+        content: h.text,
+      })),
+      { role: 'user', content: userText },
+    ];
 
-    try {
-      if (config.provider === 'openai') {
-        if (!config.apiKey.trim()) {
-          fallbackReason = 'Chưa nhập OpenAI API Key';
-        } else {
-          const messages = [
-            { role: 'system', content: systemPrompt },
-            ...recentHistory.map((h) => ({
-              role: h.sender === 'ai' ? 'assistant' : 'user',
-              content: h.text,
-            })),
-            { role: 'user', content: userText },
-          ];
-          const res = await fetch('https://api.openai.com/v1/chat/completions', {
-            method: 'POST',
-            signal: controller.signal,
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${config.apiKey.trim()}`,
-            },
-            body: JSON.stringify({
-              model: config.model || 'gpt-4o-mini',
-              temperature: 0.4,
-              response_format: { type: 'json_object' },
-              messages,
-            }),
-          });
-          if (!res.ok) {
-            fallbackReason = `OpenAI HTTP ${res.status}`;
-          } else {
-            const data = await res.json();
-            const parsed = JSON.parse(data.choices?.[0]?.message?.content ?? '{}');
-            if (parsed.aiText) {
-              return {
-                aiText: parsed.aiText,
-                aiTextVi: parsed.aiTextVi || 'Phản hồi trực tiếp từ OpenAI Tutor.',
-                correction: {
-                  ...localCorrection,
-                  corrected: parsed.corrected || localCorrection.corrected,
-                  c1Upgrade: parsed.c1Upgrade || localCorrection.c1Upgrade,
-                  explainVi: parsed.explainVi || localCorrection.explainVi,
-                  score: typeof parsed.score === 'number' ? parsed.score : localCorrection.score,
-                },
-                memoryTriggered: activeMemory?.targetVocab,
-                source: 'live',
-              };
-            }
-            fallbackReason = 'OpenAI trả về JSON thiếu aiText';
-          }
-        }
-      } else if (config.provider === 'gemini') {
-        if (!config.apiKey.trim()) {
-          fallbackReason = 'Chưa nhập Gemini API Key';
-        } else {
-          const model = config.model || 'gemini-2.0-flash';
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-          const contents = [
-            ...recentHistory.map((h) => ({
-              role: h.sender === 'ai' ? 'model' : 'user',
-              parts: [{ text: h.text }],
-            })),
-            { role: 'user', parts: [{ text: userText }] },
-          ];
-          const res = await fetch(url, {
-            method: 'POST',
-            signal: controller.signal,
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-key': config.apiKey.trim(),
-            },
-            body: JSON.stringify({
-              system_instruction: { parts: [{ text: systemPrompt }] },
-              contents,
-              generationConfig: { responseMimeType: 'application/json' },
-            }),
-          });
-          if (!res.ok) {
-            fallbackReason = `Gemini HTTP ${res.status}`;
-          } else {
-            const data = await res.json();
-            const raw = data.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
-            const parsed = JSON.parse(raw);
-            if (parsed.aiText) {
-              return {
-                aiText: parsed.aiText,
-                aiTextVi: parsed.aiTextVi || 'Phản hồi trực tiếp từ Gemini Tutor.',
-                correction: {
-                  ...localCorrection,
-                  corrected: parsed.corrected || localCorrection.corrected,
-                  c1Upgrade: parsed.c1Upgrade || localCorrection.c1Upgrade,
-                  explainVi: parsed.explainVi || localCorrection.explainVi,
-                  score: typeof parsed.score === 'number' ? parsed.score : localCorrection.score,
-                },
-                memoryTriggered: activeMemory?.targetVocab,
-                source: 'live',
-              };
-            }
-            fallbackReason = 'Gemini trả về JSON thiếu aiText';
-          }
-        }
-      } else if (config.provider === 'ollama') {
-        if (!config.ollamaUrl.trim()) {
-          fallbackReason = 'Chưa cấu hình Ollama URL';
-        } else {
-          const messages = [
-            { role: 'system', content: systemPrompt },
-            ...recentHistory.map((h) => ({
-              role: h.sender === 'ai' ? 'assistant' : 'user',
-              content: h.text,
-            })),
-            { role: 'user', content: userText },
-          ];
-          const ollamaPayload = JSON.stringify({
-            model: config.model || 'llama3.2',
-            stream: false,
-            format: 'json',
-            messages,
-          });
-          const ollamaEndpoint = `${config.ollamaUrl.replace(/\/$/, '')}/api/chat`;
-          let rawData: { message?: { content?: string } } | null = null;
-          if (hasNativeMacBridge()) {
-            const nr = await nativeHttpRequest({
-              url: ollamaEndpoint,
-              method: 'POST',
-              body: ollamaPayload,
-              timeoutMs: 18_000,
-              eventChannel: 'http',
-            });
-            if (!nr.ok) {
-              fallbackReason = `Ollama HTTP ${nr.status || 'Network'}`;
-            } else {
-              rawData = JSON.parse(nr.text || '{}');
-            }
-          } else {
-            const res = await fetch(ollamaEndpoint, {
-              method: 'POST',
-              signal: controller.signal,
-              headers: { 'Content-Type': 'application/json' },
-              body: ollamaPayload,
-            });
-            if (!res.ok) {
-              fallbackReason = `Ollama HTTP ${res.status}`;
-            } else {
-              rawData = await res.json();
-            }
-          }
-          if (rawData) {
-            const parsed = JSON.parse(rawData.message?.content ?? '{}');
-            if (parsed.aiText) {
-              return {
-                aiText: parsed.aiText,
-                aiTextVi: parsed.aiTextVi || 'Phản hồi từ Local Ollama Tutor.',
-                correction: {
-                  ...localCorrection,
-                  corrected: parsed.corrected || localCorrection.corrected,
-                  c1Upgrade: parsed.c1Upgrade || localCorrection.c1Upgrade,
-                  explainVi: parsed.explainVi || localCorrection.explainVi,
-                },
-                memoryTriggered: activeMemory?.targetVocab,
-                source: 'live',
-              };
-            }
-            fallbackReason = 'Ollama trả về JSON thiếu aiText';
-          }
-        }
+    const completion = await callAIJsonCompletion({
+      config,
+      systemPrompt,
+      messages,
+      temperature: 0.4,
+      timeoutMs: 15_000,
+    });
+
+    if (completion.ok) {
+      const parsed = completion.data;
+      if (typeof parsed.aiText === 'string' && parsed.aiText.trim()) {
+        return {
+          aiText: parsed.aiText,
+          aiTextVi:
+            typeof parsed.aiTextVi === 'string' && parsed.aiTextVi.trim()
+              ? parsed.aiTextVi
+              : `Phản hồi trực tiếp từ ${config.provider.toUpperCase()} Tutor.`,
+          correction: {
+            ...localCorrection,
+            corrected:
+              typeof parsed.corrected === 'string' && parsed.corrected.trim()
+                ? parsed.corrected
+                : localCorrection.corrected,
+            c1Upgrade:
+              typeof parsed.c1Upgrade === 'string' && parsed.c1Upgrade.trim()
+                ? parsed.c1Upgrade
+                : localCorrection.c1Upgrade,
+            explainVi:
+              typeof parsed.explainVi === 'string' && parsed.explainVi.trim()
+                ? parsed.explainVi
+                : localCorrection.explainVi,
+            score: typeof parsed.score === 'number' ? parsed.score : localCorrection.score,
+          },
+          memoryTriggered: activeMemory?.targetVocab,
+          source: 'live',
+        };
       }
-    } catch (err) {
-      fallbackReason =
-        err instanceof Error && err.name === 'AbortError'
-          ? 'Hết thời gian chờ phản hồi AI (15s)'
-          : 'Lỗi mạng hoặc CORS khi gọi AI Provider';
-    } finally {
-      clearTimeout(timeoutId);
+      fallbackReason = `${config.provider.toUpperCase()} trả về JSON thiếu aiText`;
+    } else {
+      fallbackReason = completion.reason;
     }
   }
 
@@ -426,30 +770,51 @@ export async function generateTutorReply(params: {
 }
 
 /**
- * Grammar X-Ray: Splits a complex English sentence into syntactic clauses.
+ * Grammar X-Ray (v4.0): Splits a complex English sentence into syntactic clauses & flags structural patterns.
  */
 export function analyzeSentenceSyntax(sentence: string): SyntaxClause[] {
   const clean = sentence.trim();
   if (!clean) return [];
 
   const clauses: SyntaxClause[] = [];
+  const condMatch = clean.match(/\b(if|unless|provided that|had we|were we)\b[^,.;]*/i);
+  const advMatch = clean.match(/\b(although|even though|because|while|since|whereas|when|before|after)\b[^,.;]*/i);
   const relMatch = clean.match(/\b(which|that|who|whose|where)\b[^,.;]*/i);
-  const advMatch = clean.match(/\b(although|because|while|since|whereas|if|when)\b[^,.;]*/i);
+  const purposeMatch = clean.match(/\b(in order to|so as to|to [a-z]{3,})\b[^,.;]*/i);
+  const passiveMatch = clean.match(/\b(is|are|was|were|been|be)\s+[a-z]+(ed|en|built|made|done|known|seen|shown)\b/i);
 
   if (advMatch && advMatch.index !== undefined) {
     const before = clean.slice(0, advMatch.index).trim();
-    if (before) {
+    const after = clean.slice(advMatch.index + advMatch[0].length).replace(/^,\s*/, '').trim();
+    clauses.push({
+      role: 'Participle / Adverbial Phrase',
+      text: advMatch[0].trim(),
+      explanationVi: 'Mệnh đề trạng ngữ bổ sung nguyên nhân, thời gian hoặc sự tương phản nhượng bộ.',
+    });
+    const mainText = before || after;
+    if (mainText) {
       clauses.push({
         role: 'Main Clause',
-        text: before.replace(/,$/, ''),
+        text: mainText.replace(/,$/, ''),
         explanationVi: 'Mệnh đề chính truyền đạt thông điệp cốt lõi của cả câu.',
       });
     }
+  } else if (condMatch && condMatch.index !== undefined) {
+    const before = clean.slice(0, condMatch.index).trim();
+    const after = clean.slice(condMatch.index + condMatch[0].length).replace(/^,\s*/, '').trim();
     clauses.push({
-      role: 'Participle / Adverbial Phrase',
-      text: advMatch[0],
-      explanationVi: 'Mệnh đề trạng ngữ bổ sung nguyên nhân, điều kiện hoặc sự tương phản.',
+      role: 'Conditional Clause',
+      text: condMatch[0].trim(),
+      explanationVi: 'Mệnh đề điều kiện (loại 1/2/3 hoặc đảo ngữ điều kiện chuẩn C1).',
     });
+    const mainText = before || after;
+    if (mainText) {
+      clauses.push({
+        role: 'Main Clause',
+        text: mainText.replace(/,$/, ''),
+        explanationVi: 'Mệnh đề kết quả gắn với điều kiện nêu trên.',
+      });
+    }
   } else if (relMatch && relMatch.index !== undefined) {
     const before = clean.slice(0, relMatch.index).trim();
     if (before) {
@@ -461,7 +826,7 @@ export function analyzeSentenceSyntax(sentence: string): SyntaxClause[] {
     }
     clauses.push({
       role: 'Relative Clause',
-      text: relMatch[0],
+      text: relMatch[0].trim(),
       explanationVi: 'Mệnh đề quan hệ bổ nghĩa trực tiếp cho danh từ đứng trước.',
     });
   } else {
@@ -486,6 +851,21 @@ export function analyzeSentenceSyntax(sentence: string): SyntaxClause[] {
         explanationVi: 'Câu đơn hoàn chỉnh gồm Chủ ngữ – Động từ – Tân ngữ rõ ràng.',
       });
     }
+  }
+
+  if (passiveMatch && clauses.length < 4) {
+    clauses.push({
+      role: 'Passive Voice Structure',
+      text: passiveMatch[0],
+      explanationVi: 'Cấu trúc câu bị động (be + V3/ed) — thường dùng trong văn học thuật IELTS & báo cáo kỹ thuật.',
+    });
+  }
+  if (purposeMatch && !clauses.some((c) => c.text === purposeMatch[0].trim()) && clauses.length < 4) {
+    clauses.push({
+      role: 'Infinitive Purpose Clause',
+      text: purposeMatch[0].trim(),
+      explanationVi: 'Cụm động từ nguyên mẫu chỉ mục đích (to V / in order to V).',
+    });
   }
 
   return clauses;

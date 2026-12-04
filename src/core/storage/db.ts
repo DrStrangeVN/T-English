@@ -96,6 +96,7 @@ export interface StudyStats {
   xpTotal: number;
   wordFamiliarity: Record<string, 1 | 2 | 3 | 4 | 5>; // LingQ 1..5 scale
   dailyActivityLog: Record<string, number>; // YYYY-MM-DD -> activity units
+  streakShieldUsedDate?: string;
 }
 
 export interface TEnglishState {
@@ -174,6 +175,30 @@ export function bumpDailyActivity(
   };
 }
 
+/**
+ * Applies a Streak Freeze shield to preserve today's or yesterday's streak continuity.
+ */
+export function applyStreakFreeze(stats: StudyStats, now = Date.now()): StudyStats {
+  if (stats.streakFreezesLeft <= 0) return stats;
+  const todayKey = getTodayIsoDate(now);
+  if (stats.streakShieldUsedDate === todayKey) return stats;
+  const yesterdayKey = getTodayIsoDate(now - 86_400_000);
+  const targetKey = (stats.dailyActivityLog[yesterdayKey] ?? 0) === 0 ? yesterdayKey : todayKey;
+  if ((stats.dailyActivityLog[targetKey] ?? 0) > 0) return stats;
+
+  const nextLog = {
+    ...stats.dailyActivityLog,
+    [targetKey]: Math.max(1, stats.dailyActivityLog[targetKey] ?? 0),
+  };
+  return {
+    ...stats,
+    streakFreezesLeft: Math.max(0, stats.streakFreezesLeft - 1),
+    streakShieldUsedDate: todayKey,
+    dailyActivityLog: nextLog,
+    streakDays: computeRealStreakDays(nextLog, now),
+  };
+}
+
 export const DEFAULT_PHONEME_MASTERY: Record<string, number> = {
   'iː': 92, 'ɪ': 84, 'ʊ': 88, 'uː': 91, 'e': 89, 'ə': 86, 'ɜː': 76, 'ɔː': 85,
   'æ': 71, 'ʌ': 87, 'ɑː': 90, 'ɒ': 83,
@@ -246,6 +271,7 @@ export function createDefaultState(): TEnglishState {
         apiKey: '',
         model: 'gpt-4o-mini',
         ollamaUrl: 'http://127.0.0.1:11434',
+        baseUrl: 'http://127.0.0.1:24180/v1',
       },
       ttsConfig: { ...DEFAULT_TTS_CONFIG },
       vocabNotifications: { ...DEFAULT_VOCAB_NOTIFICATION_CONFIG },
@@ -319,7 +345,11 @@ export function hydrateState(parsed: Partial<TEnglishState>): TEnglishState {
   const fallback = createDefaultState();
   const providerRaw = parsed.settings?.aiConfig?.provider as string | undefined;
   const safeProvider: AIConfig['provider'] =
-    providerRaw === 'openai' || providerRaw === 'gemini' || providerRaw === 'ollama'
+    providerRaw === 'openai' ||
+    providerRaw === 'gemini' ||
+    providerRaw === 'claude' ||
+    providerRaw === 'openai-compatible' ||
+    providerRaw === 'ollama'
       ? providerRaw
       : 'builtin';
 

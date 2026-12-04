@@ -9,7 +9,7 @@ import {
   type TEnglishState,
   type ThemeMode,
 } from '../../core/storage/db';
-import type { AIProvider } from '../../core/ai/tutorService';
+import { testAIConnection, type AIProvider } from '../../core/ai/tutorService';
 import type { FsrsCard } from '../../core/fsrs/fsrsEngine';
 import { exportCardsToAnkiCsv } from '../../core/fsrs/fsrsEngine';
 import {
@@ -20,14 +20,17 @@ import {
   fetchVieneuVoices,
   getAvailableEnglishVoices,
   hasNativeMacBridge,
+  requestMcpStatusFromMacHost,
   speakBilingual,
   speakEnglish,
   speakVietnamese,
   startLocalVieneuDaemon,
   stopLocalVieneuDaemon,
+  syncMcpStateToMacHost,
+  type MacMcpBridgeStatus,
   type VieneuVoice,
 } from '../../core/phonetics/speechIO';
-import { IconBellRing, IconDownload, IconHeadphones, IconPlay, IconStop, IconUpload, IconVolume } from '../icons/Icons';
+import { IconBellRing, IconDownload, IconHeadphones, IconPlay, IconSparkles, IconStop, IconUpload, IconVolume } from '../icons/Icons';
 
 interface SettingsViewProps {
   settings: AppSettings;
@@ -64,6 +67,61 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [vieneuVoices, setVieneuVoices] = useState<VieneuVoice[]>([]);
   const [voiceFilter, setVoiceFilter] = useState('');
   const [launchingDirect, setLaunchingDirect] = useState(false);
+  const [aiTestStatus, setAiTestStatus] = useState<{
+    state: 'idle' | 'checking' | 'ok' | 'error';
+    message: string;
+  }>({ state: 'idle', message: '' });
+  const [mcpStatus, setMcpStatus] = useState<MacMcpBridgeStatus | null>(null);
+
+  useEffect(() => {
+    void requestMcpStatusFromMacHost().then(setMcpStatus);
+  }, []);
+
+  const mcpSnippetJson = useMemo(
+    () =>
+      JSON.stringify(
+        {
+          mcpServers: {
+            't-english': {
+              command: 'node',
+              args: ['/Users/steven/Downloads/T-English/mcp-server/t-english-mcp.mjs'],
+            },
+          },
+        },
+        null,
+        2
+      ),
+    []
+  );
+
+  const handleTestAI = async () => {
+    setAiTestStatus({ state: 'checking', message: 'Đang kiểm tra kết nối AI Provider...' });
+    const res = await testAIConnection(settings.aiConfig);
+    setAiTestStatus({ state: res.ok ? 'ok' : 'error', message: res.message });
+    onShowToast(res.message);
+  };
+
+  const handleSyncMcpNow = async () => {
+    if (!fullState) return;
+    const sanitized = exportStateBackup(fullState, false);
+    const sent = syncMcpStateToMacHost(sanitized);
+    if (sent) {
+      const nextStatus = await requestMcpStatusFromMacHost();
+      setMcpStatus(nextStatus);
+      onShowToast('Đã đồng bộ tức thì dữ liệu FSRS & tiến độ học sang T-English MCP Bridge.');
+    } else {
+      onShowToast('Đang chạy trên trình duyệt Web — mở T-English.app trên macOS để đồng bộ tự động tới ~/Library/Application Support/T-English.');
+    }
+  };
+
+  const handleCopyMcpConfig = async () => {
+    try {
+      await navigator.clipboard.writeText(mcpSnippetJson);
+      onShowToast('Đã sao chép cấu hình JSON MCP Server (dán vào Antigravity / Claude / Cursor).');
+    } catch {
+      onShowToast('Không thể sao chép tự động — hãy chọn đoạn JSON cấu hình MCP bên dưới.');
+    }
+  };
 
   const systemEnglishVoices = useMemo(() => getAvailableEnglishVoices(), []);
 
@@ -622,28 +680,57 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </section>
 
-      {/* AI Tutor & Writing Provider */}
+      {/* AI Tutor & Writing Provider (6 Providers + Live Connection Test) */}
       <section className="bento-card">
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
           <div>
-            <b style={{ fontSize: 15 }}>Cấu hình AI Tutor &amp; Writing Provider</b>
-            <div style={{ fontSize: 12, color: 'var(--muted)' }}>Ollama chạy cục bộ tự động đi qua cầu nối native trên macOS (không bị chặn CORS)</div>
+            <b style={{ fontSize: 15 }}>Cấu hình AI Tutor, Flashcard Auto-Fill &amp; Writing Provider</b>
+            <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+              Hỗ trợ 6 engine (Built-in, OpenAI, Gemini, Claude, Local Gateway/agy-forge &amp; Ollama) qua cầu nối native không lỗi CORS
+            </div>
           </div>
-          <div className="seg">
-            {(['builtin', 'openai', 'gemini', 'ollama'] as AIProvider[]).map((p) => (
+          <div className="seg" style={{ flexWrap: 'wrap' }}>
+            {(
+              [
+                { id: 'builtin', label: 'Built-in Offline' },
+                { id: 'openai', label: 'OpenAI' },
+                { id: 'gemini', label: 'Gemini' },
+                { id: 'claude', label: 'Claude' },
+                { id: 'openai-compatible', label: 'Gateway / Local' },
+                { id: 'ollama', label: 'Ollama' },
+              ] as Array<{ id: AIProvider; label: string }>
+            ).map((p) => (
               <button
-                key={p}
+                key={p.id}
                 type="button"
-                className={settings.aiConfig.provider === p ? 'on' : ''}
-                onClick={() => onUpdateSettings({ aiConfig: { ...settings.aiConfig, provider: p } })}
+                className={settings.aiConfig.provider === p.id ? 'on' : ''}
+                onClick={() => {
+                  const defaultModel =
+                    p.id === 'claude'
+                      ? 'claude-3-5-sonnet-latest'
+                      : p.id === 'gemini'
+                        ? 'gemini-2.0-flash'
+                        : p.id === 'ollama'
+                          ? 'llama3.2'
+                          : 'gpt-4o-mini';
+                  onUpdateSettings({
+                    aiConfig: {
+                      ...settings.aiConfig,
+                      provider: p.id,
+                      model: settings.aiConfig.provider === p.id ? settings.aiConfig.model : defaultModel,
+                    },
+                  });
+                }}
               >
-                {p === 'builtin' ? 'Built-in Offline' : p.toUpperCase()}
+                {p.label}
               </button>
             ))}
           </div>
         </div>
 
-        {settings.aiConfig.provider !== 'builtin' && settings.aiConfig.provider !== 'ollama' && (
+        {(settings.aiConfig.provider === 'openai' ||
+          settings.aiConfig.provider === 'gemini' ||
+          settings.aiConfig.provider === 'claude') && (
           <>
             <div className="grid2">
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -655,7 +742,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   type="password"
                   className="input-field"
                   value={settings.aiConfig.apiKey}
-                  placeholder="sk-... hoặc AIza..."
+                  placeholder={
+                    settings.aiConfig.provider === 'claude'
+                      ? 'sk-ant-...'
+                      : settings.aiConfig.provider === 'gemini'
+                        ? 'AIza...'
+                        : 'sk-...'
+                  }
                   onChange={(e) => onUpdateSettings({ aiConfig: { ...settings.aiConfig, apiKey: e.target.value } })}
                 />
               </label>
@@ -667,15 +760,74 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   aria-label="Tên Model AI"
                   className="input-field"
                   value={settings.aiConfig.model}
-                  placeholder="gpt-4o-mini / gemini-2.0-flash"
+                  placeholder="gpt-4o-mini / gemini-2.0-flash / claude-3-5-sonnet-latest"
                   onChange={(e) => onUpdateSettings({ aiConfig: { ...settings.aiConfig, model: e.target.value } })}
                 />
               </label>
             </div>
             <div style={{ padding: '9px 12px', borderRadius: 10, background: 'var(--raised)', border: '1px solid var(--line)', fontSize: 11.5, color: 'var(--amber)' }}>
-              API Key chỉ lưu cục bộ trên máy và được tự động loại bỏ khi xuất Backup JSON.
+              API Key chỉ lưu cục bộ trên máy và được tự động loại bỏ khi xuất Backup JSON hoặc đồng bộ MCP.
             </div>
           </>
+        )}
+
+        {settings.aiConfig.provider === 'openai-compatible' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>Preset nhanh:</span>
+              {[
+                { label: 'agy-forge Local (:24180)', url: 'http://127.0.0.1:24180/v1', model: 'gpt-4o-mini' },
+                { label: 'LM Studio (:1234)', url: 'http://127.0.0.1:1234/v1', model: 'local-model' },
+                { label: 'OpenRouter', url: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini' },
+              ].map((pr) => (
+                <button
+                  key={pr.url}
+                  type="button"
+                  className={`gb sm ${settings.aiConfig.baseUrl === pr.url ? 'hl' : ''}`}
+                  onClick={() =>
+                    onUpdateSettings({
+                      aiConfig: { ...settings.aiConfig, baseUrl: pr.url, model: pr.model },
+                    })
+                  }
+                >
+                  {pr.label}
+                </button>
+              ))}
+            </div>
+            <div className="grid2">
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <span style={{ fontSize: 12, color: 'var(--muted)' }}>OpenAI-Compatible Base URL</span>
+                <input
+                  aria-label="Địa chỉ OpenAI Compatible Base URL"
+                  className="input-field"
+                  value={settings.aiConfig.baseUrl ?? 'http://127.0.0.1:24180/v1'}
+                  placeholder="http://127.0.0.1:24180/v1"
+                  onChange={(e) => onUpdateSettings({ aiConfig: { ...settings.aiConfig, baseUrl: e.target.value } })}
+                />
+              </label>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <span style={{ fontSize: 12, color: 'var(--muted)' }}>Model Name</span>
+                <input
+                  aria-label="Tên Model trên Gateway"
+                  className="input-field"
+                  value={settings.aiConfig.model}
+                  placeholder="gpt-4o-mini / claude-sonnet-4"
+                  onChange={(e) => onUpdateSettings({ aiConfig: { ...settings.aiConfig, model: e.target.value } })}
+                />
+              </label>
+            </div>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <span style={{ fontSize: 12, color: 'var(--muted)' }}>Bearer Token / API Key (bỏ trống nếu gateway cục bộ không yêu cầu)</span>
+              <input
+                aria-label="Bearer Token cho Local Gateway"
+                type="password"
+                className="input-field"
+                value={settings.aiConfig.apiKey}
+                placeholder="sk-... hoặc để trống"
+                onChange={(e) => onUpdateSettings({ aiConfig: { ...settings.aiConfig, apiKey: e.target.value } })}
+              />
+            </label>
+          </div>
         )}
 
         {settings.aiConfig.provider === 'ollama' && (
@@ -705,6 +857,94 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </label>
           </div>
         )}
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="gb sm hl"
+            disabled={aiTestStatus.state === 'checking'}
+            onClick={() => void handleTestAI()}
+          >
+            <IconSparkles size={13} />
+            <span>{aiTestStatus.state === 'checking' ? 'Đang kiểm tra...' : 'Kiểm tra kết nối AI'}</span>
+          </button>
+          {aiTestStatus.message && (
+            <span
+              className="tag"
+              style={{
+                color: aiTestStatus.state === 'ok' ? 'var(--green)' : aiTestStatus.state === 'error' ? 'var(--rose)' : 'var(--cyan)',
+                background: aiTestStatus.state === 'ok' ? 'var(--green-s)' : aiTestStatus.state === 'error' ? 'var(--rose-s)' : 'var(--cyan-s)',
+              }}
+            >
+              {aiTestStatus.message}
+            </span>
+          )}
+        </div>
+      </section>
+
+      {/* MCP Integration Hub (Model Context Protocol v4.0) */}
+      <section className="bento-card">
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+          <div>
+            <b style={{ fontSize: 15 }}>MCP Server &amp; Two-Way Live Sync (Antigravity · Claude · Cursor · Codex)</b>
+            <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+              Cho phép AI Agent bên ngoài đọc tiến độ, thêm thẻ FSRS, chấm bài IELTS và bật trực tiếp macOS Vocab HUD
+            </div>
+          </div>
+          <span
+            className={`pill-stat ${mcpStatus?.stateExists ? 'green' : 'cyan'}`}
+          >
+            {mcpStatus?.available
+              ? mcpStatus.stateExists
+                ? `MCP Synced (${Math.max(1, Math.round(mcpStatus.stateBytes / 1024))} KB)`
+                : 'Native Bridge sẵn sàng'
+              : 'Stdio MCP Ready'}
+          </span>
+        </div>
+
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+          {[
+            'get_learning_dashboard',
+            'list_due_cards',
+            'add_flashcard',
+            'review_flashcard',
+            'trigger_vocab_hud',
+            'analyze_english_text',
+            'grade_ielts_writing',
+            'lookup_collocations_and_roots',
+            'generate_study_plan',
+            'import_reading_article',
+          ].map((tool) => (
+            <span key={tool} className="tag mono">{tool}</span>
+          ))}
+        </div>
+
+        <pre
+          className="mono"
+          style={{
+            padding: '10px 12px',
+            borderRadius: 12,
+            background: 'var(--raised)',
+            border: '1px solid var(--line)',
+            fontSize: 11.5,
+            overflowX: 'auto',
+            color: 'var(--text)',
+          }}
+        >
+          {mcpSnippetJson}
+        </pre>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <button type="button" className="pb sm" onClick={() => void handleCopyMcpConfig()}>
+            Sao chép cấu hình MCP JSON
+          </button>
+          <button type="button" className="gb sm" onClick={() => void handleSyncMcpNow()}>
+            Đồng bộ dữ liệu sang MCP ngay
+          </button>
+          <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+            Lệnh chạy nhanh: <kbd>npm run mcp</kbd>
+          </span>
+        </div>
       </section>
 
       {/* Export / Import / Profile Reset */}

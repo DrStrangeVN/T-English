@@ -18,14 +18,17 @@ import {
   speakBilingual,
   stopSpeaking,
   subscribeSpeechState,
+  syncMcpStateToMacHost,
   type SpeechRuntimeState,
 } from './core/phonetics/speechIO';
 import {
   STORAGE_KEY,
+  applyStreakFreeze,
   bumpDailyActivity,
   computeRealStreakDays,
   createCleanStartState,
   createDefaultState,
+  exportStateBackup,
   getTodayIsoDate,
   hydrateState,
   loadState,
@@ -34,6 +37,7 @@ import {
   type TEnglishState,
   type ViewportPreview,
 } from './core/storage/db';
+import type { ReaderArticle } from './data/readerArticles';
 import { loadStateFromIdb } from './core/storage/indexedDbStore';
 import {
   IconBellRing,
@@ -50,11 +54,17 @@ import {
   IconWaveform,
 } from './components/icons/Icons';
 import { TopHeader } from './components/layout/TopHeader';
-import { CommandPalette } from './components/layout/CommandPalette';
 import { MenuBarPopover } from './components/layout/MenuBarPopover';
 import { FloatingMiniDock } from './components/common/FloatingMiniDock';
 import { VocabNotificationPopup } from './components/common/VocabNotificationPopup';
 import { DashboardView } from './components/modules/DashboardView';
+
+const CommandPalette = lazy(() =>
+  import('./components/layout/CommandPalette').then((m) => ({ default: m.CommandPalette }))
+);
+const KeyboardShortcutsModal = lazy(() =>
+  import('./components/common/KeyboardShortcutsModal').then((m) => ({ default: m.KeyboardShortcutsModal }))
+);
 
 const CurriculumView = lazy(() =>
   import('./components/modules/CurriculumView').then((m) => ({ default: m.CurriculumView }))
@@ -99,37 +109,37 @@ const TAB_META: Record<
   dashboard: {
     label: 'Dashboard',
     title: 'Learning Studio',
-    subtitle: 'Phiên học hôm nay · 6 kỹ năng · Từ vựng',
-    badge: 'v3.0',
+    subtitle: 'Phiên học hôm nay · 6 kỹ năng · AI & MCP',
+    badge: 'v4.0',
   },
   curriculum: {
     label: 'Lộ trình CEFR',
     title: 'Lộ trình CEFR',
-    subtitle: 'Xếp lớp 12 câu & ngữ pháp A1 → C2',
+    subtitle: 'Xếp lớp 12 câu, Ngữ pháp A1→C2 & 24 Phrasal Verbs',
     badge: 'A1–C2',
   },
   shadowing: {
     label: 'Shadowing IPA',
     title: 'Shadowing IPA',
-    subtitle: 'Voice Mirror A/B, IPA & Minimal Pairs',
+    subtitle: 'Voice Mirror A/B, Speed Ladder & Weak-IPA Drill',
     badge: 'ELSA Lab',
   },
   tutor: {
     label: 'AI Roleplay',
     title: 'AI Roleplay',
-    subtitle: '12 kịch bản A1–C1 & Tự tạo tình huống',
+    subtitle: '12 kịch bản A1–C1 & 6 AI Providers',
     badge: 'Speak AI',
   },
   writing: {
     label: 'Writing Studio',
     title: 'Writing Studio',
-    subtitle: 'Chấm IELTS 4 tiêu chí, Biểu đồ & Ludwig',
+    subtitle: 'Chấm IELTS 4 tiêu chí, AI Band 8.5 Rewrite & Ludwig',
     badge: 'Band 8.5',
   },
   fsrs: {
     label: 'FSRS & Từ vựng',
     title: 'FSRS & Từ vựng',
-    subtitle: '54+ thẻ A1–C2, Quiz Sprint & Nhắc từ',
+    subtitle: '54+ thẻ A1–C2, Match Board, AI Fill & Nhắc từ',
     badge: 'FSRS v5',
   },
   reader: {
@@ -147,8 +157,8 @@ const TAB_META: Record<
   settings: {
     label: 'Cài đặt',
     title: 'Cài đặt',
-    subtitle: 'Liquid Glass · Hybrid EN + VieNeu 48kHz',
-    badge: 'Local-First',
+    subtitle: 'Liquid Glass · 6 AI Engines · MCP Hub · VieNeu 48kHz',
+    badge: 'MCP v4',
   },
 };
 
@@ -166,7 +176,9 @@ export const App: React.FC = () => {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const lastNativeSyncRef = useRef('');
   const [preview, setPreview] = useState<ViewportPreview>('auto');
   const [tutorSeedPrompt, setTutorSeedPrompt] = useState<string | null>(null);
   const [openAddFormNonce, setOpenAddFormNonce] = useState(0);
@@ -221,13 +233,14 @@ export const App: React.FC = () => {
     return () => { mounted = false; hydratedRef.current = false; };
   }, []);
 
-  // Debounced persistence (350ms) prevents keystroke lag while keeping IndexedDB + localStorage synced
+  // Debounced persistence (350ms) prevents keystroke lag while keeping IndexedDB + localStorage + macOS MCP synced
   useEffect(() => {
     if (!hydrated) return;
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
       saveState(state);
       notifyMacStateSync();
+      syncMcpStateToMacHost(exportStateBackup(state, false));
     }, 350);
     return () => {
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
@@ -287,12 +300,17 @@ export const App: React.FC = () => {
     body.classList.toggle('native-macos', isNativeMac);
 
     const dueCount = state.cards.filter((c) => c.state === 'new' || c.due <= Date.now()).length;
-    notifyMacNativeHost({
-      theme,
-      glass,
-      reduceTransparency,
-      statusSummary: `${state.stats.streakDays}d streak · ${dueCount} due · CEFR ${state.stats.cefrLevel}`,
-    });
+    const statusSummary = `${state.stats.streakDays}d streak · ${dueCount} due · CEFR ${state.stats.cefrLevel}`;
+    const syncSig = `${theme}|${glass}|${reduceTransparency}|${statusSummary}`;
+    if (lastNativeSyncRef.current !== syncSig) {
+      lastNativeSyncRef.current = syncSig;
+      notifyMacNativeHost({
+        theme,
+        glass,
+        reduceTransparency,
+        statusSummary,
+      });
+    }
   }, [state.settings, state.cards, state.stats.streakDays, state.stats.cefrLevel, sidebarCollapsed, mobileDrawerOpen]);
 
   const handleRateCard = useCallback(
@@ -468,11 +486,58 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('tenglish-vocab-hud-action', onHudAction);
   }, [handleRateCard, showToast, snoozeCard]);
 
+  // Listen for live two-way MCP inbox commands dispatched by T-English macOS host
+  useEffect(() => {
+    const onMcpCommand = (ev: Event) => {
+      const cmd = (ev as CustomEvent<{ type?: string; payload?: Record<string, unknown> }>).detail;
+      if (!cmd?.type) return;
+      const payload = cmd.payload ?? {};
+
+      if (cmd.type === 'add_flashcard' && typeof payload.word === 'string' && typeof payload.meaningVi === 'string') {
+        const word = payload.word.trim();
+        setState((prev) => {
+          if (prev.cards.some((c) => c.word.toLowerCase() === word.toLowerCase())) return prev;
+          const card = payload as unknown as FsrsCard;
+          return { ...prev, cards: [card, ...prev.cards] };
+        });
+        showToast(`MCP đã thêm thẻ "${word}" vào FSRS v5`);
+      } else if (cmd.type === 'review_flashcard' && typeof payload.cardId === 'string') {
+        const ratingVal = Number(payload.rating);
+        if (ratingVal >= 1 && ratingVal <= 4) {
+          handleRateCard(payload.cardId, ratingVal as FsrsRating);
+          showToast('MCP đã đồng bộ kết quả ôn FSRS');
+        }
+      } else if (cmd.type === 'trigger_vocab_hud') {
+        const byId = typeof payload.cardId === 'string' && payload.cardId ? payload.cardId : undefined;
+        const byWord =
+          !byId && typeof payload.word === 'string' && payload.word
+            ? stateRef.current.cards.find((c) => c.word.toLowerCase() === String(payload.word).toLowerCase())?.id
+            : undefined;
+        triggerVocabNotification(true, byId ?? byWord);
+      } else if (cmd.type === 'import_article' && typeof payload.title === 'string') {
+        const art = payload as unknown as ReaderArticle;
+        setState((prev) => {
+          if (prev.customArticles.some((a) => a.id === art.id)) return prev;
+          return { ...prev, customArticles: [art, ...prev.customArticles].slice(0, 30) };
+        });
+        showToast(`MCP đã nạp bài đọc "${payload.title}" vào Engoo Reader`);
+      }
+    };
+    window.addEventListener('tenglish-mcp-command', onMcpCommand);
+    return () => window.removeEventListener('tenglish-mcp-command', onMcpCommand);
+  }, [handleRateCard, showToast, triggerVocabNotification, setState]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const targetTag = (e.target as HTMLElement | null)?.tagName;
+      const inInput = targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT';
+
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setPaletteOpen((v) => !v);
+      } else if (!inInput && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
       } else if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
@@ -721,7 +786,7 @@ export const App: React.FC = () => {
             <IconLogo size={28} />
           </div>
           <b>T-English</b>
-          <span className="ver-pill">v3.0</span>
+          <span className="ver-pill">v4.0</span>
           <button
             type="button"
             className="sb-collapse"
@@ -826,7 +891,7 @@ export const App: React.FC = () => {
         />
 
         <main className="main">
-          <div className="wrap" style={{ paddingBottom: 80 }}>
+          <div key={activeTab} className="wrap view-enter" style={{ paddingBottom: 80 }}>
             <Suspense
               fallback={
                 <div className="bento-card" style={{ color: 'var(--muted)' }}>
@@ -844,6 +909,19 @@ export const App: React.FC = () => {
                   onNavigate={navigateTo}
                   onQuickRateCard={(id, r) => handleRateCard(id, r)}
                   onTriggerVocabNotifyNow={() => triggerVocabNotification(true)}
+                  onUseStreakFreeze={() => {
+                    const before = stateRef.current.stats;
+                    const after = applyStreakFreeze(before);
+                    if (after === before) {
+                      showToast('Chuỗi học hôm nay đã an toàn — không cần tiêu hao Khiên.');
+                      return;
+                    }
+                    setState((prev) => ({
+                      ...prev,
+                      stats: applyStreakFreeze(prev.stats),
+                    }));
+                    showToast('Đã kích hoạt Khiên bảo vệ chuỗi học hôm nay!');
+                  }}
                   onToggleDailyStep={(stepId) => {
                     setState((prev) => {
                       const exists = prev.stats.completedDailySteps.includes(stepId);
@@ -891,12 +969,14 @@ export const App: React.FC = () => {
                     }));
                     showToast(`Đã cập nhật trình độ CEFR của bạn → ${cefr}`);
                   }}
+                  onSavePhraseToFsrs={(payload) => handleAddCard(payload)}
                   onShowToast={showToast}
                 />
               )}
 
               {activeTab === 'shadowing' && (
                 <ShadowingStudio
+                  phonemeMastery={state.stats.phonemeMastery}
                   onRecordScore={handleRecordPronunciation}
                   onShowToast={showToast}
                 />
@@ -1019,6 +1099,7 @@ export const App: React.FC = () => {
                 <FSRSDeckView
                   cards={state.cards}
                   desiredRetention={state.settings.desiredRetention}
+                  aiConfig={state.settings.aiConfig}
                   openAddFormNonce={openAddFormNonce}
                   canUndo={Boolean(lastRatedSnapshot)}
                   vocabNotifications={state.settings.vocabNotifications}
@@ -1232,23 +1313,39 @@ export const App: React.FC = () => {
         />
       )}
 
-      <CommandPalette
-        open={paletteOpen}
-        onClose={() => setPaletteOpen(false)}
-        cards={state.cards}
-        onNavigate={navigateTo}
-        onToggleTheme={() =>
-          handleUpdateSettings({
-            theme: state.settings.theme === 'dark' ? 'light' : 'dark',
-          })
-        }
-        onCycleGlass={() => {
-          const order: Array<'clear' | 'balanced' | 'solid'> = ['clear', 'balanced', 'solid'];
-          const next = order[(order.indexOf(state.settings.glass) + 1) % order.length];
-          handleUpdateSettings({ glass: next });
-          showToast(`Cường độ kính: ${next}`);
-        }}
-      />
+      {paletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={paletteOpen}
+            onClose={() => setPaletteOpen(false)}
+            cards={state.cards}
+            onNavigate={navigateTo}
+            onToggleTheme={() =>
+              handleUpdateSettings({
+                theme: state.settings.theme === 'dark' ? 'light' : 'dark',
+              })
+            }
+            onCycleGlass={() => {
+              const order: Array<'clear' | 'balanced' | 'solid'> = ['clear', 'balanced', 'solid'];
+              const next = order[(order.indexOf(state.settings.glass) + 1) % order.length];
+              handleUpdateSettings({ glass: next });
+              showToast(`Cường độ kính: ${next}`);
+            }}
+            onTriggerVocabNotify={() => triggerVocabNotification(true)}
+            onOpenShortcuts={() => setShortcutsOpen(true)}
+            onQuickAddWord={(payload) => handleAddCard(payload)}
+          />
+        </Suspense>
+      )}
+
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <KeyboardShortcutsModal
+            open={shortcutsOpen}
+            onClose={() => setShortcutsOpen(false)}
+          />
+        </Suspense>
+      )}
 
       <div className={`toast ${toast ? 'on' : ''}`} role="status" aria-live="polite">
         {toast}

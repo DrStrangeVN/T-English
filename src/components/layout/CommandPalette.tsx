@@ -1,8 +1,20 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import type { FsrsCard } from '../../core/fsrs/fsrsEngine';
 import type { NavTab } from '../../App';
 import { searchLudwigCorpus } from '../../data/ludwigCorpus';
-import { IconCards, IconCurriculum, IconPen, IconSearch, IconSparkChat, IconVolume } from '../icons/Icons';
+import { lookupCoreLexicon } from '../../data/coreLexicon';
+import { wordToIpa } from '../../core/phonetics/ipaScorer';
+import {
+  IconBellRing,
+  IconCards,
+  IconCurriculum,
+  IconPen,
+  IconPlus,
+  IconSearch,
+  IconSettings,
+  IconSparkChat,
+  IconVolume,
+} from '../icons/Icons';
 import { speakEnglish } from '../../core/phonetics/speechIO';
 
 interface CommandPaletteProps {
@@ -12,6 +24,15 @@ interface CommandPaletteProps {
   onNavigate: (tab: NavTab) => void;
   onToggleTheme: () => void;
   onCycleGlass: () => void;
+  onTriggerVocabNotify?: () => void;
+  onOpenShortcuts?: () => void;
+  onQuickAddWord?: (payload: {
+    word: string;
+    ipa: string;
+    meaningVi: string;
+    clozeSentence: string;
+    deck: string;
+  }) => void;
 }
 
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
@@ -21,8 +42,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onNavigate,
   onToggleTheme,
   onCycleGlass,
+  onTriggerVocabNotify,
+  onOpenShortcuts,
+  onQuickAddWord,
 }) => {
   const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
   const [selectedIdx, setSelectedIdx] = useState(0);
 
   useEffect(() => {
@@ -33,10 +58,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   }, [open]);
 
   const items = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    if (!open) return [];
+    const q = deferredQuery.trim().toLowerCase();
     const actions: Array<{
       id: string;
-      kind: 'Action' | 'Vocabulary' | 'Ludwig';
+      kind: 'Action' | 'Vocabulary' | 'Ludwig' | 'Dictionary';
       title: string;
       subtitle: string;
       badge: string;
@@ -46,7 +72,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: 'go-dash',
         kind: 'Action',
         title: 'Mở Command Center Dashboard',
-        subtitle: 'KPI 4 cột, Heatmap 365 ngày & Ma trận 44 âm vị IPA',
+        subtitle: 'Bản đồ 6 kỹ năng, Heatmap 365 ngày & 44 âm vị IPA',
         badge: '⌘1',
         run: () => {
           onNavigate('dashboard');
@@ -56,8 +82,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'go-curr',
         kind: 'Action',
-        title: 'Mở Lộ trình CEFR A1–C2 & Kiểm tra Xếp lớp',
-        subtitle: 'Placement Test 12 câu & Grammar Blueprint theo cấp độ',
+        title: 'Mở Lộ trình CEFR A1–C2, Placement Test & Phrasal Verbs',
+        subtitle: 'Xếp lớp 12 câu, Grammar Blueprint & 24 Phrasal Verbs/Idioms bản xứ',
         badge: '⌘2',
         run: () => {
           onNavigate('curriculum');
@@ -67,8 +93,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'go-shad',
         kind: 'Action',
-        title: 'Mở AI Phonetics, Minimal Pairs & Shadowing',
-        subtitle: 'Sơ đồ khoang miệng SVG, Pitch F0 & Connected Speech',
+        title: 'Mở Shadowing IPA, Minimal Pairs & Speed Ladder',
+        subtitle: 'Sơ đồ khoang miệng SVG, Pitch F0 & Luyện 3 âm yếu nhất',
         badge: '⌘3',
         run: () => {
           onNavigate('shadowing');
@@ -79,7 +105,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: 'go-tutor',
         kind: 'Action',
         title: 'Mở AI Roleplay (3-Mission & Live Call)',
-        subtitle: 'Hội thoại thực chiến, IELTS Full Mock & Explain My Mistake',
+        subtitle: 'Hội thoại thực chiến, IELTS Full Mock & 6 AI Providers',
         badge: '⌘4',
         run: () => {
           onNavigate('tutor');
@@ -90,7 +116,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: 'go-writing',
         kind: 'Action',
         title: 'Mở IELTS Writing & Ludwig Context Studio',
-        subtitle: 'Chấm điểm 4 tiêu chí IELTS, In-Line Diff & Band 6.5 vs 8.5',
+        subtitle: 'Chấm điểm 4 tiêu chí IELTS, In-Line Diff & AI Band 8.5 Rewrite',
         badge: '⌘5',
         run: () => {
           onNavigate('writing');
@@ -100,8 +126,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'go-fsrs',
         kind: 'Action',
-        title: 'Ôn tập FSRS v5 Flashcards & Bản đồ Gốc từ Membean',
-        subtitle: 'Lật thẻ Cloze kèm YouGlish US/UK/AUS & Batch Bar',
+        title: 'Ôn tập FSRS v5 Flashcards, Match Board & Gốc từ Membean',
+        subtitle: 'Lật thẻ Cloze kèm YouGlish US/UK/AUS, AI Auto-Fill & Bulk Import',
         badge: '⌘6',
         run: () => {
           onNavigate('fsrs');
@@ -131,6 +157,47 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         },
       },
       {
+        id: 'go-mcp',
+        kind: 'Action',
+        title: 'Mở MCP Integration Hub & Cấu hình 6 AI Providers',
+        subtitle: 'Kết nối Antigravity/Claude/Cursor qua MCP & VieNeu 48kHz',
+        badge: '⌘9',
+        run: () => {
+          onNavigate('settings');
+          onClose();
+        },
+      },
+      ...(onTriggerVocabNotify
+        ? [
+            {
+              id: 'act-vocab-notify',
+              kind: 'Action' as const,
+              title: 'Gửi Thông báo Học 1 Từ vựng ngay (Desktop HUD)',
+              subtitle: 'Bật thẻ Flashcard/Quiz nổi trên màn hình macOS',
+              badge: 'HUD',
+              run: () => {
+                onTriggerVocabNotify();
+                onClose();
+              },
+            },
+          ]
+        : []),
+      ...(onOpenShortcuts
+        ? [
+            {
+              id: 'act-shortcuts',
+              kind: 'Action' as const,
+              title: 'Xem Bảng Phím tắt Năng suất',
+              subtitle: 'Tổng hợp phím tắt toàn ứng dụng T-English',
+              badge: '?',
+              run: () => {
+                onClose();
+                onOpenShortcuts();
+              },
+            },
+          ]
+        : []),
+      {
         id: 'act-theme',
         kind: 'Action',
         title: 'Chuyển Dark / Light Mode',
@@ -153,6 +220,48 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         },
       },
     ];
+
+    // Live instant dictionary lookup for any English word typed (even if not yet in FSRS Deck)
+    const dictItems: typeof actions = [];
+    if (q && /^[a-z][a-z\s'-]{1,32}$/i.test(q)) {
+      const lex = lookupCoreLexicon(q);
+      const existsInDeck = cards.some((c) => c.word.toLowerCase() === q);
+      const ipa = lex?.ipa ?? `/${wordToIpa(q)}/`;
+      const meaning = lex?.meaningVi ?? `Tra nhanh IPA & thêm "${q}" vào FSRS`;
+      if (lex || (!existsInDeck && q.length >= 3)) {
+        dictItems.push({
+          id: `dict-speak-${q}`,
+          kind: 'Dictionary',
+          title: `${q}  ${ipa}${lex ? ` (${lex.pos})` : ''}`,
+          subtitle: lex ? `${lex.meaningVi} · Collocation: ${lex.collocation}` : `Nhấn Enter để nghe phát âm chuẩn IPA`,
+          badge: lex ? 'Lexicon' : 'IPA',
+          run: () => {
+            speakEnglish(q);
+          },
+        });
+        if (!existsInDeck && onQuickAddWord) {
+          dictItems.push({
+            id: `dict-add-${q}`,
+            kind: 'Dictionary',
+            title: `Thêm nhanh "${q}" vào FSRS v5 Deck`,
+            subtitle: `${ipa} · ${meaning}`,
+            badge: '+ FSRS',
+            run: () => {
+              onQuickAddWord({
+                word: q,
+                ipa,
+                meaningVi: lex?.meaningVi ?? `Từ tra nhanh từ Command Palette (${q})`,
+                clozeSentence: lex
+                  ? `We naturally use {{${q}}} in "${lex.collocation}".`
+                  : `Let us practice using {{${q}}} accurately in context.`,
+                deck: 'Quick Lookup Deck',
+              });
+              onClose();
+            },
+          });
+        }
+      }
+    }
 
     const ludwigMatches = q
       ? searchLudwigCorpus(q)
@@ -198,8 +307,19 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         )
       : actions;
 
-    return [...ludwigMatches, ...matchedCards, ...filteredActions];
-  }, [query, cards, onNavigate, onClose, onToggleTheme, onCycleGlass]);
+    return [...dictItems, ...ludwigMatches, ...matchedCards, ...filteredActions];
+  }, [
+    open,
+    deferredQuery,
+    cards,
+    onNavigate,
+    onClose,
+    onToggleTheme,
+    onCycleGlass,
+    onTriggerVocabNotify,
+    onOpenShortcuts,
+    onQuickAddWord,
+  ]);
 
   if (!open) return null;
 
@@ -240,7 +360,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 items[selectedIdx].run();
               }
             }}
-            placeholder="Tra từ điển, tìm mẫu câu Ludwig (VD: mitigate * risk, depend on vs depend of)..."
+            placeholder="Tra bất kỳ từ tiếng Anh nào, tìm Ludwig (mitigate * risk) hoặc gõ lệnh..."
             style={{ borderBottom: 'none' }}
           />
           <kbd style={{ marginRight: 14 }}>ESC</kbd>
@@ -260,10 +380,16 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 onClick={item.run}
               >
                 <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                  {item.kind === 'Vocabulary' ? (
+                  {item.kind === 'Dictionary' ? (
+                    item.id.startsWith('dict-add-') ? <IconPlus size={14} /> : <IconVolume size={14} />
+                  ) : item.kind === 'Vocabulary' ? (
                     <IconVolume size={14} />
                   ) : item.kind === 'Ludwig' ? (
                     <IconPen size={14} />
+                  ) : item.id === 'act-vocab-notify' ? (
+                    <IconBellRing size={14} />
+                  ) : item.id === 'go-mcp' ? (
+                    <IconSettings size={14} />
                   ) : item.id.includes('curr') ? (
                     <IconCurriculum size={14} />
                   ) : item.id.includes('tutor') ? (

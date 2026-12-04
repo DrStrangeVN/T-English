@@ -11,7 +11,8 @@ static BOOL IsAllowedNativeURL(NSURL *url) {
         (! [scheme isEqualToString:@"http"] && ! [scheme isEqualToString:@"https"])) return NO;
     if ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"] ||
         [host isEqualToString:@"::1"] || [host isEqualToString:@"[::1]"] ||
-        [host isEqualToString:@"api.openai.com"] || [host isEqualToString:@"generativelanguage.googleapis.com"]) return YES;
+        [host isEqualToString:@"api.openai.com"] || [host isEqualToString:@"generativelanguage.googleapis.com"] ||
+        [host isEqualToString:@"api.anthropic.com"] || [host isEqualToString:@"openrouter.ai"]) return YES;
     struct in_addr address;
     return inet_pton(AF_INET, host.UTF8String ?: "", &address) == 1 &&
         (ntohl(address.s_addr) & 0xffc00000U) == 0x64400000U;
@@ -145,6 +146,7 @@ static BOOL LocalVieneuPortInUse(void) {
 @property (nonatomic, strong) NSTask *localVieneuTask;
 @property (nonatomic, strong) VocabHudPanel *vocabHudPanel;
 @property (nonatomic, strong) NSTimer *vocabHudTimer;
+@property (nonatomic, strong) NSTimer *mcpInboxTimer;
 @property (nonatomic, assign) NSTimeInterval vocabHudRemaining;
 @property (nonatomic, strong) NSTextField *hudMeaningField;
 @property (nonatomic, strong) NSTextField *hudExampleField;
@@ -293,6 +295,101 @@ static BOOL LocalVieneuPortInUse(void) {
     if ([summary isKindOfClass:[NSString class]] && self.statusItem.button) {
         self.statusItem.button.toolTip = [NSString stringWithFormat:@"T-English — %@", summary];
     }
+}
+
+// MCP Bridge Storage Helpers (~/Library/Application Support/T-English/{mcp-state,mcp-inbox}.json)
+- (NSString *)mcpDataDirectory {
+    NSString *envDir = [NSProcessInfo processInfo].environment[@"T_ENGLISH_DATA_DIR"];
+    if (envDir.length > 0) return envDir;
+    NSString *appSupport = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/T-English"];
+    return appSupport;
+}
+
+- (void)handleSyncMcpState:(NSDictionary *)dict {
+    NSString *content = [dict[@"content"] isKindOfClass:[NSString class]] ? dict[@"content"] : nil;
+    if (!content || content.length == 0 || content.length > 8 * 1024 * 1024) return;
+    NSString *dir = [self mcpDataDirectory];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:dir]) {
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    NSString *statePath = [dir stringByAppendingPathComponent:@"mcp-state.json"];
+    NSData *data = [content dataUsingEncoding:NSUTF8StringEncoding];
+    if (data) {
+        [data writeToFile:statePath atomically:YES];
+    }
+}
+
+- (void)handleGetMcpBridgeStatus:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
+    NSString *requestId = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
+    NSString *dir = [self mcpDataDirectory];
+    NSString *statePath = [dir stringByAppendingPathComponent:@"mcp-state.json"];
+    NSString *inboxPath = [dir stringByAppendingPathComponent:@"mcp-inbox.json"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL exists = [fm fileExistsAtPath:statePath];
+    unsigned long long bytes = exists ? [[[fm attributesOfItemAtPath:statePath error:nil] objectForKey:NSFileSize] unsignedLongLongValue] : 0;
+    [self dispatchEventName:@"tenglish-mcp-status" payload:@{
+        @"requestId": requestId,
+        @"statePath": statePath,
+        @"inboxPath": inboxPath,
+        @"stateExists": @(exists),
+        @"stateBytes": @(bytes)
+    } toWebView:sourceWebView];
+}
+
+- (void)pollMcpInbox {
+    NSString *inboxPath = [[self mcpDataDirectory] stringByAppendingPathComponent:@"mcp-inbox.json"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:inboxPath]) return;
+    NSData *raw = [NSData dataWithContentsOfFile:inboxPath];
+    if (!raw || raw.length <= 2) return;
+    NSError *err = nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:raw options:0 error:&err];
+    if (err || ![parsed isKindOfClass:[NSArray class]]) return;
+    NSArray *commands = (NSArray *)parsed;
+    if (commands.count == 0) return;
+
+    // Drain inbox atomically before dispatching to prevent duplicate processing
+    [@"[]" writeToFile:inboxPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    for (id item in commands) {
+        if ([item isKindOfClass:[NSDictionary class]]) {
+            [self dispatchEventName:@"tenglish-mcp-command" payload:(NSDictionary *)item toWebView:self.webView];
+        }
+    }
+}
+
+- (void)setupMainMenu {
+    NSMenu *mainMenu = [[NSMenu alloc] init];
+
+    NSMenuItem *appItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:appItem];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"T-English"];
+    [appMenu addItemWithTitle:@"Hide T-English" action:@selector(hide:) keyEquivalent:@"h"];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    [appMenu addItemWithTitle:@"Quit T-English" action:@selector(terminate:) keyEquivalent:@"q"];
+    appItem.submenu = appMenu;
+
+    NSMenuItem *editItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:editItem];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [editMenu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    NSMenuItem *redoItem = [editMenu addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"Z"];
+    redoItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    editItem.submenu = editMenu;
+
+    NSMenuItem *winItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:winItem];
+    NSMenu *winMenu = [[NSMenu alloc] initWithTitle:@"Window"];
+    [winMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [winMenu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
+    winItem.submenu = winMenu;
+
+    [NSApp setMainMenu:mainMenu];
 }
 
 // Universal native HTTP proxy (eliminates WKWebView CORS / PNA issues for VieNeu 8765/8766 & Ollama 11434)
@@ -742,6 +839,16 @@ static BOOL LocalVieneuPortInUse(void) {
         return;
     }
 
+    if ([action isEqualToString:@"syncMcpState"]) {
+        [self handleSyncMcpState:dict];
+        return;
+    }
+
+    if ([action isEqualToString:@"getMcpBridgeStatus"]) {
+        [self handleGetMcpBridgeStatus:dict fromWebView:message.webView];
+        return;
+    }
+
     if ([action isEqualToString:@"stateUpdated"]) {
         if (self.popoverWebView) {
             WKWebView *other = (message.webView == self.webView) ? self.popoverWebView : self.webView;
@@ -873,12 +980,20 @@ static BOOL LocalVieneuPortInUse(void) {
                name:NSWindowDidChangeOcclusionStateNotification
              object:self.window];
 
+    [self setupMainMenu];
     [self applyVibrancyAndAppearance];
+    self.mcpInboxTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
+                                                          target:self
+                                                        selector:@selector(pollMcpInbox)
+                                                        userInfo:nil
+                                                         repeats:YES];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    [self.mcpInboxTimer invalidate];
+    self.mcpInboxTimer = nil;
     [self dismissVocabHud];
     if (self.localVieneuTask && self.localVieneuTask.isRunning) {
         [self.localVieneuTask terminate];

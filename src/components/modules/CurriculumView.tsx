@@ -1,18 +1,27 @@
-import React, { useMemo, useState } from 'react';
+import React, { useDeferredValue, useMemo, useState } from 'react';
 import {
   CURRICULUM_UNITS,
   evaluatePlacementScore,
   PLACEMENT_TEST_QUESTIONS,
 } from '../../data/curriculumData';
-import { speakEnglish, triggerHaptic } from '../../core/phonetics/speechIO';
+import { PHRASAL_VERBS_VAULT, type PhrasalVerbItem } from '../../data/phrasalVerbs';
+import { speakBilingual, speakEnglish, triggerHaptic } from '../../core/phonetics/speechIO';
 import { playSuccessSound } from '../../core/phonetics/soundEffects';
-import { IconCheck, IconVolume } from '../icons/Icons';
+import { IconCheck, IconHeadphones, IconPlus, IconVolume } from '../icons/Icons';
 
 interface CurriculumViewProps {
   completedUnitIds: string[];
   cefrLevel: string;
   onCompleteUnit: (unitId: string) => void;
   onSavePlacementLevel: (cefr: string) => void;
+  onSavePhraseToFsrs?: (input: {
+    word: string;
+    ipa: string;
+    meaningVi: string;
+    clozeSentence: string;
+    translationVi: string;
+    deck: string;
+  }) => void;
   onShowToast: (msg: string) => void;
 }
 
@@ -21,18 +30,35 @@ export const CurriculumView: React.FC<CurriculumViewProps> = ({
   cefrLevel,
   onCompleteUnit,
   onSavePlacementLevel,
+  onSavePhraseToFsrs,
   onShowToast,
 }) => {
-  const [mode, setMode] = useState<'units' | 'placement'>('units');
+  const [mode, setMode] = useState<'units' | 'placement' | 'phrases'>('units');
   const [unitIdx, setUnitIdx] = useState(0);
   const [drillInput, setDrillInput] = useState('');
   const [drillResult, setDrillResult] = useState<null | boolean>(null);
   const [quizChoices, setQuizChoices] = useState<Record<number, number>>({});
+  const [phraseCategory, setPhraseCategory] = useState<'All' | PhrasalVerbItem['category']>('All');
+  const [phraseQuery, setPhraseQuery] = useState('');
+  const deferredPhraseQuery = useDeferredValue(phraseQuery);
 
   const [placementAnswers, setPlacementAnswers] = useState<Record<string, number>>({});
   const [placementSubmitted, setPlacementSubmitted] = useState(false);
 
   const unit = CURRICULUM_UNITS[unitIdx] ?? CURRICULUM_UNITS[0];
+
+  const filteredPhrases = useMemo(() => {
+    const q = deferredPhraseQuery.trim().toLowerCase();
+    return PHRASAL_VERBS_VAULT.filter((p) => {
+      const catOk = phraseCategory === 'All' || p.category === phraseCategory;
+      const qOk =
+        !q ||
+        p.phrase.toLowerCase().includes(q) ||
+        p.meaningVi.toLowerCase().includes(q) ||
+        p.example.toLowerCase().includes(q);
+      return catOk && qOk;
+    });
+  }, [phraseCategory, deferredPhraseQuery]);
 
   const answeredCount = Object.keys(placementAnswers).length;
   const allPlacementAnswered = answeredCount === PLACEMENT_TEST_QUESTIONS.length;
@@ -73,6 +99,9 @@ export const CurriculumView: React.FC<CurriculumViewProps> = ({
           </button>
           <button type="button" className={mode === 'placement' ? 'on' : ''} onClick={() => setMode('placement')}>
             Kiểm tra Xếp lớp (12 câu)
+          </button>
+          <button type="button" className={mode === 'phrases' ? 'on' : ''} onClick={() => setMode('phrases')}>
+            Phrasal Verbs &amp; Idioms ({PHRASAL_VERBS_VAULT.length})
           </button>
         </div>
 
@@ -270,7 +299,7 @@ export const CurriculumView: React.FC<CurriculumViewProps> = ({
             </div>
           </div>
         </div>
-      ) : (
+      ) : mode === 'placement' ? (
         /* Adaptive Placement Test View */
         <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div className="ph" style={{ marginBottom: 0 }}>
@@ -376,6 +405,111 @@ export const CurriculumView: React.FC<CurriculumViewProps> = ({
                 </button>
               </div>
             )}
+          </div>
+        </div>
+      ) : (
+        /* Native Phrasal Verbs & Business/Tech Idioms Vault */
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div className="compact-picker">
+            <div className="compact-picker-scroll">
+              {(['All', 'Tech & Work', 'Daily Native', 'IELTS Speaking', 'Negotiation'] as const).map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  className={`fp ${phraseCategory === cat ? 'on' : ''}`}
+                  onClick={() => setPhraseCategory(cat)}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+            <input
+              aria-label="Tìm cụm động từ và thành ngữ bản xứ"
+              className="f-q"
+              value={phraseQuery}
+              onChange={(e) => setPhraseQuery(e.target.value)}
+              placeholder="Tìm phrasal verb, nghĩa..."
+            />
+          </div>
+
+          <div className="cards">
+            {filteredPhrases.map((pv) => (
+              <div key={pv.id} className="card">
+                <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 8 }}>
+                  <div>
+                    <div style={{ fontSize: 16, fontWeight: 720, letterSpacing: '-0.015em' }}>{pv.phrase}</div>
+                    <div className="mono" style={{ fontSize: 11.5, color: 'var(--cyan)' }}>
+                      {pv.ipa} · {pv.category}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                    <span className="tag">{pv.cefr}</span>
+                    <button
+                      type="button"
+                      className="ib sm"
+                      aria-label={`Nghe cụm từ ${pv.phrase}`}
+                      onClick={() => speakEnglish(`${pv.phrase}. ${pv.example}`)}
+                    >
+                      <IconVolume size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className="ib sm"
+                      aria-label={`Nghe song ngữ ${pv.phrase}`}
+                      title="Đọc song ngữ EN + VieNeu VI"
+                      onClick={() => speakBilingual(pv.example, pv.exampleVi)}
+                    >
+                      <IconHeadphones size={13} />
+                    </button>
+                  </div>
+                </div>
+
+                <div style={{ fontSize: 13.5, fontWeight: 620 }}>{pv.meaningVi}</div>
+                <div style={{ fontSize: 12, color: 'var(--muted)' }}>{pv.meaningEn}</div>
+
+                <div
+                  style={{
+                    padding: '9px 11px',
+                    borderRadius: 11,
+                    background: 'var(--raised)',
+                    border: '1px solid var(--line)',
+                    fontSize: 12.5,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  <div>&ldquo;{pv.example}&rdquo;</div>
+                  <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 3 }}>{pv.exampleVi}</div>
+                </div>
+
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 'auto' }}>
+                  <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>{pv.nuanceVi}</span>
+                  {onSavePhraseToFsrs && (
+                    <button
+                      type="button"
+                      className="gb sm hl"
+                      style={{ flexShrink: 0 }}
+                      onClick={() => {
+                        const escaped = pv.phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                        const cloze = new RegExp(escaped, 'i').test(pv.example)
+                          ? pv.example.replace(new RegExp(escaped, 'i'), `{{${pv.phrase}}}`)
+                          : `${pv.example} ({{${pv.phrase}}})`;
+                        onSavePhraseToFsrs({
+                          word: pv.phrase,
+                          ipa: pv.ipa,
+                          meaningVi: pv.meaningVi,
+                          clozeSentence: cloze,
+                          translationVi: pv.exampleVi,
+                          deck: 'Phrasal Verbs & Idioms',
+                        });
+                      }}
+                    >
+                      <IconPlus size={12} />
+                      <span>Lưu FSRS</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}

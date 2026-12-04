@@ -499,6 +499,48 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
                 </div>
               </div>
 
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <span className="tag">{evaluation.wordCount} từ · {evaluation.sentenceCount} câu</span>
+                <span className="tag">
+                  TB {evaluation.sentenceCount > 0 ? Math.round(evaluation.wordCount / evaluation.sentenceCount) : 0} từ/câu
+                </span>
+                <span className="tag" style={{ color: 'var(--cyan)' }}>
+                  Academic {evaluation.academicWordRatio}%
+                </span>
+                <span className="tag" style={{ color: 'var(--green)' }}>
+                  Cohesive Devices: {evaluation.cohesiveDeviceCount}
+                </span>
+              </div>
+
+              {evaluation.rewrittenBand85 && (
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 12,
+                    background: 'var(--raised)',
+                    border: '1px solid var(--cyan)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <b style={{ fontSize: 12, color: 'var(--cyan)' }}>Bản nâng cấp Band 8.5 từ AI Examiner</b>
+                    <button
+                      type="button"
+                      className="gb sm hl"
+                      onClick={() => {
+                        updateEssayText(evaluation.rewrittenBand85!);
+                        onShowToast('Đã nạp bản viết nâng cấp Band 8.5 vào trình soạn thảo');
+                      }}
+                    >
+                      Áp dụng vào bài
+                    </button>
+                  </div>
+                  <div style={{ fontSize: 12.5, lineHeight: 1.55 }}>{evaluation.rewrittenBand85}</div>
+                </div>
+              )}
+
               {evaluation.inlineDiffs.length > 0 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                   <div style={{ fontSize: 11.5, fontWeight: 650 }}>In-Line Diff &amp; Nâng cấp Band 8.0+:</div>

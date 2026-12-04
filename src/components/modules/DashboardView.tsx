@@ -33,6 +33,7 @@ interface DashboardViewProps {
   onToggleDailyStep: (stepId: string) => void;
   onQuickRateCard?: (cardId: string, rating: FsrsRating) => void;
   onTriggerVocabNotifyNow?: () => void;
+  onUseStreakFreeze?: () => void;
 }
 
 function getTimeGreeting(): string {
@@ -42,7 +43,7 @@ function getTimeGreeting(): string {
   return 'Chào buổi tối';
 }
 
-export const DashboardView: React.FC<DashboardViewProps> = ({
+export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
   cards,
   stats,
   dailyGoalMinutes,
@@ -52,6 +53,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onToggleDailyStep,
   onQuickRateCard,
   onTriggerVocabNotifyNow,
+  onUseStreakFreeze,
 }) => {
   const [selectedPhoneme, setSelectedPhoneme] = useState(IPA_44_PHONEMES[30]); // /θ/
   const [flashRevealed, setFlashRevealed] = useState(false);
@@ -129,6 +131,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const maxDue = Math.max(4, ...forecast.map((f) => f.dueCount));
 
   const heatmapWeeks = useMemo(() => {
+    if (!showDeepAnalytics) return [];
     const today = Date.now();
     const totalDays = 52 * 7;
     return Array.from({ length: 52 }, (_, w) =>
@@ -140,7 +143,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         return { dateKey, count, level };
       })
     );
-  }, [stats.dailyActivityLog]);
+  }, [stats.dailyActivityLog, showDeepAnalytics]);
 
   const skillMatrix = useMemo(() => {
     const typingScore = Math.min(99, Math.max(42, Math.round((stats.typingWpmBest / 75) * 100)));
@@ -240,6 +243,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   <IconZap size={12} />
                   <span>{stats.xpTotal ?? 0} XP</span>
                 </span>
+                {stats.streakFreezesLeft > 0 && onUseStreakFreeze && (
+                  <button
+                    type="button"
+                    className="pill-stat indigo"
+                    onClick={onUseStreakFreeze}
+                    title="Kích hoạt Khiên bảo vệ chuỗi học nếu lỡ quên học hôm qua hoặc hôm nay"
+                  >
+                    <span>Khiên giữ chuỗi: {stats.streakFreezesLeft}</span>
+                  </button>
+                )}
               </div>
 
               <h2 className="hero-headline">
@@ -883,4 +896,4 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       )}
     </div>
   );
-};
+});
