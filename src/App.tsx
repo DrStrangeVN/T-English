@@ -626,14 +626,20 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const targetTag = (e.target as HTMLElement | null)?.tagName;
-      const inInput = targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT';
+      const target = e.target as HTMLElement | null;
+      const targetTag = target?.tagName;
+      const inInput =
+        targetTag === 'INPUT' ||
+        targetTag === 'TEXTAREA' ||
+        targetTag === 'SELECT' ||
+        Boolean(target?.isContentEditable);
+      const isQuestionShortcut = e.key === '?' || (e.shiftKey && e.code === 'Slash');
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setShortcutsOpen(false);
         setPaletteOpen((v) => !v);
-      } else if (!inInput && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === '?') {
+      } else if (!inInput && !e.metaKey && !e.ctrlKey && !e.altKey && isQuestionShortcut) {
         e.preventDefault();
         setPaletteOpen(false);
         setShortcutsOpen((v) => !v);

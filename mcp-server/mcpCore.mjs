@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 /**
  * T-English MCP Core Engine (Zero-dependency Node ESM)
@@ -87,8 +87,10 @@ const ROOTS_KB = [
 
 export function resolveDataDir(overrideDir, deps = {}) {
   const env = deps.env ?? process.env;
-  if (overrideDir) return overrideDir;
-  if (env.T_ENGLISH_DATA_DIR) return env.T_ENGLISH_DATA_DIR;
+  const trimmedOverride = typeof overrideDir === 'string' ? overrideDir.trim() : '';
+  if (trimmedOverride) return trimmedOverride;
+  const envDir = typeof env.T_ENGLISH_DATA_DIR === 'string' ? env.T_ENGLISH_DATA_DIR.trim() : '';
+  if (envDir) return envDir;
 
   const getHomedir = deps.homedir ?? homedir;
   const getUserInfo = deps.userInfo ?? userInfo;
@@ -103,7 +105,7 @@ export function resolveDataDir(overrideDir, deps = {}) {
   // Handle sandboxed/profiled HOME (e.g. SwitchAntigravity agy-home) where T-English.app writes to the real user's Library
   try {
     const realHome = getUserInfo()?.homedir;
-    if (realHome && realHome !== primaryHome) {
+    if (realHome && resolve(realHome) !== resolve(primaryHome)) {
       const realDir = join(realHome, 'Library', 'Application Support', 'T-English');
       if (pathExists(join(realDir, 'mcp-state.json')) || pathExists(realDir)) {
         return realDir;
@@ -133,6 +135,51 @@ function sleepSyncMs(ms) {
   }
 }
 
+function tryReapStaleLock(lockPath, staleMs, lockToken) {
+  const reapPath = `${lockPath}.reap`;
+  let reapAcquired = false;
+  try {
+    writeFileSync(reapPath, lockToken, { flag: 'wx', encoding: 'utf8' });
+    reapAcquired = true;
+  } catch (err) {
+    if (err && err.code === 'EEXIST') {
+      // If a prior reaper itself crashed long ago, clean the stale reap guard
+      try {
+        const reapSt = statSync(reapPath);
+        if (Date.now() - reapSt.mtimeMs > staleMs) {
+          unlinkSync(reapPath);
+        }
+      } catch {
+        // Another contender already released or cleaned reapPath
+      }
+    }
+    return false;
+  }
+
+  try {
+    // Re-stat inside exclusive reap guard so a freshly recreated live lock is never unlinked
+    const st = statSync(lockPath);
+    if (Date.now() - st.mtimeMs > staleMs) {
+      unlinkSync(lockPath);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (reapAcquired) {
+      try {
+        const content = readFileSync(reapPath, 'utf8');
+        if (content === lockToken) {
+          unlinkSync(reapPath);
+        }
+      } catch {
+        // Already removed
+      }
+    }
+  }
+}
+
 export function withStateLock(dataDir, fn, options = {}) {
   if (!existsSync(dataDir)) mkdirSync(dataDir, { recursive: true });
   const lockPath = join(dataDir, 'mcp-state.lock');
@@ -153,15 +200,12 @@ export function withStateLock(dataDir, fn, options = {}) {
       break;
     } catch (err) {
       if (!err || err.code !== 'EEXIST') throw err;
+      let reaped = false;
       try {
         const st = statSync(lockPath);
         if (Date.now() - st.mtimeMs > staleMs) {
-          try {
-            unlinkSync(lockPath);
-          } catch {
-            // Another writer already cleaned up the stale lock
-          }
-          continue;
+          reaped = tryReapStaleLock(lockPath, staleMs, lockToken);
+          if (reaped) continue;
         }
       } catch {
         // Lock was released between wx and stat — retry immediately
@@ -291,11 +335,20 @@ export function scheduleFsrsCard(card, rating, now = Date.now(), desiredRetentio
 }
 
 function atomicWriteJson(filePath, data) {
-  const dir = join(filePath, '..');
+  const dir = dirname(filePath);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}-${nextUniqueSuffix()}.tmp`;
-  writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
-  renameSync(tmpPath, filePath);
+  try {
+    writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
 }
 
 function defaultMcpState() {

@@ -141,6 +141,12 @@ describe('T-English v4.0 UI Flows: MCP Live Commands, Shortcuts, Match Board, Ph
     fireEvent.keyDown(window, { key: 'k', metaKey: true });
     expect(screen.queryByRole('dialog', { name: 'Phím tắt T-English' })).toBeNull();
     expect(await screen.findByRole('dialog', { name: 'Command Palette' })).toBeTruthy();
+
+    // Shift+Slash key event (Chromium / non-US layout) also closes Palette (when blurred) and opens Shortcuts
+    screen.getByLabelText(/Tìm kiếm nhanh từ điển/i).blur();
+    fireEvent.keyDown(window, { key: '/', code: 'Slash', shiftKey: true });
+    expect(screen.queryByRole('dialog', { name: 'Command Palette' })).toBeNull();
+    expect(await screen.findByRole('dialog', { name: 'Phím tắt T-English' })).toBeTruthy();
   });
 
   it('surfaces Speed Match Board directly in FSRSDeckView top mode tabs without nested clicks', () => {
@@ -165,10 +171,19 @@ describe('T-English v4.0 UI Flows: MCP Live Commands, Shortcuts, Match Board, Ph
     fireEvent.click(matchTab);
     expect(screen.getByText(/Speed Match Board/i)).toBeTruthy();
 
-    const firstCard = state.cards[0];
-    fireEvent.click(screen.getByRole('button', { name: new RegExp(firstCard.word, 'i') }));
-    fireEvent.click(screen.getByRole('button', { name: firstCard.meaningVi }));
-    expect(onRateCard).toHaveBeenCalledWith(firstCard.id, 3);
+    // Complete all 6 pairs in round 0, leave tab, re-enter -> advances to round 1 with fresh cards
+    for (let i = 0; i < 6; i += 1) {
+      const card = state.cards[i];
+      fireEvent.click(screen.getByRole('button', { name: new RegExp(card.word, 'i') }));
+      fireEvent.click(screen.getByRole('button', { name: card.meaningVi }));
+    }
+    expect(onRateCard).toHaveBeenCalledTimes(6);
+    expect(screen.getByText(/Xuất sắc! Hoàn thành bảng ghép cặp/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /Ôn thẻ FSRS/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Ghép cặp tốc độ/i }));
+    expect(screen.getByText(/Speed Match Board · 0\/6 cặp/i)).toBeTruthy();
+    expect(screen.getByRole('button', { name: new RegExp(state.cards[6].word, 'i') })).toBeTruthy();
   });
 
   it('supports FSRS AI/Lexicon Auto-Fill, Bulk Smart Import, and Speed Match Board', async () => {
@@ -388,10 +403,48 @@ describe('T-English v4.0 UI Flows: MCP Live Commands, Shortcuts, Match Board, Ph
       })
     );
 
+    // Switching to Gateway / Local defaults model to match agy-forge preset (codex-gpt-6.1-terra)
+    fireEvent.click(screen.getByRole('button', { name: 'Gateway / Local' }));
+    expect(onUpdateSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        aiConfig: expect.objectContaining({ provider: 'openai-compatible', model: 'codex-gpt-6.1-terra' }),
+      })
+    );
+
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /Kiểm tra kết nối AI/i }));
     });
     expect(screen.getByText(/Built-in Offline Linguistic Engine/i)).toBeTruthy();
+  });
+
+  it('prevents background FSRS Space card flip while a modal dialog is open and clears stale AI test status on provider switch', async () => {
+    await act(async () => {
+      render(<App />);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /FSRS & Từ vựng/i }));
+    expect(await screen.findByRole('button', { name: /Lật thẻ/i })).toBeTruthy();
+
+    // Open Keyboard Shortcuts modal via "?" -> Space must NOT flip card underneath
+    fireEvent.keyDown(window, { key: '?' });
+    expect(await screen.findByRole('dialog', { name: 'Phím tắt T-English' })).toBeTruthy();
+    fireEvent.keyDown(window, { code: 'Space', key: ' ' });
+    expect(screen.getByRole('button', { name: /Lật thẻ/i })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // Switch to Settings, test Built-in AI, then switch provider -> stale test badge clears cleanly
+    fireEvent.click(screen.getByRole('button', { name: /Cài đặt/i }));
+    const testBtn = await screen.findByRole('button', { name: /Kiểm tra kết nối AI/i });
+    await act(async () => {
+      fireEvent.click(testBtn);
+    });
+    const hasAiBadge = () =>
+      Array.from(document.querySelectorAll('span.tag')).some((el) =>
+        /luôn sẵn sàng 0ms/i.test(el.textContent || '')
+      );
+    expect(hasAiBadge()).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Gateway / Local' }));
+    expect(hasAiBadge()).toBe(false);
   });
 
   it('discovers live AI models via 1-click button + dropdown and embeds T_ENGLISH_DATA_DIR in MCP JSON when host reports dataDir', async () => {

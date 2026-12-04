@@ -239,12 +239,17 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
     return arr;
   }, [matchBoardCards, matchRound]);
 
+  const activeMatchedCount = useMemo(
+    () => matchBoardCards.filter((c) => matchedIds.includes(c.id)).length,
+    [matchBoardCards, matchedIds]
+  );
+
   useEffect(() => {
     if (mode !== 'match') return;
-    if (matchBoardCards.length > 0 && matchedIds.length >= matchBoardCards.length) return;
+    if (matchBoardCards.length > 0 && activeMatchedCount >= matchBoardCards.length) return;
     const id = window.setInterval(() => setMatchSeconds((s) => s + 1), 1000);
     return () => window.clearInterval(id);
-  }, [mode, matchedIds.length, matchBoardCards.length]);
+  }, [mode, activeMatchedCount, matchBoardCards.length]);
 
   const activeQuizCard = quizPool[quizIdx % Math.max(1, quizPool.length)] ?? null;
   const quizChoices = useMemo(
@@ -287,6 +292,7 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
 
       if (e.code === 'Space' && !isRevealed) {
         e.preventDefault();
@@ -482,7 +488,7 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       {/* Clean Mode Switcher */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-        <div className="seg" style={{ flexWrap: 'wrap' }}>
+        <div className="seg seg-wrap">
           <button type="button" className={mode === 'review' ? 'on' : ''} onClick={() => setMode('review')}>
             Ôn thẻ FSRS ({dueQueue.length})
           </button>
@@ -495,8 +501,12 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
             className={mode === 'match' ? 'on' : ''}
             onClick={() => {
               setMode('match');
-              if (matchBoardIds.length === 0 || matchedIds.length >= matchBoardCards.length) {
+              if (matchBoardIds.length === 0) {
                 startMatchRound(matchRound);
+              } else if (matchBoardCards.length > 0 && activeMatchedCount >= matchBoardCards.length) {
+                const nextRound = matchRound + 1;
+                setMatchRound(nextRound);
+                startMatchRound(nextRound);
               }
             }}
           >
@@ -966,8 +976,18 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
             <div style={{ fontSize: 13, color: 'var(--muted)', maxWidth: '52ch' }}>
               Chuyển sang <b>Quiz Sprint</b> để rèn phản xạ 4 đáp án, hoặc bật <b>Thông báo từ vựng</b> để ôn rải đều trong ngày.
             </div>
-            <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+            <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap', justifyContent: 'center' }}>
               <button type="button" className="pb" onClick={() => setMode('quiz')}>Chơi Quiz Sprint</button>
+              <button
+                type="button"
+                className="gb"
+                onClick={() => {
+                  setMode('match');
+                  if (matchBoardIds.length === 0) startMatchRound(matchRound);
+                }}
+              >
+                Ghép cặp tốc độ
+              </button>
               <button type="button" className="gb" onClick={() => setMode('notify')}>Cấu hình Thông báo từ vựng</button>
             </div>
           </div>
@@ -1073,7 +1093,7 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
           <div className="bento-card-hero" style={{ maxWidth: 780, width: '100%', margin: '0 auto', gap: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
               <span className="pill-stat cyan">
-                Speed Match Board · {matchedIds.length}/{matchBoardCards.length} cặp
+                Speed Match Board · {activeMatchedCount}/{matchBoardCards.length} cặp
               </span>
               <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                 <span className="pill-stat green">Đúng: {quizScore}</span>
@@ -1098,7 +1118,7 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
               <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-                Chọn 1 từ tiếng Anh bên trái rồi ghép với nghĩa tiếng Việt tương ứng bên phải ({matchedIds.length}/{matchBoardCards.length} cặp).
+                Chọn 1 từ tiếng Anh bên trái rồi ghép với nghĩa tiếng Việt tương ứng bên phải ({activeMatchedCount}/{matchBoardCards.length} cặp).
               </div>
               <div className="grid2">
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -1146,12 +1166,13 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
                           if (selectedMatchWordId === c.id) {
                             playSuccessSound();
                             const nextMatched = matchedIds.includes(c.id) ? matchedIds : [...matchedIds, c.id];
+                            const nextActiveMatched = matchBoardCards.filter((card) => nextMatched.includes(card.id)).length;
                             setMatchedIds(nextMatched);
                             setSelectedMatchWordId(null);
                             setQuizScore((s) => s + 1);
                             setQuizStreak((s) => s + 1);
                             onRateCard(c.id, 3);
-                            if (nextMatched.length >= matchBoardCards.length && matchBoardCards.length > 0) {
+                            if (nextActiveMatched >= matchBoardCards.length && matchBoardCards.length > 0) {
                               setMatchBestSec((best) => (best === null ? matchSeconds : Math.min(best, matchSeconds)));
                             }
                           } else {
@@ -1171,7 +1192,7 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
                   })}
                 </div>
               </div>
-              {matchBoardCards.length > 0 && matchedIds.length >= matchBoardCards.length && (
+              {matchBoardCards.length > 0 && activeMatchedCount >= matchBoardCards.length && (
                 <div
                   style={{
                     display: 'flex',
@@ -1240,7 +1261,7 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                 <div>
                   <div style={{ fontSize: 12, fontWeight: 620, marginBottom: 6 }}>Tần suất gửi thông báo từ vựng</div>
-                  <div className="seg" style={{ flexWrap: 'wrap' }}>
+                  <div className="seg seg-wrap">
                     {([5, 15, 30, 60, 120] as VocabNotifyInterval[]).map((mins) => (
                       <button
                         key={mins}
@@ -1256,7 +1277,7 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
 
                 <div>
                   <div style={{ fontSize: 12, fontWeight: 620, marginBottom: 6 }}>Nguồn ưu tiên chọn từ để nhắc</div>
-                  <div className="seg" style={{ flexWrap: 'wrap' }}>
+                  <div className="seg seg-wrap">
                     {(
                       [
                         { id: 'due', label: 'Thẻ FSRS đến hạn' },

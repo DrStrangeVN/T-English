@@ -433,6 +433,30 @@ export function analyzeUtteranceLocally(userText: string): TurnCorrection {
   };
 }
 
+function decodeHttpText(resp: { text: string; buffer: ArrayBuffer }): string {
+  if (resp.text) return resp.text;
+  if (resp.buffer && resp.buffer.byteLength > 0) {
+    try {
+      return new TextDecoder().decode(resp.buffer);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+function normalizeOpenAiCompatibleBase(baseUrl?: string): string {
+  const raw = (baseUrl ?? 'http://127.0.0.1:24180/v1').trim().replace(/\/+$/, '');
+  if (!raw) return '';
+  return raw.replace(/\/chat\/completions$/i, '').replace(/\/models$/i, '');
+}
+
+function normalizeOllamaBase(ollamaUrl?: string): string {
+  const raw = (ollamaUrl ?? '').trim().replace(/\/+$/, '');
+  if (!raw) return '';
+  return raw.replace(/\/api\/chat$/i, '').replace(/\/api\/tags$/i, '');
+}
+
 /**
  * Shared low-level JSON completion helper across OpenAI, Gemini, Claude, OpenAI-Compatible, and Ollama.
  * Automatically routes localhost / Claude / OpenAI-compatible calls through macOS native HTTP bridge when available.
@@ -468,7 +492,7 @@ export async function callAIJsonCompletion(params: {
         timeoutMs: timeoutMs + 2000,
         eventChannel: 'http',
       });
-      return { ok: nr.ok, status: nr.status, text: nr.text, error: nr.error };
+      return { ok: nr.ok, status: nr.status, text: decodeHttpText(nr), error: nr.error };
     }
     const res = await fetch(url, {
       method: 'POST',
@@ -512,16 +536,16 @@ export async function callAIJsonCompletion(params: {
     }
 
     if (config.provider === 'openai-compatible') {
-      const base = (config.baseUrl || 'http://127.0.0.1:24180/v1').trim().replace(/\/+$/, '');
+      const base = normalizeOpenAiCompatibleBase(config.baseUrl);
       if (!base) return { ok: false, reason: 'Chưa cấu hình Base URL (VD: http://127.0.0.1:24180/v1)' };
       const headers: Record<string, string> = {};
       if (config.apiKey.trim()) headers.Authorization = `Bearer ${config.apiKey.trim()}`;
-      const endpoint = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+      const endpoint = `${base}/chat/completions`;
       const resp = await postJson(
         endpoint,
         headers,
         {
-          model: config.model || 'gpt-4o-mini',
+          model: config.model || 'codex-gpt-6.1-terra',
           temperature,
           messages: [{ role: 'system', content: systemPrompt }, ...messages],
         },
@@ -586,8 +610,9 @@ export async function callAIJsonCompletion(params: {
     }
 
     if (config.provider === 'ollama') {
-      if (!config.ollamaUrl.trim()) return { ok: false, reason: 'Chưa cấu hình Ollama URL' };
-      const endpoint = `${config.ollamaUrl.replace(/\/$/, '')}/api/chat`;
+      const base = normalizeOllamaBase(config.ollamaUrl);
+      if (!base) return { ok: false, reason: 'Chưa cấu hình Ollama URL' };
+      const endpoint = `${base}/api/chat`;
       const resp = await postJson(
         endpoint,
         {},
@@ -652,18 +677,6 @@ export async function testAIConnection(config: AIConfig): Promise<AIConnectionTe
   };
 }
 
-function decodeDiscoveryText(resp: { text: string; buffer: ArrayBuffer }): string {
-  if (resp.text) return resp.text;
-  if (resp.buffer && resp.buffer.byteLength > 0) {
-    try {
-      return new TextDecoder().decode(resp.buffer);
-    } catch {
-      return '';
-    }
-  }
-  return '';
-}
-
 function dedupeModelIds(ids: Array<string | undefined | null>): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -694,20 +707,18 @@ export async function fetchAvailableAiModels(config: AIConfig): Promise<AIModelD
   let label = config.provider.toUpperCase();
 
   if (config.provider === 'openai-compatible') {
-    const rawBase = (config.baseUrl || 'http://127.0.0.1:24180/v1').trim().replace(/\/+$/, '');
-    if (!rawBase) {
+    const cleanBase = normalizeOpenAiCompatibleBase(config.baseUrl);
+    if (!cleanBase) {
       return { ok: false, models: [], message: 'Chưa cấu hình Base URL (VD: http://127.0.0.1:24180/v1)' };
     }
-    const cleanBase = rawBase.replace(/\/chat\/completions$/i, '').replace(/\/models$/i, '');
     url = `${cleanBase}/models`;
     if (config.apiKey.trim()) headers.Authorization = `Bearer ${config.apiKey.trim()}`;
     label = 'Gateway';
   } else if (config.provider === 'ollama') {
-    const rawBase = (config.ollamaUrl || 'http://127.0.0.1:11434').trim().replace(/\/+$/, '');
-    if (!rawBase) {
+    const cleanBase = normalizeOllamaBase(config.ollamaUrl);
+    if (!cleanBase) {
       return { ok: false, models: [], message: 'Chưa cấu hình Ollama Endpoint (VD: http://127.0.0.1:11434)' };
     }
-    const cleanBase = rawBase.replace(/\/api\/chat$/i, '').replace(/\/api\/tags$/i, '');
     url = `${cleanBase}/api/tags`;
     label = 'Ollama';
   } else if (config.provider === 'openai') {
@@ -754,7 +765,7 @@ export async function fetchAvailableAiModels(config: AIConfig): Promise<AIModelD
     return { ok: false, models: [], message: reason };
   }
 
-  const bodyText = decodeDiscoveryText(resp);
+  const bodyText = decodeHttpText(resp);
   try {
     const parsed = JSON.parse(bodyText) as
       | {

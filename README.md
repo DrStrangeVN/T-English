@@ -35,7 +35,7 @@ npm install
 # Chạy dev server
 npm run dev
 
-# Chạy toàn bộ 85 unit/integration/native tests
+# Chạy toàn bộ 86 unit/integration/native tests
 npm test
 
 # Chạy MCP Server qua stdio

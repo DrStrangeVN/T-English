@@ -373,8 +373,9 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 e.preventDefault();
                 setSelectedIdx((i) => Math.max(0, i - 1));
               }
-              if (e.key === 'Enter' && items[selectedIdx]) {
-                items[selectedIdx].run();
+              if (e.key === 'Enter' && items.length > 0) {
+                const targetItem = items[Math.min(selectedIdx, items.length - 1)];
+                targetItem?.run();
               }
             }}
             placeholder="Tra bất kỳ từ tiếng Anh nào, tìm Ludwig (mitigate * risk) hoặc gõ lệnh..."

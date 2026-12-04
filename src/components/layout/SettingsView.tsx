@@ -44,6 +44,26 @@ interface SettingsViewProps {
   onResetAll: () => void;
 }
 
+const GATEWAY_PRESETS = [
+  { label: 'agy-forge Local (:24180)', url: 'http://127.0.0.1:24180/v1', model: 'codex-gpt-6.1-terra' },
+  { label: 'LM Studio (:1234)', url: 'http://127.0.0.1:1234/v1', model: 'local-model' },
+  { label: 'OpenRouter', url: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini' },
+  { label: 'DeepSeek', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  { label: 'Groq', url: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
+] as const;
+
+function defaultModelForProvider(provider: AIProvider, baseUrl?: string): string {
+  if (provider === 'claude') return 'claude-3-5-sonnet-latest';
+  if (provider === 'gemini') return 'gemini-2.0-flash';
+  if (provider === 'ollama') return 'llama3.2';
+  if (provider === 'openai-compatible') {
+    const cleanUrl = (baseUrl ?? 'http://127.0.0.1:24180/v1').trim().replace(/\/+$/, '');
+    const preset = GATEWAY_PRESETS.find((p) => p.url === cleanUrl);
+    return preset ? preset.model : 'codex-gpt-6.1-terra';
+  }
+  return 'gpt-4o-mini';
+}
+
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   cards,
@@ -78,18 +98,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     message: string;
   }>({ state: 'idle', message: '' });
   const modelFetchSeqRef = useRef(0);
+  const aiTestSeqRef = useRef(0);
   const [mcpStatus, setMcpStatus] = useState<MacMcpBridgeStatus | null>(null);
 
   useEffect(() => {
-    void requestMcpStatusFromMacHost().then(setMcpStatus);
+    let active = true;
+    void requestMcpStatusFromMacHost().then((status) => {
+      if (active) setMcpStatus(status);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
+
+  useEffect(
+    () => () => {
+      modelFetchSeqRef.current += 1;
+      aiTestSeqRef.current += 1;
+    },
+    []
+  );
 
   useEffect(() => {
     modelFetchSeqRef.current += 1;
+    aiTestSeqRef.current += 1;
     setLoadingModels(false);
     setDiscoveredModels([]);
     setModelDiscoverStatus({ state: 'idle', message: '' });
+    setAiTestStatus({ state: 'idle', message: '' });
   }, [settings.aiConfig.provider, settings.aiConfig.baseUrl, settings.aiConfig.ollamaUrl]);
+
+  useEffect(() => {
+    aiTestSeqRef.current += 1;
+    setAiTestStatus((prev) => (prev.state === 'idle' ? prev : { state: 'idle', message: '' }));
+  }, [settings.aiConfig.model]);
 
   const mcpSnippetJson = useMemo(() => {
     const serverPath =
@@ -118,8 +160,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   }, [mcpStatus?.mcpServerPath, mcpStatus?.dataDir]);
 
   const handleTestAI = async () => {
+    const seq = ++aiTestSeqRef.current;
+    const cfg = settingsRef.current.aiConfig;
     setAiTestStatus({ state: 'checking', message: 'Đang kiểm tra kết nối AI Provider...' });
-    const res = await testAIConnection(settings.aiConfig);
+    const res = await testAIConnection(cfg);
+    if (seq !== aiTestSeqRef.current) return;
     setAiTestStatus({ state: res.ok ? 'ok' : 'error', message: res.message });
     onShowToast(res.message);
   };
@@ -411,6 +456,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <span style={{ fontSize: 12, color: 'var(--muted)' }}>Giọng macOS tiếng Anh ưu tiên</span>
               <select
+                id="settings-system-en-voice"
+                name="englishVoiceName"
                 className="input-field"
                 aria-label="Chọn giọng tiếng Anh trên máy"
                 value={settings.ttsConfig.englishVoiceName}
@@ -719,6 +766,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
             <label className="sw">
               <input
+                id="settings-vocab-notify-enabled"
+                name="vocabNotificationsEnabled"
                 type="checkbox"
                 aria-label="Bật tắt thông báo từ vựng"
                 checked={settings.vocabNotifications.enabled}
@@ -743,7 +792,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               Hỗ trợ 6 engine (Built-in, OpenAI, Gemini, Claude, Local Gateway/agy-forge &amp; Ollama) qua cầu nối native không lỗi CORS
             </div>
           </div>
-          <div className="seg" style={{ flexWrap: 'wrap' }}>
+          <div className="seg seg-wrap">
             {(
               [
                 { id: 'builtin', label: 'Built-in Offline' },
@@ -759,14 +808,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 type="button"
                 className={settings.aiConfig.provider === p.id ? 'on' : ''}
                 onClick={() => {
-                  const defaultModel =
-                    p.id === 'claude'
-                      ? 'claude-3-5-sonnet-latest'
-                      : p.id === 'gemini'
-                        ? 'gemini-2.0-flash'
-                        : p.id === 'ollama'
-                          ? 'llama3.2'
-                          : 'gpt-4o-mini';
+                  const defaultModel = defaultModelForProvider(p.id, settings.aiConfig.baseUrl);
                   onUpdateSettings({
                     aiConfig: {
                       ...settings.aiConfig,
@@ -829,13 +871,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
               <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>Preset nhanh:</span>
-              {[
-                { label: 'agy-forge Local (:24180)', url: 'http://127.0.0.1:24180/v1', model: 'codex-gpt-6.1-terra' },
-                { label: 'LM Studio (:1234)', url: 'http://127.0.0.1:1234/v1', model: 'local-model' },
-                { label: 'OpenRouter', url: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini' },
-                { label: 'DeepSeek', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
-                { label: 'Groq', url: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
-              ].map((pr) => (
+              {GATEWAY_PRESETS.map((pr) => (
                 <button
                   key={pr.url}
                   type="button"
@@ -856,6 +892,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                 <span style={{ fontSize: 12, color: 'var(--muted)' }}>OpenAI-Compatible Base URL</span>
                 <input
+                  id="settings-gateway-base-url"
+                  name="gatewayBaseUrl"
                   aria-label="Địa chỉ OpenAI Compatible Base URL"
                   className="input-field"
                   value={settings.aiConfig.baseUrl ?? 'http://127.0.0.1:24180/v1'}
@@ -866,10 +904,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                 <span style={{ fontSize: 12, color: 'var(--muted)' }}>Model Name</span>
                 <input
+                  id="settings-gateway-model"
+                  name="gatewayModel"
                   aria-label="Tên Model trên Gateway"
                   className="input-field"
                   value={settings.aiConfig.model}
-                  placeholder="gpt-4o-mini / claude-sonnet-4"
+                  placeholder="codex-gpt-6.1-terra / deepseek-chat / gpt-4o-mini"
                   onChange={(e) => onUpdateSettings({ aiConfig: { ...settings.aiConfig, model: e.target.value } })}
                 />
               </label>
@@ -877,6 +917,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <span style={{ fontSize: 12, color: 'var(--muted)' }}>Bearer Token / API Key (bỏ trống nếu gateway cục bộ không yêu cầu)</span>
               <input
+                id="settings-gateway-token"
+                name="gatewayToken"
                 aria-label="Bearer Token cho Local Gateway"
                 type="password"
                 className="input-field"
@@ -926,14 +968,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               name="aiDiscoveredModel"
               aria-label="Chọn Model AI từ danh sách đã nạp"
               className="input-field mono"
-              value={discoveredModels.includes(settings.aiConfig.model) ? settings.aiConfig.model : ''}
+              value={discoveredModels.includes(settings.aiConfig.model.trim()) ? settings.aiConfig.model.trim() : ''}
               onChange={(e) => {
                 if (e.target.value) {
                   onUpdateSettings({ aiConfig: { ...settings.aiConfig, model: e.target.value } });
                 }
               }}
             >
-              {!discoveredModels.includes(settings.aiConfig.model) && (
+              {!discoveredModels.includes(settings.aiConfig.model.trim()) && (
                 <option value="">-- Đang dùng tùy chỉnh: {settings.aiConfig.model || '(chưa nhập)'} --</option>
               )}
               {discoveredModels.map((modelId) => (

@@ -591,6 +591,12 @@ kbd {
   background: var(--raised);
   border: 1px solid var(--line);
 }
+.seg.seg-wrap {
+  flex-wrap: wrap;
+  border-radius: 14px;
+  gap: 2px;
+  max-width: 100%;
+}
 .seg button {
   height: 25px;
   padding: 0 11px;

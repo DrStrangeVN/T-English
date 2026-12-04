@@ -359,6 +359,59 @@ describe('T-English v4.0 AI Engine, Lexicon Enrichment, Streak Shield & Prefetch
     });
     expect(builtinRes.ok).toBe(true);
     expect(builtinRes.models).toEqual([]);
+
+    // Explicit empty baseUrl / ollamaUrl must fail cleanly without falling back to localhost
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const emptyBase = await fetchAvailableAiModels({
+      provider: 'openai-compatible',
+      apiKey: '',
+      model: 'codex-gpt-6.1-terra',
+      ollamaUrl: '',
+      baseUrl: '',
+    });
+    expect(emptyBase.ok).toBe(false);
+    const emptyOllama = await fetchAvailableAiModels({
+      provider: 'ollama',
+      apiKey: '',
+      model: 'llama3.2',
+      ollamaUrl: '',
+    });
+    expect(emptyOllama.ok).toBe(false);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // callAIJsonCompletion normalizes /models suffix on openai-compatible and /api/chat/ on ollama
+    const normFetch = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ choices: [{ message: { content: '{"status":"ok"}' } }] }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ message: { content: '{"status":"ok"}' } }),
+      });
+    vi.stubGlobal('fetch', normFetch);
+    const gwPing = await testAIConnection({
+      provider: 'openai-compatible',
+      apiKey: '',
+      model: 'codex-gpt-6.1-terra',
+      ollamaUrl: '',
+      baseUrl: 'http://127.0.0.1:24180/v1/models',
+    });
+    expect(gwPing.ok).toBe(true);
+    expect(String(normFetch.mock.calls[0][0])).toBe('http://127.0.0.1:24180/v1/chat/completions');
+
+    const ollamaPing = await testAIConnection({
+      provider: 'ollama',
+      apiKey: '',
+      model: 'llama3.2',
+      ollamaUrl: ' http://127.0.0.1:11434/api/chat/// ',
+    });
+    expect(ollamaPing.ok).toBe(true);
+    expect(String(normFetch.mock.calls[1][0])).toBe('http://127.0.0.1:11434/api/chat');
   });
 });
 
@@ -564,7 +617,7 @@ describe('T-English v4.0 MCP Server (Core + Live Stdio JSON-RPC E2E)', () => {
         })
       ).toBe(realDir);
 
-      // Explicit override or T_ENGLISH_DATA_DIR always takes precedence
+      // Explicit override or T_ENGLISH_DATA_DIR always takes precedence (and whitespace-only values are ignored)
       expect(
         resolveDataDir(undefined, {
           env: { T_ENGLISH_DATA_DIR: '/custom/override' },
@@ -572,6 +625,13 @@ describe('T-English v4.0 MCP Server (Core + Live Stdio JSON-RPC E2E)', () => {
           userInfo: () => ({ homedir: realHome }),
         })
       ).toBe('/custom/override');
+      expect(
+        resolveDataDir('   ', {
+          env: { T_ENGLISH_DATA_DIR: '   ' },
+          homedir: () => sandboxHome,
+          userInfo: () => ({ homedir: realHome }),
+        })
+      ).toBe(realDir);
       expect(resolveDataDir('/explicit/dir', { env: {} })).toBe('/explicit/dir');
 
       // Once primary sandbox has its own mcp-state.json, primary takes precedence
@@ -620,7 +680,10 @@ describe('T-English v4.0 MCP Server (Core + Live Stdio JSON-RPC E2E)', () => {
       expect(recovered.added).toBe(true);
       expect(existsSync(lockPath)).toBe(false);
 
-      // 2. Concurrent offline writes from 8 parallel stdio MCP server subprocesses
+      // 2. Concurrent offline writes from 8 parallel stdio MCP server subprocesses contending on a STALE lock simultaneously
+      writeFileSync(lockPath, JSON.stringify({ pid: 999998, token: 'stale-race', createdAt: 1 }), 'utf8');
+      utimesSync(lockPath, staleTime, staleTime);
+
       const count = 8;
       const runChild = (idx: number) =>
         new Promise<{ code: number | null; stdout: string; stderr: string }>((resolveChild, rejectChild) => {
@@ -671,6 +734,7 @@ describe('T-English v4.0 MCP Server (Core + Live Stdio JSON-RPC E2E)', () => {
       expect(finalState.cards).toHaveLength(count + 1);
       expect(readPendingMcpInbox(dir)).toHaveLength(count + 1);
       expect(existsSync(lockPath)).toBe(false);
+      expect(existsSync(`${lockPath}.reap`)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
