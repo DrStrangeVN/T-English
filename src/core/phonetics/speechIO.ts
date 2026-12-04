@@ -336,7 +336,9 @@ export async function nativeHttpRequest(params: {
       buffer: new ArrayBuffer(0),
       text: '',
       error: isAbort
-        ? 'Hết thời gian kết nối tới VieNeu TTS'
+        ? eventChannel === 'vieneu'
+          ? 'Hết thời gian kết nối tới VieNeu TTS'
+          : 'Hết thời gian chờ kết nối mạng nội bộ'
         : 'Không thể kết nối hoặc bị chặn CORS từ trình duyệt (hãy chạy trên app macOS)',
     };
   } finally {
@@ -1250,6 +1252,7 @@ export function signalMcpReadyToMacHost(): boolean {
 
 export interface MacMcpBridgeStatus {
   available: boolean;
+  dataDir?: string;
   statePath: string;
   inboxPath: string;
   mcpServerPath: string;
@@ -1261,6 +1264,7 @@ export interface MacMcpBridgeStatus {
 export async function requestMcpStatusFromMacHost(): Promise<MacMcpBridgeStatus> {
   const fallback: MacMcpBridgeStatus = {
     available: false,
+    dataDir: undefined,
     statePath: '~/Library/Application Support/T-English/mcp-state.json',
     inboxPath: '~/Library/Application Support/T-English/mcp-inbox',
     mcpServerPath: '/Applications/T-English.app/Contents/Resources/mcp-server/t-english-mcp.mjs',
@@ -1282,6 +1286,7 @@ export async function requestMcpStatusFromMacHost(): Promise<MacMcpBridgeStatus>
     const onResp = (ev: Event) => {
       const detail = (ev as CustomEvent<{
         requestId: string;
+        dataDir?: string;
         statePath?: string;
         inboxPath?: string;
         mcpServerPath?: string;
@@ -1293,8 +1298,16 @@ export async function requestMcpStatusFromMacHost(): Promise<MacMcpBridgeStatus>
       settled = true;
       window.clearTimeout(timer);
       window.removeEventListener('tenglish-mcp-status', onResp);
+      const derivedDataDir =
+        detail.dataDir?.trim() ||
+        (detail.statePath &&
+        detail.statePath.startsWith('/') &&
+        detail.statePath.endsWith('/mcp-state.json')
+          ? detail.statePath.slice(0, -'/mcp-state.json'.length)
+          : undefined);
       resolve({
         available: true,
+        dataDir: derivedDataDir,
         statePath: detail.statePath || fallback.statePath,
         inboxPath: detail.inboxPath || fallback.inboxPath,
         mcpServerPath: detail.mcpServerPath || fallback.mcpServerPath,

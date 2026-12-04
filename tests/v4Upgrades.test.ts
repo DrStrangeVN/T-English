@@ -1,5 +1,5 @@
-import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -7,6 +7,7 @@ import {
   analyzeSentenceSyntax,
   analyzeUtteranceLocally,
   enrichVocabCardWithAI,
+  fetchAvailableAiModels,
   generateTutorReply,
   GRAMMAR_RULES,
   normalizeConversationMessages,
@@ -33,7 +34,7 @@ import {
 import { WRITING_PROMPTS } from '../src/data/writingPrompts';
 import { PHRASAL_VERBS_VAULT } from '../src/data/phrasalVerbs';
 // @ts-expect-error ESM JS MCP core module
-import { executeTool, handleMcpRequest, MCP_PROMPTS, MCP_RESOURCES, MCP_TOOLS, readPendingMcpInbox, scheduleFsrsCard } from '../mcp-server/mcpCore.mjs';
+import { executeTool, handleMcpRequest, MCP_PROMPTS, MCP_RESOURCES, MCP_TOOLS, readMcpState, readPendingMcpInbox, resolveDataDir, scheduleFsrsCard } from '../mcp-server/mcpCore.mjs';
 
 describe('T-English v4.0 AI Engine, Lexicon Enrichment, Streak Shield & Prefetch', () => {
   afterEach(() => {
@@ -266,6 +267,99 @@ describe('T-English v4.0 AI Engine, Lexicon Enrichment, Streak Shield & Prefetch
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(getSpeechCacheSize()).toBe(1);
   });
+
+  it('discovers live AI models across OpenAI-Compatible (agy-forge), Ollama, Gemini, Claude and handles errors cleanly', async () => {
+    const gatewayFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      text: async () =>
+        JSON.stringify({
+          data: [
+            { id: 'codex-gpt-6.1-terra' },
+            { id: 'codex-gpt-6.2-sol' },
+            { id: 'codex-gpt-6.1-terra' },
+          ],
+        }),
+    });
+    vi.stubGlobal('fetch', gatewayFetch);
+
+    const gwRes = await fetchAvailableAiModels({
+      provider: 'openai-compatible',
+      apiKey: 'secret-token',
+      model: 'gpt-4o-mini',
+      ollamaUrl: '',
+      baseUrl: 'http://127.0.0.1:24180/v1/chat/completions',
+    });
+    expect(gwRes.ok).toBe(true);
+    expect(gwRes.models).toEqual(['codex-gpt-6.1-terra', 'codex-gpt-6.2-sol']);
+    expect(String(gatewayFetch.mock.calls[0][0])).toBe('http://127.0.0.1:24180/v1/models');
+    expect((gatewayFetch.mock.calls[0][1] as RequestInit).headers).toMatchObject({
+      Authorization: 'Bearer secret-token',
+    });
+
+    const ollamaFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      text: async () =>
+        JSON.stringify({
+          models: [{ name: 'llama3.2:latest' }, { model: 'qwen2.5:7b' }],
+        }),
+    });
+    vi.stubGlobal('fetch', ollamaFetch);
+
+    const ollamaRes = await fetchAvailableAiModels({
+      provider: 'ollama',
+      apiKey: '',
+      model: 'llama3.2',
+      ollamaUrl: 'http://127.0.0.1:11434/',
+    });
+    expect(ollamaRes.ok).toBe(true);
+    expect(ollamaRes.models).toEqual(['llama3.2:latest', 'qwen2.5:7b']);
+    expect(String(ollamaFetch.mock.calls[0][0])).toBe('http://127.0.0.1:11434/api/tags');
+
+    const geminiFetch = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      text: async () =>
+        JSON.stringify({
+          models: [
+            { name: 'models/gemini-2.0-flash', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/embedding-001', supportedGenerationMethods: ['embedContent'] },
+          ],
+        }),
+    });
+    vi.stubGlobal('fetch', geminiFetch);
+
+    const geminiRes = await fetchAvailableAiModels({
+      provider: 'gemini',
+      apiKey: 'AIza-test',
+      model: 'gemini-2.0-flash',
+      ollamaUrl: '',
+    });
+    expect(geminiRes.ok).toBe(true);
+    expect(geminiRes.models).toEqual(['gemini-2.0-flash']);
+
+    const missingKey = await fetchAvailableAiModels({
+      provider: 'openai',
+      apiKey: '',
+      model: 'gpt-4o-mini',
+      ollamaUrl: '',
+    });
+    expect(missingKey.ok).toBe(false);
+    expect(missingKey.models).toEqual([]);
+
+    const builtinRes = await fetchAvailableAiModels({
+      provider: 'builtin',
+      apiKey: '',
+      model: '',
+      ollamaUrl: '',
+    });
+    expect(builtinRes.ok).toBe(true);
+    expect(builtinRes.models).toEqual([]);
+  });
 });
 
 describe('T-English v4.0 MCP Server (Core + Live Stdio JSON-RPC E2E)', () => {
@@ -450,6 +544,137 @@ describe('T-English v4.0 MCP Server (Core + Live Stdio JSON-RPC E2E)', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('resolves sandboxed HOME fallback via os.userInfo().homedir when primary mcp-state.json is absent', () => {
+    const root = mkdtempSync(join(tmpdir(), 'tenglish-homedir-fallback-'));
+    try {
+      const sandboxHome = join(root, 'agy-home');
+      const realHome = join(root, 'real-user');
+      const sandboxDir = join(sandboxHome, 'Library', 'Application Support', 'T-English');
+      const realDir = join(realHome, 'Library', 'Application Support', 'T-English');
+      mkdirSync(realDir, { recursive: true });
+      writeFileSync(join(realDir, 'mcp-state.json'), '{"cards":[]}', 'utf8');
+
+      // Sandboxed HOME without mcp-state.json falls back to realHome's T-English directory
+      expect(
+        resolveDataDir(undefined, {
+          env: {},
+          homedir: () => sandboxHome,
+          userInfo: () => ({ homedir: realHome }),
+        })
+      ).toBe(realDir);
+
+      // Explicit override or T_ENGLISH_DATA_DIR always takes precedence
+      expect(
+        resolveDataDir(undefined, {
+          env: { T_ENGLISH_DATA_DIR: '/custom/override' },
+          homedir: () => sandboxHome,
+          userInfo: () => ({ homedir: realHome }),
+        })
+      ).toBe('/custom/override');
+      expect(resolveDataDir('/explicit/dir', { env: {} })).toBe('/explicit/dir');
+
+      // Once primary sandbox has its own mcp-state.json, primary takes precedence
+      mkdirSync(sandboxDir, { recursive: true });
+      writeFileSync(join(sandboxDir, 'mcp-state.json'), '{"cards":[]}', 'utf8');
+      expect(
+        resolveDataDir(undefined, {
+          env: {},
+          homedir: () => sandboxHome,
+          userInfo: () => ({ homedir: realHome }),
+        })
+      ).toBe(sandboxDir);
+
+      // Gracefully handles userInfo() throwing
+      const emptyHome = join(root, 'isolated');
+      expect(
+        resolveDataDir(undefined, {
+          env: {},
+          homedir: () => emptyHome,
+          userInfo: () => {
+            throw new Error('no passwd entry');
+          },
+        })
+      ).toBe(join(emptyHome, 'Library', 'Application Support', 'T-English'));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('prevents concurrent offline mcp-state.json clobbering across parallel MCP processes and cleans stale locks', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tenglish-mcp-lock-'));
+    try {
+      const serverPath = resolve('mcp-server/t-english-mcp.mjs');
+      const lockPath = join(dir, 'mcp-state.lock');
+
+      // 1. Stale lock recovery (>15s old)
+      writeFileSync(lockPath, JSON.stringify({ pid: 999999, token: 'stale', createdAt: 1 }), 'utf8');
+      const staleTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, staleTime, staleTime);
+
+      const recovered = executeTool(
+        'add_flashcard',
+        { word: 'resilience', meaningVi: 'khả năng phục hồi' },
+        { dataDir: dir }
+      );
+      expect(recovered.added).toBe(true);
+      expect(existsSync(lockPath)).toBe(false);
+
+      // 2. Concurrent offline writes from 8 parallel stdio MCP server subprocesses
+      const count = 8;
+      const runChild = (idx: number) =>
+        new Promise<{ code: number | null; stdout: string; stderr: string }>((resolveChild, rejectChild) => {
+          const child = spawn(process.execPath, [serverPath], {
+            env: { ...process.env, T_ENGLISH_DATA_DIR: dir },
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+          let stdout = '';
+          let stderr = '';
+          child.stdout.on('data', (chunk) => {
+            stdout += String(chunk);
+          });
+          child.stderr.on('data', (chunk) => {
+            stderr += String(chunk);
+          });
+          child.on('error', rejectChild);
+          child.on('close', (code) => resolveChild({ code, stdout, stderr }));
+          const req = JSON.stringify({
+            jsonrpc: '2.0',
+            id: idx + 1,
+            method: 'tools/call',
+            params: {
+              name: 'add_flashcard',
+              arguments: {
+                word: `parallelword${idx}`,
+                meaningVi: `nghĩa song song ${idx}`,
+              },
+            },
+          });
+          child.stdin.end(`${req}\n`);
+        });
+
+      const results = await Promise.all(Array.from({ length: count }, (_, i) => runChild(i)));
+      for (const r of results) {
+        expect(r.code).toBe(0);
+        const parsed = JSON.parse(r.stdout.trim());
+        expect(parsed.result?.isError).not.toBe(true);
+        const payload = JSON.parse(parsed.result.content[0].text);
+        expect(payload.added).toBe(true);
+      }
+
+      const finalState = readMcpState(dir);
+      const words = new Set(finalState.cards.map((c: { word: string }) => c.word));
+      expect(words.has('resilience')).toBe(true);
+      for (let i = 0; i < count; i += 1) {
+        expect(words.has(`parallelword${i}`)).toBe(true);
+      }
+      expect(finalState.cards).toHaveLength(count + 1);
+      expect(readPendingMcpInbox(dir)).toHaveLength(count + 1);
+      expect(existsSync(lockPath)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });
 
 describe('macOS native host v4.0 regression harness (MCP bridge, Claude/OpenRouter allowlist & Edit menu)', () => {
@@ -486,7 +711,11 @@ int main() {
   @autoreleasepool {
     check(IsAllowedNativeURL([NSURL URLWithString:@"https://api.anthropic.com/v1/messages"]), "Anthropic rejected");
     check(IsAllowedNativeURL([NSURL URLWithString:@"https://openrouter.ai/api/v1/chat/completions"]), "OpenRouter rejected");
+    check(IsAllowedNativeURL([NSURL URLWithString:@"https://api.deepseek.com/v1/chat/completions"]), "DeepSeek rejected");
+    check(IsAllowedNativeURL([NSURL URLWithString:@"https://api.groq.com/openai/v1/models"]), "Groq rejected");
     check(!IsAllowedNativeURL([NSURL URLWithString:@"https://api.anthropic.com.evil.test"]), "Spoofed Anthropic accepted");
+    check(!IsAllowedNativeURL([NSURL URLWithString:@"https://api.deepseek.com.evil.test"]), "Spoofed DeepSeek accepted");
+    check(!IsAllowedNativeURL([NSURL URLWithString:@"https://api.groq.com.evil.test"]), "Spoofed Groq accepted");
 
     [NSApplication sharedApplication];
     V4Delegate *d = [V4Delegate new];
@@ -503,6 +732,7 @@ int main() {
     NSDictionary *st = d.events[0][@"payload"];
     check([st[@"stateExists"] boolValue] && [st[@"stateBytes"] unsignedLongLongValue] > 10, "mcp-state.json not written");
     check([st[@"mcpServerPath"] length] > 0, "mcpServerPath missing");
+    check([st[@"dataDir"] length] > 0 && [st[@"statePath"] hasPrefix:st[@"dataDir"]], "dataDir missing or mismatched");
 
     // 1. Test race-free per-command directory queue (multiple concurrent files + ignoring .tmp)
     NSString *inboxDir = st[@"inboxDir"];

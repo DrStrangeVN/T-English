@@ -6,7 +6,7 @@
 1. **Command Center Dashboard**: Hero Bento bất đối xứng, vòng tiến độ ngày, thẻ **Từ vựng khoảnh khắc**, **Khiên bảo vệ chuỗi học (Streak Shield)**, bản đồ Radar 6 kỹ năng CEFR, dự báo FSRS 14 ngày, Heatmap 365 ngày & Ma trận 44 âm vị IPA (lazy-computed để giữ tốc độ render tức thì).
 2. **CEFR Curriculum, Placement Test & Phrasal Verbs Vault**: Bài kiểm tra xếp lớp 12 câu (`A1 → C2`), cây 6 Unit Ngữ pháp–Giao tiếp, và **Kho 24 Phrasal Verbs & Business/Tech Idioms bản xứ** hỗ trợ đọc song ngữ & lưu 1 chạm sang FSRS.
 3. **Shadowing IPA, Minimal Pairs & Speed Ladder**: Sơ đồ khoang miệng SVG động (`VocalTractSVG`), luyện **15+ cặp Minimal Pairs**, Voice Mirror A/B, **Luyện 3 âm yếu nhất tự động**, **Speed Ladder (`0.75x → 0.9x → 1.0x → 1.15x`)**, Pitch Contour $F_0$ & Connected Speech.
-4. **AI Roleplay & 6 AI Providers**: 12+ kịch bản A1–C1 + tự tạo tình huống, 3-Star Missions, Live Call, Long-Term Memory Ledger và **6 AI Engines** (`Built-in Offline 24 quy tắc`, `OpenAI`, `Gemini`, `Claude`, `OpenAI-Compatible Gateway / agy-forge / LM Studio / OpenRouter`, `Ollama`) kèm nút **Kiểm tra kết nối AI** đo độ trễ thực.
+4. **AI Roleplay & 6 AI Providers**: 12+ kịch bản A1–C1 + tự tạo tình huống, 3-Star Missions, Live Call, Long-Term Memory Ledger và **6 AI Engines** (`Built-in Offline 24 quy tắc`, `OpenAI`, `Gemini`, `Claude`, `OpenAI-Compatible Gateway / agy-forge / LM Studio / OpenRouter / DeepSeek / Groq`, `Ollama`) kèm **Nạp danh sách Model tự động** & nút **Kiểm tra kết nối AI** đo độ trễ thực.
 5. **IELTS Writing & Ludwig Context Studio**: Chấm điểm 4 tiêu chí IELTS (`Task Response, Coherence, Lexical, Grammar`), **20 quy tắc In-Line Diff**, **AI Band 8.5 Rewrite** áp dụng 1 chạm, biểu đồ Task 1 & tìm kiếm ngữ cảnh Ludwig (`*` / `vs`).
 6. **FSRS v5, Speed Match Board, AI Auto-Fill & Bulk Import**: 54+ thẻ A1–C2 kèm YouGlish US/UK/AUS, **Tự điền AI / IPA**, **Nhập nhanh hàng loạt**, **Quiz Sprint + Ghép cặp tốc độ (Match Board)**, **Thông báo từ vựng tự động** (In-App + Native macOS Desktop HUD), Gốc từ Membean & xuất Anki CSV.
 7. **Engoo 5-Step Dual-Sub Reader & Grammar X-Ray**: 8+ bài đọc A1–C2, phím tắt `A`/`S`/`D`, Popover `364px`, phân tích cú pháp sâu (Adverbial, Conditional, Relative, Passive Voice, Infinitive Purpose) & Retell kiểm tra tái sử dụng từ khóa.
@@ -35,7 +35,7 @@ npm install
 # Chạy dev server
 npm run dev
 
-# Chạy toàn bộ 75 unit/integration/native tests
+# Chạy toàn bộ 85 unit/integration/native tests
 npm test
 
 # Chạy MCP Server qua stdio

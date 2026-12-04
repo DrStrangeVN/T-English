@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 
 /**
@@ -85,12 +85,109 @@ const ROOTS_KB = [
   { root: 'chron', origin: 'Greek (time)', words: ['asynchronous', 'chronological', 'synchronize', 'chronic'] },
 ];
 
-export function resolveDataDir(overrideDir) {
-  return (
-    overrideDir ||
-    process.env.T_ENGLISH_DATA_DIR ||
-    join(homedir(), 'Library', 'Application Support', 'T-English')
-  );
+export function resolveDataDir(overrideDir, deps = {}) {
+  const env = deps.env ?? process.env;
+  if (overrideDir) return overrideDir;
+  if (env.T_ENGLISH_DATA_DIR) return env.T_ENGLISH_DATA_DIR;
+
+  const getHomedir = deps.homedir ?? homedir;
+  const getUserInfo = deps.userInfo ?? userInfo;
+  const pathExists = deps.existsSync ?? existsSync;
+
+  const primaryHome = getHomedir();
+  const primaryDir = join(primaryHome, 'Library', 'Application Support', 'T-English');
+  if (pathExists(join(primaryDir, 'mcp-state.json'))) {
+    return primaryDir;
+  }
+
+  // Handle sandboxed/profiled HOME (e.g. SwitchAntigravity agy-home) where T-English.app writes to the real user's Library
+  try {
+    const realHome = getUserInfo()?.homedir;
+    if (realHome && realHome !== primaryHome) {
+      const realDir = join(realHome, 'Library', 'Application Support', 'T-English');
+      if (pathExists(join(realDir, 'mcp-state.json')) || pathExists(realDir)) {
+        return realDir;
+      }
+    }
+  } catch {
+    // Ignore environments where os.userInfo() is unavailable
+  }
+
+  return primaryDir;
+}
+
+const LOCK_SLEEP_BUF = typeof SharedArrayBuffer === 'function' ? new Int32Array(new SharedArrayBuffer(4)) : null;
+
+function sleepSyncMs(ms) {
+  if (LOCK_SLEEP_BUF) {
+    try {
+      Atomics.wait(LOCK_SLEEP_BUF, 0, 0, ms);
+      return;
+    } catch {
+      // Fall back to short spin wait if Atomics.wait is disallowed
+    }
+  }
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    // spin fallback
+  }
+}
+
+export function withStateLock(dataDir, fn, options = {}) {
+  if (!existsSync(dataDir)) mkdirSync(dataDir, { recursive: true });
+  const lockPath = join(dataDir, 'mcp-state.lock');
+  const maxWaitMs = options.maxWaitMs ?? 5_000;
+  const staleMs = options.staleMs ?? 15_000;
+  const deadline = Date.now() + maxWaitMs;
+  const lockToken = `${process.pid}-${Date.now()}-${nextUniqueSuffix()}`;
+  let acquired = false;
+
+  while (true) {
+    try {
+      writeFileSync(
+        lockPath,
+        JSON.stringify({ pid: process.pid, token: lockToken, createdAt: Date.now() }),
+        { flag: 'wx', encoding: 'utf8' }
+      );
+      acquired = true;
+      break;
+    } catch (err) {
+      if (!err || err.code !== 'EEXIST') throw err;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > staleMs) {
+          try {
+            unlinkSync(lockPath);
+          } catch {
+            // Another writer already cleaned up the stale lock
+          }
+          continue;
+        }
+      } catch {
+        // Lock was released between wx and stat — retry immediately
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error('Timed out waiting for mcp-state.lock');
+      }
+      sleepSyncMs(5 + Math.floor(Math.random() * 12));
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    if (acquired) {
+      try {
+        const content = readFileSync(lockPath, 'utf8');
+        if (content.includes(lockToken)) {
+          unlinkSync(lockPath);
+        }
+      } catch {
+        // Already removed
+      }
+    }
+  }
 }
 
 function clamp(v, min, max) {
@@ -471,10 +568,10 @@ export const MCP_PROMPTS = [
 export function executeTool(name, args = {}, options = {}) {
   const dataDir = resolveDataDir(options.dataDir);
   const now = options.now ?? Date.now();
-  const state = readMcpState(dataDir);
 
   switch (name) {
     case 'get_learning_dashboard': {
+      const state = readMcpState(dataDir);
       const dueCount = state.cards.filter((c) => c.state !== 'new' && c.due <= now).length;
       const newCount = state.cards.filter((c) => c.state === 'new').length;
       const masteredCount = state.cards.filter((c) => c.state === 'review' && (c.stability || 0) >= 7).length;
@@ -497,6 +594,7 @@ export function executeTool(name, args = {}, options = {}) {
     }
 
     case 'list_due_cards': {
+      const state = readMcpState(dataDir);
       const filter = args.filter || 'due';
       const limit = Math.trunc(safeFiniteNumber(args.limit, 20, 1, 100));
       const q = String(args.query || '').trim().toLowerCase();
@@ -543,10 +641,6 @@ export function executeTool(name, args = {}, options = {}) {
       if (!word || !meaningVi) {
         throw new Error('Both "word" and "meaningVi" are required.');
       }
-      const duplicate = state.cards.find((c) => String(c.word || '').toLowerCase() === word.toLowerCase());
-      if (duplicate) {
-        return { added: false, duplicate: true, message: `Card "${word}" already exists in deck "${duplicate.deck}".`, card: duplicate };
-      }
       const ipa = String(args.ipa || '').trim() || estimateRoughIpa(word);
       const rawCloze = String(args.clozeSentence || '').trim();
       const clozeSentence = rawCloze
@@ -556,36 +650,43 @@ export function executeTool(name, args = {}, options = {}) {
         : `Using {{${word}}} naturally elevates technical and everyday fluency.`;
       const deck = String(args.deck || 'MCP Mined Deck').trim() || 'MCP Mined Deck';
       const cefr = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'].includes(args.cefr) ? args.cefr : 'B2';
-      const newCard = {
-        id: `mcp-card-${now}-${nextUniqueSuffix()}`,
-        word,
-        ipa,
-        pos: 'vocab',
-        meaningVi,
-        meaningEn: 'Captured via T-English MCP',
-        clozeSentence,
-        clozeAnswer: word,
-        translationVi: String(args.translationVi || meaningVi),
-        wordFamily: [word],
-        collocations: [`${word} in context`],
-        nuance: 'Thẻ được tạo tự động qua giao thức MCP.',
-        mnemonic: String(args.mnemonic || `Gắn "${word}" với ngữ cảnh: ${clozeSentence.replace(/\{\{|\}\}/g, '')}`),
-        deck,
-        cefr,
-        state: 'new',
-        stability: 0,
-        difficulty: 0,
-        elapsedDays: 0,
-        scheduledDays: 0,
-        reps: 0,
-        lapses: 0,
-        lastReview: null,
-        due: now - 1000,
-      };
-      const nextState = { ...state, updatedAt: Math.max(now, (state.updatedAt || 0) + 1), cards: [newCard, ...state.cards] };
-      atomicWriteJson(join(dataDir, 'mcp-state.json'), nextState);
-      enqueueMcpCommand(dataDir, { type: 'add_flashcard', payload: newCard }, now);
-      return { added: true, syncedToInbox: true, card: newCard };
+      return withStateLock(dataDir, () => {
+        const state = readMcpState(dataDir);
+        const duplicate = state.cards.find((c) => String(c.word || '').toLowerCase() === word.toLowerCase());
+        if (duplicate) {
+          return { added: false, duplicate: true, message: `Card "${word}" already exists in deck "${duplicate.deck}".`, card: duplicate };
+        }
+        const newCard = {
+          id: `mcp-card-${now}-${nextUniqueSuffix()}`,
+          word,
+          ipa,
+          pos: 'vocab',
+          meaningVi,
+          meaningEn: 'Captured via T-English MCP',
+          clozeSentence,
+          clozeAnswer: word,
+          translationVi: String(args.translationVi || meaningVi),
+          wordFamily: [word],
+          collocations: [`${word} in context`],
+          nuance: 'Thẻ được tạo tự động qua giao thức MCP.',
+          mnemonic: String(args.mnemonic || `Gắn "${word}" với ngữ cảnh: ${clozeSentence.replace(/\{\{|\}\}/g, '')}`),
+          deck,
+          cefr,
+          state: 'new',
+          stability: 0,
+          difficulty: 0,
+          elapsedDays: 0,
+          scheduledDays: 0,
+          reps: 0,
+          lapses: 0,
+          lastReview: null,
+          due: now - 1000,
+        };
+        const nextState = { ...state, updatedAt: Math.max(now, (state.updatedAt || 0) + 1), cards: [newCard, ...state.cards] };
+        atomicWriteJson(join(dataDir, 'mcp-state.json'), nextState);
+        enqueueMcpCommand(dataDir, { type: 'add_flashcard', payload: newCard }, now);
+        return { added: true, syncedToInbox: true, card: newCard };
+      });
     }
 
     case 'review_flashcard': {
@@ -594,45 +695,49 @@ export function executeTool(name, args = {}, options = {}) {
         throw new Error('rating must be an integer 1, 2, 3, or 4.');
       }
       const rating = rawRating;
-      const target = state.cards.find(
-        (c) =>
-          (args.cardId && c.id === args.cardId) ||
-          (args.word && String(c.word || '').toLowerCase() === String(args.word).trim().toLowerCase())
-      );
-      if (!target) throw new Error('Flashcard not found in synced T-English state.');
-      const updated = scheduleFsrsCard(target, rating, now, state.settings.desiredRetention || 0.9);
-      const todayKey = todayIsoDate(now);
-      const nextLog = {
-        ...(state.stats.dailyActivityLog || {}),
-        [todayKey]: Number(state.stats.dailyActivityLog?.[todayKey] || 0) + 1,
-      };
-      const nextState = {
-        ...state,
-        updatedAt: Math.max(now, (state.updatedAt || 0) + 1),
-        cards: state.cards.map((c) => (c.id === target.id ? updated : c)),
-        stats: {
-          ...state.stats,
-          dailyMinutesDone: Number(state.stats.dailyMinutesDone || 0) + 1,
-          immersionMinutes: Number(state.stats.immersionMinutes || 0) + 1,
-          xpTotal: Number(state.stats.xpTotal || 0) + (rating >= 3 ? 15 : 5),
-          lastActiveDate: todayKey,
-          dailyActivityLog: nextLog,
-        },
-      };
-      atomicWriteJson(join(dataDir, 'mcp-state.json'), nextState);
-      enqueueMcpCommand(dataDir, { type: 'review_flashcard', payload: { cardId: target.id, rating } }, now);
-      return {
-        reviewed: true,
-        word: updated.word,
-        rating,
-        newState: updated.state,
-        stabilityDays: updated.stability,
-        scheduledDays: updated.scheduledDays,
-        nextDueIso: new Date(updated.due).toISOString(),
-      };
+      return withStateLock(dataDir, () => {
+        const state = readMcpState(dataDir);
+        const target = state.cards.find(
+          (c) =>
+            (args.cardId && c.id === args.cardId) ||
+            (args.word && String(c.word || '').toLowerCase() === String(args.word).trim().toLowerCase())
+        );
+        if (!target) throw new Error('Flashcard not found in synced T-English state.');
+        const updated = scheduleFsrsCard(target, rating, now, state.settings.desiredRetention || 0.9);
+        const todayKey = todayIsoDate(now);
+        const nextLog = {
+          ...(state.stats.dailyActivityLog || {}),
+          [todayKey]: Number(state.stats.dailyActivityLog?.[todayKey] || 0) + 1,
+        };
+        const nextState = {
+          ...state,
+          updatedAt: Math.max(now, (state.updatedAt || 0) + 1),
+          cards: state.cards.map((c) => (c.id === target.id ? updated : c)),
+          stats: {
+            ...state.stats,
+            dailyMinutesDone: Number(state.stats.dailyMinutesDone || 0) + 1,
+            immersionMinutes: Number(state.stats.immersionMinutes || 0) + 1,
+            xpTotal: Number(state.stats.xpTotal || 0) + (rating >= 3 ? 15 : 5),
+            lastActiveDate: todayKey,
+            dailyActivityLog: nextLog,
+          },
+        };
+        atomicWriteJson(join(dataDir, 'mcp-state.json'), nextState);
+        enqueueMcpCommand(dataDir, { type: 'review_flashcard', payload: { cardId: target.id, rating } }, now);
+        return {
+          reviewed: true,
+          word: updated.word,
+          rating,
+          newState: updated.state,
+          stabilityDays: updated.stability,
+          scheduledDays: updated.scheduledDays,
+          nextDueIso: new Date(updated.due).toISOString(),
+        };
+      });
     }
 
     case 'trigger_vocab_hud': {
+      const state = readMcpState(dataDir);
       const card = args.word
         ? state.cards.find((c) => String(c.word || '').toLowerCase() === String(args.word).trim().toLowerCase())
         : state.cards.find((c) => c.state === 'new' || c.due <= now) || state.cards[0];
@@ -774,14 +879,17 @@ export function executeTool(name, args = {}, options = {}) {
         comprehensionQuiz: [],
         discussionQuestions: [`What is the main takeaway from "${title}"?`],
       };
-      const nextState = {
-        ...state,
-        updatedAt: Math.max(now, (state.updatedAt || 0) + 1),
-        customArticles: [article, ...state.customArticles].slice(0, 30),
-      };
-      atomicWriteJson(join(dataDir, 'mcp-state.json'), nextState);
-      enqueueMcpCommand(dataDir, { type: 'import_article', payload: article }, now);
-      return { imported: true, articleId: article.id, sentenceCount: article.sentences.length };
+      return withStateLock(dataDir, () => {
+        const state = readMcpState(dataDir);
+        const nextState = {
+          ...state,
+          updatedAt: Math.max(now, (state.updatedAt || 0) + 1),
+          customArticles: [article, ...state.customArticles].slice(0, 30),
+        };
+        atomicWriteJson(join(dataDir, 'mcp-state.json'), nextState);
+        enqueueMcpCommand(dataDir, { type: 'import_article', payload: article }, now);
+        return { imported: true, articleId: article.id, sentenceCount: article.sentences.length };
+      });
     }
 
     default:

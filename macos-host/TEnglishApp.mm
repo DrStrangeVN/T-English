@@ -12,7 +12,8 @@ static BOOL IsAllowedNativeURL(NSURL *url) {
     if ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"] ||
         [host isEqualToString:@"::1"] || [host isEqualToString:@"[::1]"] ||
         [host isEqualToString:@"api.openai.com"] || [host isEqualToString:@"generativelanguage.googleapis.com"] ||
-        [host isEqualToString:@"api.anthropic.com"] || [host isEqualToString:@"openrouter.ai"]) return YES;
+        [host isEqualToString:@"api.anthropic.com"] || [host isEqualToString:@"openrouter.ai"] ||
+        [host isEqualToString:@"api.deepseek.com"] || [host isEqualToString:@"api.groq.com"]) return YES;
     struct in_addr address;
     return inet_pton(AF_INET, host.UTF8String ?: "", &address) == 1 &&
         (ntohl(address.s_addr) & 0xffc00000U) == 0x64400000U;
@@ -357,6 +358,7 @@ static BOOL LocalVieneuPortInUse(void) {
         }
         NSDictionary *payload = @{
             @"requestId": requestId,
+            @"dataDir": dir,
             @"statePath": statePath,
             @"inboxPath": legacyInboxPath,
             @"inboxDir": inboxDir,

@@ -9,7 +9,7 @@ import {
   type TEnglishState,
   type ThemeMode,
 } from '../../core/storage/db';
-import { testAIConnection, type AIProvider } from '../../core/ai/tutorService';
+import { fetchAvailableAiModels, testAIConnection, type AIProvider } from '../../core/ai/tutorService';
 import type { FsrsCard } from '../../core/fsrs/fsrsEngine';
 import { exportCardsToAnkiCsv } from '../../core/fsrs/fsrsEngine';
 import {
@@ -71,35 +71,88 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     state: 'idle' | 'checking' | 'ok' | 'error';
     message: string;
   }>({ state: 'idle', message: '' });
+  const [discoveredModels, setDiscoveredModels] = useState<string[]>([]);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [modelDiscoverStatus, setModelDiscoverStatus] = useState<{
+    state: 'idle' | 'loading' | 'ok' | 'error';
+    message: string;
+  }>({ state: 'idle', message: '' });
+  const modelFetchSeqRef = useRef(0);
   const [mcpStatus, setMcpStatus] = useState<MacMcpBridgeStatus | null>(null);
 
   useEffect(() => {
     void requestMcpStatusFromMacHost().then(setMcpStatus);
   }, []);
 
+  useEffect(() => {
+    modelFetchSeqRef.current += 1;
+    setLoadingModels(false);
+    setDiscoveredModels([]);
+    setModelDiscoverStatus({ state: 'idle', message: '' });
+  }, [settings.aiConfig.provider, settings.aiConfig.baseUrl, settings.aiConfig.ollamaUrl]);
+
   const mcpSnippetJson = useMemo(() => {
     const serverPath =
       mcpStatus?.mcpServerPath ||
       '/Applications/T-English.app/Contents/Resources/mcp-server/t-english-mcp.mjs';
+    const serverEntry: {
+      command: string;
+      args: string[];
+      env?: Record<string, string>;
+    } = {
+      command: 'node',
+      args: [serverPath],
+    };
+    if (mcpStatus?.dataDir) {
+      serverEntry.env = { T_ENGLISH_DATA_DIR: mcpStatus.dataDir };
+    }
     return JSON.stringify(
       {
         mcpServers: {
-          't-english': {
-            command: 'node',
-            args: [serverPath],
-          },
+          't-english': serverEntry,
         },
       },
       null,
       2
     );
-  }, [mcpStatus?.mcpServerPath]);
+  }, [mcpStatus?.mcpServerPath, mcpStatus?.dataDir]);
 
   const handleTestAI = async () => {
     setAiTestStatus({ state: 'checking', message: 'Đang kiểm tra kết nối AI Provider...' });
     const res = await testAIConnection(settings.aiConfig);
     setAiTestStatus({ state: res.ok ? 'ok' : 'error', message: res.message });
     onShowToast(res.message);
+  };
+
+  const handleFetchModels = async (overrideConfig?: AppSettings['aiConfig']) => {
+    const cfg = overrideConfig ?? settingsRef.current.aiConfig;
+    if (cfg.provider === 'builtin' || loadingModels) return;
+    const seq = ++modelFetchSeqRef.current;
+    setLoadingModels(true);
+    setModelDiscoverStatus({ state: 'loading', message: 'Đang nạp danh sách model khả dụng...' });
+    try {
+      const res = await fetchAvailableAiModels(cfg);
+      if (seq !== modelFetchSeqRef.current) return;
+      if (res.ok && res.models.length > 0) {
+        setDiscoveredModels(res.models);
+        const latestCfg = settingsRef.current.aiConfig;
+        if (latestCfg.provider === cfg.provider && (!latestCfg.model.trim() || !res.models.includes(latestCfg.model.trim()))) {
+          onUpdateSettings({
+            aiConfig: { ...latestCfg, model: res.models[0] },
+          });
+        }
+        setModelDiscoverStatus({ state: 'ok', message: res.message });
+        onShowToast(res.message);
+      } else {
+        setDiscoveredModels([]);
+        setModelDiscoverStatus({ state: res.ok ? 'idle' : 'error', message: res.message });
+        onShowToast(res.message);
+      }
+    } finally {
+      if (seq === modelFetchSeqRef.current) {
+        setLoadingModels(false);
+      }
+    }
   };
 
   const handleSyncMcpNow = async () => {
@@ -777,19 +830,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
               <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>Preset nhanh:</span>
               {[
-                { label: 'agy-forge Local (:24180)', url: 'http://127.0.0.1:24180/v1', model: 'gpt-4o-mini' },
+                { label: 'agy-forge Local (:24180)', url: 'http://127.0.0.1:24180/v1', model: 'codex-gpt-6.1-terra' },
                 { label: 'LM Studio (:1234)', url: 'http://127.0.0.1:1234/v1', model: 'local-model' },
                 { label: 'OpenRouter', url: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini' },
+                { label: 'DeepSeek', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+                { label: 'Groq', url: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
               ].map((pr) => (
                 <button
                   key={pr.url}
                   type="button"
                   className={`gb sm ${settings.aiConfig.baseUrl === pr.url ? 'hl' : ''}`}
-                  onClick={() =>
+                  onClick={() => {
+                    setDiscoveredModels([]);
+                    setModelDiscoverStatus({ state: 'idle', message: '' });
                     onUpdateSettings({
                       aiConfig: { ...settings.aiConfig, baseUrl: pr.url, model: pr.model },
-                    })
-                  }
+                    });
+                  }}
                 >
                   {pr.label}
                 </button>
@@ -859,6 +916,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         )}
 
+        {settings.aiConfig.provider !== 'builtin' && discoveredModels.length > 0 && (
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <span style={{ fontSize: 12, color: 'var(--muted)' }}>
+              Chọn nhanh Model khả dụng ({discoveredModels.length} models đã nạp)
+            </span>
+            <select
+              id="settings-ai-discovered-model"
+              name="aiDiscoveredModel"
+              aria-label="Chọn Model AI từ danh sách đã nạp"
+              className="input-field mono"
+              value={discoveredModels.includes(settings.aiConfig.model) ? settings.aiConfig.model : ''}
+              onChange={(e) => {
+                if (e.target.value) {
+                  onUpdateSettings({ aiConfig: { ...settings.aiConfig, model: e.target.value } });
+                }
+              }}
+            >
+              {!discoveredModels.includes(settings.aiConfig.model) && (
+                <option value="">-- Đang dùng tùy chỉnh: {settings.aiConfig.model || '(chưa nhập)'} --</option>
+              )}
+              {discoveredModels.map((modelId) => (
+                <option key={modelId} value={modelId}>
+                  {modelId}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <button
             type="button"
@@ -869,6 +955,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <IconSparkles size={13} />
             <span>{aiTestStatus.state === 'checking' ? 'Đang kiểm tra...' : 'Kiểm tra kết nối AI'}</span>
           </button>
+          {settings.aiConfig.provider !== 'builtin' && (
+            <button
+              type="button"
+              className="gb sm"
+              disabled={loadingModels}
+              onClick={() => void handleFetchModels()}
+            >
+              <span>{loadingModels ? 'Đang nạp model...' : 'Nạp danh sách Model'}</span>
+            </button>
+          )}
+          {modelDiscoverStatus.message && (
+            <span
+              className="tag"
+              style={{
+                color: modelDiscoverStatus.state === 'ok' ? 'var(--green)' : modelDiscoverStatus.state === 'error' ? 'var(--rose)' : 'var(--cyan)',
+                background: modelDiscoverStatus.state === 'ok' ? 'var(--green-s)' : modelDiscoverStatus.state === 'error' ? 'var(--rose-s)' : 'var(--cyan-s)',
+              }}
+            >
+              {modelDiscoverStatus.message}
+            </span>
+          )}
           {aiTestStatus.message && (
             <span
               className="tag"

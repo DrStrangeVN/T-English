@@ -57,6 +57,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
   }, [open]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
   const items = useMemo(() => {
     if (!open) return [];
     const q = deferredQuery.trim().toLowerCase();
@@ -347,7 +359,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               setSelectedIdx(0);
             }}
             onKeyDown={(e) => {
-              if (e.key === 'Escape') onClose();
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                onClose();
+                return;
+              }
               if (e.key === 'ArrowDown') {
                 e.preventDefault();
                 setSelectedIdx((i) => Math.min(items.length - 1, i + 1));

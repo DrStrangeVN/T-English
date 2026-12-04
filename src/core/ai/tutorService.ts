@@ -82,6 +82,12 @@ export interface AIConnectionTestResult {
   message: string;
 }
 
+export interface AIModelDiscoveryResult {
+  ok: boolean;
+  models: string[];
+  message: string;
+}
+
 export function parseJsonSafe<T extends Record<string, unknown>>(raw: string): T | null {
   if (!raw || typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -644,6 +650,167 @@ export async function testAIConnection(config: AIConfig): Promise<AIConnectionTe
     latencyMs,
     message: res.reason,
   };
+}
+
+function decodeDiscoveryText(resp: { text: string; buffer: ArrayBuffer }): string {
+  if (resp.text) return resp.text;
+  if (resp.buffer && resp.buffer.byteLength > 0) {
+    try {
+      return new TextDecoder().decode(resp.buffer);
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+function dedupeModelIds(ids: Array<string | undefined | null>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of ids) {
+    const clean = typeof raw === 'string' ? raw.trim() : '';
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+/**
+ * Discovers live model IDs from OpenAI-Compatible gateways (agy-forge :24180, LM Studio, OpenRouter, DeepSeek, Groq),
+ * Local Ollama (/api/tags), OpenAI, Gemini, and Claude via nativeHttpRequest (zero-CORS on macOS).
+ */
+export async function fetchAvailableAiModels(config: AIConfig): Promise<AIModelDiscoveryResult> {
+  if (config.provider === 'builtin') {
+    return {
+      ok: true,
+      models: [],
+      message: 'Built-in Offline Engine (24 quy tắc ngữ pháp) chạy trực tiếp, không cần nạp model ngoài.',
+    };
+  }
+
+  let url = '';
+  const headers: Record<string, string> = {};
+  let label = config.provider.toUpperCase();
+
+  if (config.provider === 'openai-compatible') {
+    const rawBase = (config.baseUrl || 'http://127.0.0.1:24180/v1').trim().replace(/\/+$/, '');
+    if (!rawBase) {
+      return { ok: false, models: [], message: 'Chưa cấu hình Base URL (VD: http://127.0.0.1:24180/v1)' };
+    }
+    const cleanBase = rawBase.replace(/\/chat\/completions$/i, '').replace(/\/models$/i, '');
+    url = `${cleanBase}/models`;
+    if (config.apiKey.trim()) headers.Authorization = `Bearer ${config.apiKey.trim()}`;
+    label = 'Gateway';
+  } else if (config.provider === 'ollama') {
+    const rawBase = (config.ollamaUrl || 'http://127.0.0.1:11434').trim().replace(/\/+$/, '');
+    if (!rawBase) {
+      return { ok: false, models: [], message: 'Chưa cấu hình Ollama Endpoint (VD: http://127.0.0.1:11434)' };
+    }
+    const cleanBase = rawBase.replace(/\/api\/chat$/i, '').replace(/\/api\/tags$/i, '');
+    url = `${cleanBase}/api/tags`;
+    label = 'Ollama';
+  } else if (config.provider === 'openai') {
+    if (!config.apiKey.trim()) {
+      return { ok: false, models: [], message: 'Chưa nhập OpenAI API Key' };
+    }
+    url = 'https://api.openai.com/v1/models';
+    headers.Authorization = `Bearer ${config.apiKey.trim()}`;
+    label = 'OpenAI';
+  } else if (config.provider === 'gemini') {
+    if (!config.apiKey.trim()) {
+      return { ok: false, models: [], message: 'Chưa nhập Gemini API Key' };
+    }
+    url = 'https://generativelanguage.googleapis.com/v1beta/models';
+    headers['x-goog-api-key'] = config.apiKey.trim();
+    label = 'Gemini';
+  } else if (config.provider === 'claude') {
+    if (!config.apiKey.trim()) {
+      return { ok: false, models: [], message: 'Chưa nhập Anthropic Claude API Key' };
+    }
+    url = 'https://api.anthropic.com/v1/models';
+    headers['x-api-key'] = config.apiKey.trim();
+    headers['anthropic-version'] = '2023-06-01';
+    label = 'Claude';
+  } else {
+    return { ok: false, models: [], message: 'AI Provider không được hỗ trợ' };
+  }
+
+  const resp = await nativeHttpRequest({
+    url,
+    method: 'GET',
+    headers,
+    timeoutMs: 8_000,
+    eventChannel: 'http',
+  });
+
+  if (!resp.ok) {
+    const reason =
+      resp.status > 0
+        ? `${label} HTTP ${resp.status}`
+        : resp.error
+          ? `${label}: ${resp.error}`
+          : `Không thể kết nối tới ${label}`;
+    return { ok: false, models: [], message: reason };
+  }
+
+  const bodyText = decodeDiscoveryText(resp);
+  try {
+    const parsed = JSON.parse(bodyText) as
+      | {
+          data?: Array<string | { id?: string; name?: string }>;
+          models?: Array<string | { id?: string; name?: string; model?: string; supportedGenerationMethods?: string[] }>;
+        }
+      | Array<string | { id?: string; name?: string }>;
+
+    let models: string[] = [];
+    if (config.provider === 'ollama') {
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.models) ? parsed.models : [];
+      models = dedupeModelIds(
+        list.map((item) => (typeof item === 'string' ? item : item?.name || (item as { model?: string })?.model || item?.id))
+      );
+    } else if (config.provider === 'gemini') {
+      const list = !Array.isArray(parsed) && Array.isArray(parsed?.models) ? parsed.models : [];
+      const usable = list.filter((item) => {
+        if (typeof item === 'string') return true;
+        if (!Array.isArray(item?.supportedGenerationMethods)) return true;
+        return item.supportedGenerationMethods.includes('generateContent');
+      });
+      models = dedupeModelIds(
+        usable.map((item) => {
+          const raw = typeof item === 'string' ? item : item?.name || item?.id || '';
+          return raw.replace(/^models\//, '');
+        })
+      );
+    } else {
+      const list = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.data)
+          ? parsed.data
+          : Array.isArray(parsed?.models)
+            ? parsed.models
+            : [];
+      models = dedupeModelIds(
+        list.map((item) => (typeof item === 'string' ? item : item?.id || item?.name))
+      );
+    }
+
+    if (models.length === 0) {
+      return {
+        ok: true,
+        models: [],
+        message: `${label} kết nối thành công nhưng chưa có model nào khả dụng.`,
+      };
+    }
+
+    return {
+      ok: true,
+      models,
+      message: `Đã nạp ${models.length} model từ ${label}.`,
+    };
+  } catch {
+    return { ok: false, models: [], message: `${label} trả về danh sách model JSON không hợp lệ.` };
+  }
 }
 
 /**

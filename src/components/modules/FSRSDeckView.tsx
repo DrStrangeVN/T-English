@@ -101,7 +101,7 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
   onLaunchTutorWithWords,
   onShowToast,
 }) => {
-  const [mode, setMode] = useState<'review' | 'quiz' | 'notify' | 'manage' | 'roots'>('review');
+  const [mode, setMode] = useState<'review' | 'quiz' | 'match' | 'notify' | 'manage' | 'roots'>('review');
   const [viewType, setViewType] = useState<'list' | 'grid'>('list');
   const [revealed, setRevealed] = useState(false);
   const [typingRecall, setTypingRecall] = useState(false);
@@ -122,8 +122,7 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
   const [editIpa, setEditIpa] = useState('');
   const [editCloze, setEditCloze] = useState('');
 
-  // Quiz Sprint state (Classic 4-Choice + Speed Match Board)
-  const [quizStyle, setQuizStyle] = useState<'choice' | 'match'>('choice');
+  // Quiz Sprint & Speed Match Board state
   const [quizIdx, setQuizIdx] = useState(0);
   const [quizPicked, setQuizPicked] = useState<string | null>(null);
   const [quizScore, setQuizScore] = useState(0);
@@ -241,11 +240,11 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
   }, [matchBoardCards, matchRound]);
 
   useEffect(() => {
-    if (mode !== 'quiz' || quizStyle !== 'match') return;
+    if (mode !== 'match') return;
     if (matchBoardCards.length > 0 && matchedIds.length >= matchBoardCards.length) return;
     const id = window.setInterval(() => setMatchSeconds((s) => s + 1), 1000);
     return () => window.clearInterval(id);
-  }, [mode, quizStyle, matchedIds.length, matchBoardCards.length]);
+  }, [mode, matchedIds.length, matchBoardCards.length]);
 
   const activeQuizCard = quizPool[quizIdx % Math.max(1, quizPool.length)] ?? null;
   const quizChoices = useMemo(
@@ -490,6 +489,18 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
           <button type="button" className={mode === 'quiz' ? 'on' : ''} onClick={() => setMode('quiz')}>
             <IconZap size={12} />
             <span>Quiz Sprint</span>
+          </button>
+          <button
+            type="button"
+            className={mode === 'match' ? 'on' : ''}
+            onClick={() => {
+              setMode('match');
+              if (matchBoardIds.length === 0 || matchedIds.length >= matchBoardCards.length) {
+                startMatchRound(matchRound);
+              }
+            }}
+          >
+            <span>Ghép cặp tốc độ</span>
           </button>
           <button type="button" className={mode === 'notify' ? 'on' : ''} onClick={() => setMode('notify')}>
             <IconBellRing size={12} />
@@ -962,243 +973,244 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
           </div>
         )
       ) : mode === 'quiz' ? (
-        /* MODE 2: ACTIVE VOCAB QUIZ SPRINT (4-Choice + Speed Match Board) */
+        /* MODE 2: ACTIVE VOCAB QUIZ SPRINT (4-Choice) */
         activeQuizCard ? (
           <div className="bento-card-hero" style={{ maxWidth: 780, width: '100%', margin: '0 auto', gap: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-              <div className="seg">
-                <button
-                  type="button"
-                  className={quizStyle === 'choice' ? 'on' : ''}
-                  onClick={() => setQuizStyle('choice')}
-                >
-                  Trắc nghiệm 4 đáp án
-                </button>
-                <button
-                  type="button"
-                  className={quizStyle === 'match' ? 'on' : ''}
-                  onClick={() => {
-                    if (quizStyle !== 'match') {
-                      setQuizStyle('match');
-                      if (matchBoardIds.length === 0 || matchedIds.length >= matchBoardCards.length) {
-                        startMatchRound(matchRound);
-                      }
-                    }
-                  }}
-                >
-                  Ghép cặp tốc độ (Match)
-                </button>
-              </div>
+              <span className="pill-stat cyan">Quiz Sprint · Câu {(quizIdx % quizPool.length) + 1}/{quizPool.length}</span>
               <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                 <span className="pill-stat green">Đúng: {quizScore}</span>
                 <span className="pill-stat amber">Combo: {quizStreak}x</span>
-                {quizStyle === 'match' && (
-                  <>
-                    <span className="pill-stat cyan mono">{matchSeconds}s</span>
-                    {matchBestSec !== null && (
-                      <span className="tag mono">Kỷ lục: {matchBestSec}s</span>
-                    )}
-                  </>
-                )}
+                <button
+                  type="button"
+                  className="gb sm"
+                  onClick={() => speakEnglish(activeQuizCard.word)}
+                >
+                  <IconVolume size={13} />
+                  <span>Nghe phát âm</span>
+                </button>
               </div>
             </div>
 
-            {quizStyle === 'choice' ? (
-              <>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                  <span className="pill-stat cyan">Quiz Sprint · Câu {(quizIdx % quizPool.length) + 1}/{quizPool.length}</span>
+            <div style={{ textAlign: 'center', padding: '16px 12px', borderRadius: 16, background: 'var(--raised)', border: '1px solid var(--line)' }}>
+              <div style={{ fontSize: 28, fontWeight: 760, letterSpacing: '-0.025em' }}>{activeQuizCard.word}</div>
+              <div className="mono" style={{ fontSize: 13, color: 'var(--cyan)', marginTop: 3 }}>
+                {activeQuizCard.ipa} · {activeQuizCard.pos} · {activeQuizCard.cefr}
+              </div>
+              <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 8 }}>
+                &ldquo;{activeQuizCard.clozeSentence.replace(/\{\{|\}\}/g, '')}&rdquo;
+              </div>
+            </div>
+
+            <div className="grid2">
+              {quizChoices.map((ch) => {
+                const showRes = quizPicked !== null;
+                const isPicked = quizPicked === ch.cardId;
+                const cls = showRes
+                  ? ch.isCorrect
+                    ? 'is-correct'
+                    : isPicked
+                      ? 'is-wrong'
+                      : ''
+                  : '';
+                return (
                   <button
+                    key={ch.cardId}
                     type="button"
-                    className="gb sm"
-                    onClick={() => speakEnglish(activeQuizCard.word)}
+                    className={`vocab-choice-btn ${cls}`}
+                    style={{ padding: '12px 14px', fontSize: 13.5 }}
+                    onClick={() => {
+                      if (quizPicked) return;
+                      setQuizPicked(ch.cardId);
+                      if (ch.isCorrect) {
+                        playSuccessSound();
+                        setQuizScore((s) => s + 1);
+                        setQuizStreak((s) => s + 1);
+                        onRateCard(activeQuizCard.id, 3);
+                      } else {
+                        playErrorSound();
+                        setQuizStreak(0);
+                        onRateCard(activeQuizCard.id, 1);
+                      }
+                    }}
                   >
-                    <IconVolume size={13} />
-                    <span>Nghe phát âm</span>
+                    <span>{ch.meaningVi}</span>
+                    {showRes && ch.isCorrect && <IconCheck size={14} />}
                   </button>
-                </div>
+                );
+              })}
+            </div>
 
-                <div style={{ textAlign: 'center', padding: '16px 12px', borderRadius: 16, background: 'var(--raised)', border: '1px solid var(--line)' }}>
-                  <div style={{ fontSize: 28, fontWeight: 760, letterSpacing: '-0.025em' }}>{activeQuizCard.word}</div>
-                  <div className="mono" style={{ fontSize: 13, color: 'var(--cyan)', marginTop: 3 }}>
-                    {activeQuizCard.ipa} · {activeQuizCard.pos} · {activeQuizCard.cefr}
-                  </div>
-                  <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 8 }}>
-                    &ldquo;{activeQuizCard.clozeSentence.replace(/\{\{|\}\}/g, '')}&rdquo;
-                  </div>
+            {quizPicked && (
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+                  <b>Mẹo nhớ:</b> {activeQuizCard.mnemonic}
                 </div>
+                <button
+                  type="button"
+                  className="pb sm"
+                  onClick={() => {
+                    setQuizPicked(null);
+                    setQuizIdx((i) => i + 1);
+                    const nextCard = quizPool[(quizIdx + 1) % quizPool.length];
+                    if (nextCard) speakEnglish(nextCard.word);
+                  }}
+                >
+                  Câu tiếp theo →
+                </button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="bento-card" style={{ padding: 28, textAlign: 'center', alignItems: 'center' }}>
+            <div style={{ fontSize: 15, fontWeight: 680 }}>Kho thẻ đang trống</div>
+            <div style={{ fontSize: 13, color: 'var(--muted)' }}>Thêm ít nhất 1 thẻ FSRS để bắt đầu Quiz Sprint.</div>
+          </div>
+        )
+      ) : mode === 'match' ? (
+        /* MODE 3: SPEED MATCH BOARD (Quizlet Match inspired) */
+        matchBoardCards.length > 0 ? (
+          <div className="bento-card-hero" style={{ maxWidth: 780, width: '100%', margin: '0 auto', gap: 16 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              <span className="pill-stat cyan">
+                Speed Match Board · {matchedIds.length}/{matchBoardCards.length} cặp
+              </span>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                <span className="pill-stat green">Đúng: {quizScore}</span>
+                <span className="pill-stat amber">Combo: {quizStreak}x</span>
+                <span className="pill-stat cyan mono">{matchSeconds}s</span>
+                {matchBestSec !== null && (
+                  <span className="tag mono">Kỷ lục: {matchBestSec}s</span>
+                )}
+                <button
+                  type="button"
+                  className="gb sm"
+                  onClick={() => {
+                    const nextRound = matchRound + 1;
+                    setMatchRound(nextRound);
+                    startMatchRound(nextRound);
+                  }}
+                >
+                  Đổi bộ thẻ
+                </button>
+              </div>
+            </div>
 
-                <div className="grid2">
-                  {quizChoices.map((ch) => {
-                    const showRes = quizPicked !== null;
-                    const isPicked = quizPicked === ch.cardId;
-                    const cls = showRes
-                      ? ch.isCorrect
-                        ? 'is-correct'
-                        : isPicked
-                          ? 'is-wrong'
-                          : ''
-                      : '';
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+                Chọn 1 từ tiếng Anh bên trái rồi ghép với nghĩa tiếng Việt tương ứng bên phải ({matchedIds.length}/{matchBoardCards.length} cặp).
+              </div>
+              <div className="grid2">
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {matchBoardCards.map((c) => {
+                    const isMatched = matchedIds.includes(c.id);
+                    const isSel = selectedMatchWordId === c.id;
                     return (
                       <button
-                        key={ch.cardId}
+                        key={`mw-${c.id}`}
                         type="button"
-                        className={`vocab-choice-btn ${cls}`}
-                        style={{ padding: '12px 14px', fontSize: 13.5 }}
+                        disabled={isMatched}
+                        className={`vocab-choice-btn ${isMatched ? 'is-correct' : ''}`}
+                        style={{
+                          borderColor: isSel ? 'var(--cyan)' : undefined,
+                          background: isSel ? 'var(--cyan-s)' : undefined,
+                          opacity: isMatched ? 0.55 : 1,
+                        }}
                         onClick={() => {
-                          if (quizPicked) return;
-                          setQuizPicked(ch.cardId);
-                          if (ch.isCorrect) {
-                            playSuccessSound();
-                            setQuizScore((s) => s + 1);
-                            setQuizStreak((s) => s + 1);
-                            onRateCard(activeQuizCard.id, 3);
-                          } else {
-                            playErrorSound();
-                            setQuizStreak(0);
-                            onRateCard(activeQuizCard.id, 1);
-                          }
+                          setSelectedMatchWordId(c.id);
+                          speakEnglish(c.word);
                         }}
                       >
-                        <span>{ch.meaningVi}</span>
-                        {showRes && ch.isCorrect && <IconCheck size={14} />}
+                        <span style={{ fontWeight: 680 }}>{c.word}</span>
+                        <span className="mono" style={{ fontSize: 11, color: 'var(--cyan)' }}>{c.ipa}</span>
                       </button>
                     );
                   })}
                 </div>
-
-                {quizPicked && (
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-                    <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-                      <b>Mẹo nhớ:</b> {activeQuizCard.mnemonic}
-                    </div>
-                    <button
-                      type="button"
-                      className="pb sm"
-                      onClick={() => {
-                        setQuizPicked(null);
-                        setQuizIdx((i) => i + 1);
-                        const nextCard = quizPool[(quizIdx + 1) % quizPool.length];
-                        if (nextCard) speakEnglish(nextCard.word);
-                      }}
-                    >
-                      Câu tiếp theo →
-                    </button>
-                  </div>
-                )}
-              </>
-            ) : (
-              /* SPEED MATCH BOARD (Quizlet Match inspired) */
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-                  Chọn 1 từ tiếng Anh bên trái rồi ghép với nghĩa tiếng Việt tương ứng bên phải ({matchedIds.length}/{matchBoardCards.length} cặp).
-                </div>
-                <div className="grid2">
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    {matchBoardCards.map((c) => {
-                      const isMatched = matchedIds.includes(c.id);
-                      const isSel = selectedMatchWordId === c.id;
-                      return (
-                        <button
-                          key={`mw-${c.id}`}
-                          type="button"
-                          disabled={isMatched}
-                          className={`vocab-choice-btn ${isMatched ? 'is-correct' : ''}`}
-                          style={{
-                            borderColor: isSel ? 'var(--cyan)' : undefined,
-                            background: isSel ? 'var(--cyan-s)' : undefined,
-                            opacity: isMatched ? 0.55 : 1,
-                          }}
-                          onClick={() => {
-                            setSelectedMatchWordId(c.id);
-                            speakEnglish(c.word);
-                          }}
-                        >
-                          <span style={{ fontWeight: 680 }}>{c.word}</span>
-                          <span className="mono" style={{ fontSize: 11, color: 'var(--cyan)' }}>{c.ipa}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                    {shuffledMatchMeanings.map((c) => {
-                      const isMatched = matchedIds.includes(c.id);
-                      const isWrong = matchWrongId === c.id;
-                      return (
-                        <button
-                          key={`mm-${c.id}`}
-                          type="button"
-                          disabled={isMatched}
-                          className={`vocab-choice-btn ${isMatched ? 'is-correct' : isWrong ? 'is-wrong' : ''}`}
-                          style={{ opacity: isMatched ? 0.55 : 1 }}
-                          onClick={() => {
-                            if (!selectedMatchWordId) {
-                              onShowToast('Chọn một từ tiếng Anh bên trái trước nhé!');
-                              return;
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {shuffledMatchMeanings.map((c) => {
+                    const isMatched = matchedIds.includes(c.id);
+                    const isWrong = matchWrongId === c.id;
+                    return (
+                      <button
+                        key={`mm-${c.id}`}
+                        type="button"
+                        disabled={isMatched}
+                        className={`vocab-choice-btn ${isMatched ? 'is-correct' : isWrong ? 'is-wrong' : ''}`}
+                        style={{ opacity: isMatched ? 0.55 : 1 }}
+                        onClick={() => {
+                          if (!selectedMatchWordId) {
+                            onShowToast('Chọn một từ tiếng Anh bên trái trước nhé!');
+                            return;
+                          }
+                          if (selectedMatchWordId === c.id) {
+                            playSuccessSound();
+                            const nextMatched = matchedIds.includes(c.id) ? matchedIds : [...matchedIds, c.id];
+                            setMatchedIds(nextMatched);
+                            setSelectedMatchWordId(null);
+                            setQuizScore((s) => s + 1);
+                            setQuizStreak((s) => s + 1);
+                            onRateCard(c.id, 3);
+                            if (nextMatched.length >= matchBoardCards.length && matchBoardCards.length > 0) {
+                              setMatchBestSec((best) => (best === null ? matchSeconds : Math.min(best, matchSeconds)));
                             }
-                            if (selectedMatchWordId === c.id) {
-                              playSuccessSound();
-                              const nextMatched = matchedIds.includes(c.id) ? matchedIds : [...matchedIds, c.id];
-                              setMatchedIds(nextMatched);
-                              setSelectedMatchWordId(null);
-                              setQuizScore((s) => s + 1);
-                              setQuizStreak((s) => s + 1);
-                              onRateCard(c.id, 3);
-                              if (nextMatched.length >= matchBoardCards.length && matchBoardCards.length > 0) {
-                                setMatchBestSec((best) => (best === null ? matchSeconds : Math.min(best, matchSeconds)));
-                              }
-                            } else {
-                              playErrorSound();
-                              setQuizStreak(0);
-                              setMatchMistakes((m) => m + 1);
-                              setMatchWrongId(c.id);
-                              if (matchWrongTimerRef.current) window.clearTimeout(matchWrongTimerRef.current);
-                              matchWrongTimerRef.current = window.setTimeout(() => setMatchWrongId(null), 450);
-                            }
-                          }}
-                        >
-                          <span>{c.meaningVi}</span>
-                          {isMatched && <IconCheck size={14} />}
-                        </button>
-                      );
-                    })}
-                  </div>
+                          } else {
+                            playErrorSound();
+                            setQuizStreak(0);
+                            setMatchMistakes((m) => m + 1);
+                            setMatchWrongId(c.id);
+                            if (matchWrongTimerRef.current) window.clearTimeout(matchWrongTimerRef.current);
+                            matchWrongTimerRef.current = window.setTimeout(() => setMatchWrongId(null), 450);
+                          }
+                        }}
+                      >
+                        <span>{c.meaningVi}</span>
+                        {isMatched && <IconCheck size={14} />}
+                      </button>
+                    );
+                  })}
                 </div>
-                {matchBoardCards.length > 0 && matchedIds.length >= matchBoardCards.length && (
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      padding: '12px 14px',
-                      borderRadius: 12,
-                      background: 'var(--green-s)',
-                      color: 'var(--green)',
-                      fontWeight: 640,
-                      gap: 10,
-                      flexWrap: 'wrap',
+              </div>
+              {matchBoardCards.length > 0 && matchedIds.length >= matchBoardCards.length && (
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '12px 14px',
+                    borderRadius: 12,
+                    background: 'var(--green-s)',
+                    color: 'var(--green)',
+                    fontWeight: 640,
+                    gap: 10,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <span>
+                    Xuất sắc! Hoàn thành bảng ghép cặp trong {matchSeconds} giây
+                    {matchMistakes === 0 ? ' (0 lỗi · Chuẩn xác!)' : ` (${matchMistakes} lần nhầm)`}
+                  </span>
+                  <button
+                    type="button"
+                    className="pb sm"
+                    onClick={() => {
+                      const nextRound = matchRound + 1;
+                      setMatchRound(nextRound);
+                      startMatchRound(nextRound);
                     }}
                   >
-                    <span>
-                      Xuất sắc! Hoàn thành bảng ghép cặp trong {matchSeconds} giây
-                      {matchMistakes === 0 ? ' (0 lỗi · Chuẩn xác!)' : ` (${matchMistakes} lần nhầm)`}
-                    </span>
-                    <button
-                      type="button"
-                      className="pb sm"
-                      onClick={() => {
-                        const nextRound = matchRound + 1;
-                        setMatchRound(nextRound);
-                        startMatchRound(nextRound);
-                      }}
-                    >
-                      Chơi ván mới →
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
+                    Chơi ván mới →
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
-        ) : null
+        ) : (
+          <div className="bento-card" style={{ padding: 28, textAlign: 'center', alignItems: 'center' }}>
+            <div style={{ fontSize: 15, fontWeight: 680 }}>Kho thẻ đang trống</div>
+            <div style={{ fontSize: 13, color: 'var(--muted)' }}>Thêm thẻ từ vựng mới vào FSRS để chơi Speed Match Board.</div>
+          </div>
+        )
       ) : mode === 'notify' ? (
         /* MODE 3: SMART VOCABULARY NOTIFICATION STUDIO (WordBit / Drops Desktop HUD) */
         <div className="split-2">

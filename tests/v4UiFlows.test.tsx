@@ -114,6 +114,63 @@ describe('T-English v4.0 UI Flows: MCP Live Commands, Shortcuts, Match Board, Ph
     expect(screen.getByText(/Đã thêm "island" vào FSRS Deck/i)).toBeTruthy();
   });
 
+  it('closes Command Palette on window-level Escape and keeps Command Palette and ? Shortcuts mutually exclusive', async () => {
+    await act(async () => {
+      render(<App />);
+    });
+
+    // Open Command Palette via Cmd+K
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(await screen.findByRole('dialog', { name: 'Command Palette' })).toBeTruthy();
+
+    // Blur input and fire global window Escape -> must close Command Palette
+    const searchInput = screen.getByLabelText(/Tìm kiếm nhanh từ điển/i);
+    searchInput.blur();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'Command Palette' })).toBeNull();
+
+    // Re-open Command Palette, blur input, press "?" -> closes Palette and opens Shortcuts
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(await screen.findByRole('dialog', { name: 'Command Palette' })).toBeTruthy();
+    screen.getByLabelText(/Tìm kiếm nhanh từ điển/i).blur();
+    fireEvent.keyDown(window, { key: '?' });
+    expect(screen.queryByRole('dialog', { name: 'Command Palette' })).toBeNull();
+    expect(await screen.findByRole('dialog', { name: 'Phím tắt T-English' })).toBeTruthy();
+
+    // While Shortcuts is open, Cmd+K closes Shortcuts and opens Command Palette
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(screen.queryByRole('dialog', { name: 'Phím tắt T-English' })).toBeNull();
+    expect(await screen.findByRole('dialog', { name: 'Command Palette' })).toBeTruthy();
+  });
+
+  it('surfaces Speed Match Board directly in FSRSDeckView top mode tabs without nested clicks', () => {
+    const state = createDefaultState();
+    const onRateCard = vi.fn();
+    render(
+      <FSRSDeckView
+        cards={state.cards}
+        desiredRetention={0.9}
+        aiConfig={state.settings.aiConfig}
+        onRateCard={onRateCard}
+        onAddCard={vi.fn()}
+        onBatchDelete={vi.fn()}
+        onBatchMoveDeck={vi.fn()}
+        onLaunchTutorWithWords={vi.fn()}
+        onShowToast={vi.fn()}
+      />
+    );
+
+    // Top-level mode tab is immediately visible on mount
+    const matchTab = screen.getByRole('button', { name: /Ghép cặp tốc độ/i });
+    fireEvent.click(matchTab);
+    expect(screen.getByText(/Speed Match Board/i)).toBeTruthy();
+
+    const firstCard = state.cards[0];
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(firstCard.word, 'i') }));
+    fireEvent.click(screen.getByRole('button', { name: firstCard.meaningVi }));
+    expect(onRateCard).toHaveBeenCalledWith(firstCard.id, 3);
+  });
+
   it('supports FSRS AI/Lexicon Auto-Fill, Bulk Smart Import, and Speed Match Board', async () => {
     const state = createDefaultState();
     const onAddCard = vi.fn();
@@ -335,5 +392,99 @@ describe('T-English v4.0 UI Flows: MCP Live Commands, Shortcuts, Match Board, Ph
       fireEvent.click(screen.getByRole('button', { name: /Kiểm tra kết nối AI/i }));
     });
     expect(screen.getByText(/Built-in Offline Linguistic Engine/i)).toBeTruthy();
+  });
+
+  it('discovers live AI models via 1-click button + dropdown and embeds T_ENGLISH_DATA_DIR in MCP JSON when host reports dataDir', async () => {
+    const state = createDefaultState();
+    state.settings.aiConfig = {
+      provider: 'openai-compatible',
+      apiKey: '',
+      model: 'gpt-4o-mini',
+      ollamaUrl: 'http://127.0.0.1:11434',
+      baseUrl: 'http://127.0.0.1:24180/v1',
+    };
+
+    // Mock macOS host bridge returning dataDir + HTTP models list
+    const postMessage = vi.fn((msg: { action?: string; requestId?: string; url?: string }) => {
+      if (msg.action === 'getMcpBridgeStatus') {
+        queueMicrotask(() => {
+          window.dispatchEvent(
+            new CustomEvent('tenglish-mcp-status', {
+              detail: {
+                requestId: msg.requestId,
+                dataDir: '/Users/steven/Library/Application Support/T-English',
+                statePath: '/Users/steven/Library/Application Support/T-English/mcp-state.json',
+                inboxPath: '/Users/steven/Library/Application Support/T-English/mcp-inbox.json',
+                mcpServerPath: '/Applications/T-English.app/Contents/Resources/mcp-server/t-english-mcp.mjs',
+                pendingInboxCount: 0,
+                stateExists: true,
+                stateBytes: 4096,
+              },
+            })
+          );
+        });
+      } else if (msg.action === 'nativeHttpRequest' && msg.url === 'http://127.0.0.1:24180/v1/models') {
+        const bodyJson = JSON.stringify({
+          data: [{ id: 'codex-gpt-6.1-terra' }, { id: 'codex-gpt-6.2-sol' }],
+        });
+        const bodyBase64 = btoa(bodyJson);
+        queueMicrotask(() => {
+          window.dispatchEvent(
+            new CustomEvent('tenglish-http-response', {
+              detail: {
+                requestId: msg.requestId,
+                ok: true,
+                status: 200,
+                contentType: 'application/json',
+                bodyBase64,
+              },
+            })
+          );
+        });
+      }
+    });
+    const prevWebkit = (window as unknown as { webkit?: unknown }).webkit;
+    (window as unknown as { webkit?: unknown }).webkit = { messageHandlers: { tenglish: { postMessage } } };
+
+    try {
+      const onUpdateSettings = vi.fn();
+      render(
+        <SettingsView
+          settings={state.settings}
+          cards={state.cards}
+          fullState={state}
+          onUpdateSettings={onUpdateSettings}
+          onShowToast={vi.fn()}
+          onResetAll={vi.fn()}
+        />
+      );
+
+      // Verify MCP JSON snippet includes env.T_ENGLISH_DATA_DIR from macOS host
+      expect(
+        await screen.findByText(/"T_ENGLISH_DATA_DIR": "\/Users\/steven\/Library\/Application Support\/T-English"/i)
+      ).toBeTruthy();
+
+      // Click 1-click "Nạp danh sách Model" and select a real model from dropdown
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Nạp danh sách Model/i }));
+      });
+      const select = (await screen.findByLabelText('Chọn Model AI từ danh sách đã nạp')) as HTMLSelectElement;
+      expect(select.options.length).toBeGreaterThanOrEqual(2);
+      // Auto-selected first real model since 'gpt-4o-mini' was not in gateway's list
+      expect(onUpdateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          aiConfig: expect.objectContaining({ model: 'codex-gpt-6.1-terra' }),
+        })
+      );
+
+      fireEvent.change(select, { target: { value: 'codex-gpt-6.2-sol' } });
+      expect(onUpdateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          aiConfig: expect.objectContaining({ model: 'codex-gpt-6.2-sol' }),
+        })
+      );
+    } finally {
+      (window as unknown as { webkit?: unknown }).webkit = prevWebkit;
+    }
   });
 });

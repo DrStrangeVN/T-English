@@ -631,10 +631,15 @@ export const App: React.FC = () => {
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setShortcutsOpen(false);
         setPaletteOpen((v) => !v);
       } else if (!inInput && !e.metaKey && !e.ctrlKey && !e.altKey && e.key === '?') {
         e.preventDefault();
+        setPaletteOpen(false);
         setShortcutsOpen((v) => !v);
+      } else if (e.key === 'Escape') {
+        setPaletteOpen(false);
+        setShortcutsOpen(false);
       } else if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
         e.preventDefault();
         setSidebarCollapsed((v) => !v);
@@ -1028,7 +1033,10 @@ export const App: React.FC = () => {
           preview={preview}
           activeTab={activeTab}
           onToggleSidebar={toggleSidebarOrDrawer}
-          onOpenPalette={() => setPaletteOpen(true)}
+          onOpenPalette={() => {
+            setShortcutsOpen(false);
+            setPaletteOpen(true);
+          }}
           onToggleTheme={() =>
             handleUpdateSettings({
               theme: state.settings.theme === 'dark' ? 'light' : 'dark',
@@ -1494,7 +1502,10 @@ export const App: React.FC = () => {
               showToast(`Cường độ kính: ${next}`);
             }}
             onTriggerVocabNotify={() => triggerVocabNotification(true)}
-            onOpenShortcuts={() => setShortcutsOpen(true)}
+            onOpenShortcuts={() => {
+              setPaletteOpen(false);
+              setShortcutsOpen(true);
+            }}
             onQuickAddWord={(payload) => handleAddCard(payload)}
           />
         </Suspense>
