@@ -1,17 +1,35 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { READER_ARTICLES, READER_GLOSSARY, type ReaderArticle } from '../../data/readerArticles';
 import { lookupCoreLexicon } from '../../data/coreLexicon';
-import { analyzeSentenceSyntax, type SyntaxClause } from '../../core/ai/tutorService';
+import { LUDWIG_CORPUS } from '../../data/ludwigCorpus';
+import { PHRASAL_VERBS_VAULT } from '../../data/phrasalVerbs';
+import {
+  analyzeSentenceSyntax,
+  explainWordNuanceWithAI,
+  type AIConfig,
+  type SyntaxClause,
+} from '../../core/ai/tutorService';
+import type { FsrsCard } from '../../core/fsrs/fsrsEngine';
+import {
+  buildMasteredCardWordSet,
+  computeArticleComprehension,
+  extractUnmarkedNewWords,
+  getWordFamiliarity,
+} from '../../core/reader/familiarity';
+import { isSubtitleContent, parseSubtitleText } from '../../core/reader/subtitleParser';
 import { wordToIpa } from '../../core/phonetics/ipaScorer';
-import { speakBilingual, speakEnglish, speakVietnamese } from '../../core/phonetics/speechIO';
+import { speakBilingual, speakEnglish, speakVietnamese, stopSpeaking } from '../../core/phonetics/speechIO';
 import { playSuccessSound } from '../../core/phonetics/soundEffects';
-import { IconHeadphones, IconPlus, IconSparkChat, IconVolume } from '../icons/Icons';
+import { IconCheck, IconHeadphones, IconPlay, IconPlus, IconRepeat, IconSparkChat, IconSparkles, IconStop, IconUpload, IconVolume } from '../icons/Icons';
 
 interface ImmersiveReaderProps {
   wordFamiliarity: Record<string, 1 | 2 | 3 | 4 | 5>;
+  cards?: FsrsCard[];
+  aiConfig?: AIConfig;
   customArticles?: ReaderArticle[];
   onAddCustomArticle?: (article: ReaderArticle) => void;
   onSetWordFamiliarity: (word: string, level: 1 | 2 | 3 | 4 | 5) => void;
+  onBatchSetWordFamiliarity?: (updates: Record<string, 1 | 2 | 3 | 4 | 5>) => void;
   onMineSentence: (payload: {
     word: string;
     ipa: string;
@@ -24,11 +42,16 @@ interface ImmersiveReaderProps {
   onShowToast: (msg: string) => void;
 }
 
+const READER_SPEEDS = [0.75, 1.0, 1.25, 1.5] as const;
+
 export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
   wordFamiliarity,
+  cards = [],
+  aiConfig,
   customArticles = [],
   onAddCustomArticle,
   onSetWordFamiliarity,
+  onBatchSetWordFamiliarity,
   onMineSentence,
   onDiscussWithTutor,
   onShowToast,
@@ -55,6 +78,31 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
   const [retellDraft, setRetellDraft] = useState('');
   const [retellFeedback, setRetellFeedback] = useState<string | null>(null);
 
+  // Karaoke Mode & Language Reactor Auto-Pause / Speed
+  const [karaokePlaying, setKaraokePlaying] = useState(false);
+  const [karaokeRate, setKaraokeRate] = useState<(typeof READER_SPEEDS)[number]>(1.0);
+  const [autoPauseSentences, setAutoPauseSentences] = useState(false);
+  const [karaokeCharRange, setKaraokeCharRange] = useState<{ sentenceIdx: number; start: number; end: number } | null>(null);
+  const karaokePlayingRef = useRef(false);
+  const karaokeGenRef = useRef(0);
+  const autoPauseRef = useRef(autoPauseSentences);
+  autoPauseRef.current = autoPauseSentences;
+  const karaokeRateRef = useRef(karaokeRate);
+  karaokeRateRef.current = karaokeRate;
+  const sentenceRefs = useRef<Record<number, HTMLDivElement | null>>({});
+  const subtitleFileRef = useRef<HTMLInputElement>(null);
+
+  // Shift+Click Multi-Word Phrase Mining + AI Nuance state
+  const [phraseAnchor, setPhraseAnchor] = useState<{ sentenceIdx: number; tokenIdx: number } | null>(null);
+  const [aiNuanceLoading, setAiNuanceLoading] = useState(false);
+  const [aiNuanceResult, setAiNuanceResult] = useState<{
+    phrase: string;
+    nuanceVi: string;
+    registerVi: string;
+    nativeExample: string;
+    source: 'live' | 'local';
+  } | null>(null);
+
   const visibleArticles = useMemo(() => {
     if (cefrFilter === 'All') return articles;
     if (cefrFilter === 'A1-A2') return articles.filter((a) => a.cefr === 'A1' || a.cefr === 'A2');
@@ -66,6 +114,7 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
     word: string;
     sentenceEn: string;
     sentenceVi: string;
+    isPhrase?: boolean;
   } | null>(null);
 
   const [xraySentence, setXraySentence] = useState<string | null>(null);
@@ -77,13 +126,79 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
     [articles, activeId]
   );
 
-  // Language Reactor style keyboard shortcuts A (prev), S (speak), D (next)
+  const masteredSet = useMemo(() => buildMasteredCardWordSet(cards), [cards]);
+  const fullArticleText = useMemo(
+    () => article.sentences.map((s) => s.en).join(' '),
+    [article.sentences]
+  );
+  const comprehension = useMemo(
+    () => computeArticleComprehension(fullArticleText, wordFamiliarity, cards),
+    [fullArticleText, wordFamiliarity, cards]
+  );
+  const unmarkedNewWords = useMemo(
+    () => extractUnmarkedNewWords(fullArticleText, wordFamiliarity, cards),
+    [fullArticleText, wordFamiliarity, cards]
+  );
+
+  const stopKaraoke = useCallback(() => {
+    karaokeGenRef.current += 1;
+    karaokePlayingRef.current = false;
+    setKaraokePlaying(false);
+    setKaraokeCharRange(null);
+    stopSpeaking();
+  }, []);
+
+  const playKaraokeFrom = useCallback(
+    (startIdx: number) => {
+      const sent = article.sentences[startIdx];
+      if (!sent) {
+        stopKaraoke();
+        return;
+      }
+      const gen = ++karaokeGenRef.current;
+      karaokePlayingRef.current = true;
+      setKaraokePlaying(true);
+      setActiveSentenceIdx(startIdx);
+      const node = sentenceRefs.current[startIdx];
+      if (node && typeof node.scrollIntoView === 'function') {
+        node.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+      speakEnglish(sent.en, {
+        rate: karaokeRateRef.current,
+        onWordBoundary: (charIdx, charLen) => {
+          if (gen !== karaokeGenRef.current) return;
+          setKaraokeCharRange({ sentenceIdx: startIdx, start: charIdx, end: charIdx + charLen });
+        },
+        onEnd: () => {
+          if (gen !== karaokeGenRef.current || !karaokePlayingRef.current) return;
+          setKaraokeCharRange(null);
+          if (autoPauseRef.current) {
+            karaokePlayingRef.current = false;
+            setKaraokePlaying(false);
+            return;
+          }
+          if (startIdx + 1 < article.sentences.length) {
+            playKaraokeFrom(startIdx + 1);
+          } else {
+            karaokePlayingRef.current = false;
+            setKaraokePlaying(false);
+          }
+        },
+      });
+    },
+    [article.sentences, stopKaraoke]
+  );
+
+  useEffect(() => () => stopKaraoke(), [stopKaraoke]);
+
+  // Language Reactor & Speechify keyboard shortcuts: A (prev), S (speak), D (next), R (repeat), Space (Karaoke play/pause)
   useEffect(() => {
     if (lessonStep !== 2) return;
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-      if (e.metaKey || e.ctrlKey) return;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       const k = e.key.toLowerCase();
       if (k === 'a') {
         e.preventDefault();
@@ -91,19 +206,48 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
       } else if (k === 'd') {
         e.preventDefault();
         setActiveSentenceIdx((i) => Math.min(article.sentences.length - 1, i + 1));
-      } else if (k === 's') {
+      } else if (k === 's' || k === 'r') {
         e.preventDefault();
-        const s = article.sentences[activeSentenceIdx];
-        if (s) speakEnglish(s.en);
+        playKaraokeFrom(activeSentenceIdx);
+      } else if (e.code === 'Space') {
+        e.preventDefault();
+        if (karaokePlayingRef.current) {
+          stopKaraoke();
+        } else {
+          playKaraokeFrom(activeSentenceIdx);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [lessonStep, article.sentences, activeSentenceIdx]);
+  }, [lessonStep, article.sentences, activeSentenceIdx, playKaraokeFrom, stopKaraoke]);
 
   const inspectedGloss = useMemo(() => {
     if (!inspectedWord) return null;
-    const key = inspectedWord.word.toLowerCase().replace(/[^a-z]/g, '');
+    const rawClean = inspectedWord.word.trim().replace(/^[^a-zA-Z]+|[^a-zA-Z]+$/g, '');
+    const key = inspectedWord.isPhrase
+      ? rawClean.toLowerCase().replace(/\s+/g, ' ')
+      : rawClean.toLowerCase().replace(/[^a-z]/g, '');
+    if (!key) return null;
+
+    if (inspectedWord.isPhrase) {
+      const pv = PHRASAL_VERBS_VAULT.find(
+        (p) => p.phrase.toLowerCase() === key || key.includes(p.phrase.toLowerCase())
+      );
+      const ludwig = LUDWIG_CORPUS.find((l) =>
+        l.preferredPhrase.toLowerCase().includes(key) || key.includes(l.preferredPhrase.split('/')[0].toLowerCase().trim())
+      );
+      return {
+        key,
+        ipa: pv?.ipa ?? `/${key.split(' ').map((w) => wordToIpa(w)).join(' ')}/`,
+        pos: pv ? 'phrasal verb / idiom' : 'phrase',
+        meaningVi: pv?.meaningVi ?? ludwig?.explanationVi ?? `Cụm diễn đạt ngữ cảnh trong bài (${key})`,
+        meaningEn: pv?.meaningEn ?? ludwig?.preferredPhrase ?? 'Multi-word phrase mined from reader',
+        collocation: pv?.example ?? ludwig?.preferredPhrase ?? key,
+        level: wordFamiliarity[key] ?? (1 as const),
+      };
+    }
+
     const known = READER_GLOSSARY[key] ?? lookupCoreLexicon(key);
     return {
       key,
@@ -112,21 +256,25 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
       meaningVi: known?.meaningVi ?? `Từ vựng ngữ cảnh trong bài (${key})`,
       meaningEn: known?.meaningEn ?? 'Contextual vocabulary item mined from reader',
       collocation: known?.collocation ?? `${key} in context`,
-      level: wordFamiliarity[key] ?? 2,
+      level: getWordFamiliarity(key, wordFamiliarity, masteredSet),
     };
-  }, [inspectedWord, wordFamiliarity]);
+  }, [inspectedWord, wordFamiliarity, masteredSet]);
 
-  const handleImportSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const lines = importBody
-      .split(/(?<=[.!?])\s+|\n+/)
-      .map((l) => l.trim())
-      .filter((l) => l.length > 6);
-    if (lines.length === 0) return;
+  const buildImportedArticle = (rawTitle: string, rawBody: string): ReaderArticle | null => {
+    const isSub = isSubtitleContent(rawBody);
+    const cues = isSub ? parseSubtitleText(rawBody) : [];
+    const lines = isSub
+      ? cues.map((c) => c.text)
+      : rawBody
+          .split(/(?<=[.!?])\s+|\n+/)
+          .map((l) => l.trim())
+          .filter((l) => l.length > 6);
+    if (lines.length === 0) return null;
 
     const tokens = Array.from(
       new Set(
-        importBody
+        lines
+          .join(' ')
           .toLowerCase()
           .split(/[^a-z]+/)
           .filter((w) => w.length >= 3)
@@ -143,29 +291,38 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
         meaningVi: info!.meaningVi,
       }));
 
-    const custom: ReaderArticle = {
+    return {
       id: `custom-${Date.now()}`,
-      kind: 'YouTube Transcript',
-      title: importTitle.trim() || 'Ngữ liệu nhập tùy chỉnh',
-      source: 'Imported Article / YouTube Subtitles',
+      kind: isSub ? 'YouTube Transcript' : 'Engoo Daily News',
+      title: rawTitle.trim() || (isSub ? 'Phụ đề SRT/VTT vừa nạp' : 'Ngữ liệu nhập tùy chỉnh'),
+      source: isSub ? 'Imported SRT/VTT Subtitles' : 'Imported Article / Transcript',
       cefr: 'B2',
       minutes: Math.max(2, Math.ceil(lines.length / 3)),
       vocabPreview: matchedVocab,
-      sentences: lines.map((line, i) => {
-        const totalSec = i * 12;
-        const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
-        const ss = String(totalSec % 60).padStart(2, '0');
-        return {
-          id: `cs-${i}`,
-          timestamp: `${mm}:${ss}`,
-          en: line,
-          vi: 'Bấm vào từng từ tiếng Anh phía trên để tra từ điển Core Lexicon & đào câu sang FSRS.',
-        };
-      }),
+      sentences: isSub
+        ? cues.map((cue, i) => ({
+            id: `cs-${i}`,
+            timestamp: cue.timestamp,
+            en: cue.text,
+            vi: 'Bấm từ đơn hoặc Shift+Click cụm từ để tra Core Lexicon & đào sang FSRS v5.',
+          }))
+        : lines.map((line, i) => {
+            const totalSec = i * 12;
+            const mm = String(Math.floor(totalSec / 60)).padStart(2, '0');
+            const ss = String(totalSec % 60).padStart(2, '0');
+            return {
+              id: `cs-${i}`,
+              timestamp: `${mm}:${ss}`,
+              en: line,
+              vi: 'Bấm vào từng từ tiếng Anh phía trên để tra từ điển Core Lexicon & đào câu sang FSRS.',
+            };
+          }),
       comprehensionQuiz: [],
       discussionQuestions: ['What is the key takeaway from this imported text?'],
     };
+  };
 
+  const commitImportedArticle = (custom: ReaderArticle) => {
     if (onAddCustomArticle) {
       onAddCustomArticle(custom);
     } else {
@@ -177,7 +334,50 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
     setImportTitle('');
     setImportBody('');
     setShowImport(false);
-    onShowToast('Đã nạp ngữ liệu mới vào Engoo 5-Step Reader');
+    onShowToast(`Đã nạp "${custom.title}" (${custom.sentences.length} câu) vào Reader!`);
+  };
+
+  const handleImportSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const custom = buildImportedArticle(importTitle, importBody);
+    if (!custom) return;
+    commitImportedArticle(custom);
+  };
+
+  const handleSubtitleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const baseTitle = file.name.replace(/\.(srt|vtt|txt)$/i, '') || 'Phụ đề nhập';
+      const custom = buildImportedArticle(importTitle || baseTitle, text);
+      if (!custom) {
+        onShowToast('Tệp phụ đề .srt/.vtt không có câu thoại hợp lệ.');
+        return;
+      }
+      commitImportedArticle(custom);
+    } catch {
+      onShowToast('Không thể đọc tệp phụ đề.');
+    }
+  };
+
+  const handleMarkUnmarkedKnown = () => {
+    if (unmarkedNewWords.length === 0) {
+      onShowToast('Toàn bộ từ trong bài đã được đánh dấu hoặc thuộc sẵn!');
+      return;
+    }
+    const updates: Record<string, 1 | 2 | 3 | 4 | 5> = {};
+    unmarkedNewWords.forEach((w) => {
+      updates[w] = 5;
+    });
+    if (onBatchSetWordFamiliarity) {
+      onBatchSetWordFamiliarity(updates);
+    } else {
+      unmarkedNewWords.forEach((w) => onSetWordFamiliarity(w, 5));
+    }
+    playSuccessSound();
+    onShowToast(`Hoàn thành bài đọc! Đã cộng +${unmarkedNewWords.length} Known Words (LingQ)!`);
   };
 
   return (
@@ -250,7 +450,23 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
 
       {showImport && (
         <form onSubmit={handleImportSubmit} className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div style={{ fontWeight: 650 }}>Dán nội dung YouTube Transcript, Podcast hoặc Bài báo tiếng Anh</div>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div style={{ fontWeight: 650 }}>Dán văn bản hoặc Nạp Phụ đề .SRT / .VTT (YouTube / Netflix)</div>
+            <div>
+              <input
+                ref={subtitleFileRef}
+                type="file"
+                accept=".srt,.vtt,.txt"
+                aria-label="Chọn tệp phụ đề SRT hoặc VTT"
+                style={{ display: 'none' }}
+                onChange={(e) => void handleSubtitleFileChange(e)}
+              />
+              <button type="button" className="gb sm hl" onClick={() => subtitleFileRef.current?.click()}>
+                <IconUpload size={12} />
+                <span>Tải file .SRT / .VTT</span>
+              </button>
+            </div>
+          </div>
           <input
             id="reader-import-title"
             name="importTitle"
@@ -267,7 +483,7 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
             className="textarea-field"
             rows={4}
             required
-            placeholder="Dán đoạn văn tiếng Anh tại đây..."
+            placeholder="Dán đoạn văn tiếng Anh hoặc nội dung phụ đề SRT/VTT (00:00:01,000 --> 00:00:04,000) tại đây..."
             value={importBody}
             onChange={(e) => setImportBody(e.target.value)}
           />
@@ -343,32 +559,103 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
       )}
 
       {lessonStep === 2 && (
-        <div className="split-2">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {/* LingQ Comprehensible Input % Bar + Page-Turn Known */}
+          <div
+            className="panel"
+            style={{
+              padding: '10px 14px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12 }}>
+                <b>Độ dễ hiểu bài đọc (LingQ i+1):</b>
+                <span className="pill-stat green mono">Known {comprehension.knownPct}% ({comprehension.knownCount})</span>
+                <span className="pill-stat amber mono">Learning {comprehension.learningPct}% ({comprehension.learningCount})</span>
+                <span className="pill-stat cyan mono">New {comprehension.newPct}% ({comprehension.newCount})</span>
+                <span className="tag">{comprehension.comprehensibleBadgeVi}</span>
+              </div>
+              <button
+                type="button"
+                className="gb sm hl"
+                onClick={handleMarkUnmarkedKnown}
+              >
+                <IconCheck size={12} />
+                <span>Hoàn thành bài → Đánh dấu từ chưa bấm là Known (+{unmarkedNewWords.length})</span>
+              </button>
+            </div>
+            <div className="ratio-bar" aria-label="Tỷ lệ Comprehensible Input bài đọc">
+              <div className="ratio-seg" style={{ width: `${Math.max(2, comprehension.knownPct)}%`, background: 'var(--green)' }} />
+              <div className="ratio-seg" style={{ width: `${comprehension.learningPct}%`, background: 'var(--amber)' }} />
+              <div className="ratio-seg" style={{ width: `${comprehension.newPct}%`, background: 'var(--cyan)' }} />
+            </div>
+          </div>
+
+          <div className="split-2">
           {/* Left: Bilingual Interactive Sentences */}
           <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 12, minWidth: 0 }}>
             <div className="ph" style={{ marginBottom: 0, flexWrap: 'wrap', gap: 8 }}>
               <div>
                 <b>{article.title}</b>
                 <div style={{ fontSize: 11, color: 'var(--muted)' }}>
-                  {article.source} · Phím tắt: <kbd>A</kbd> Trước · <kbd>S</kbd> Nghe · <kbd>D</kbd> Tiếp
+                  {article.source} · <kbd>Space</kbd> Karaoke · <kbd>R</kbd> Lặp câu · <kbd>A/D</kbd> Trước/Tiếp · <kbd>Shift+Click</kbd> Chọn cụm từ
                 </div>
               </div>
-              <button
-                type="button"
-                className="gb sm"
-                onClick={() => speakEnglish(article.sentences.map((s) => s.en).join(' '))}
-              >
-                <IconVolume size={13} />
-                <span>Đọc toàn bài</span>
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={karaokePlaying ? 'gb sm hl' : 'pb sm'}
+                  onClick={() => (karaokePlaying ? stopKaraoke() : playKaraokeFrom(activeSentenceIdx))}
+                >
+                  {karaokePlaying ? <IconStop size={12} /> : <IconPlay size={12} />}
+                  <span>{karaokePlaying ? 'Dừng Karaoke' : 'Karaoke Mode'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="gb sm"
+                  title="Lặp lại câu đang chọn (R)"
+                  onClick={() => playKaraokeFrom(activeSentenceIdx)}
+                >
+                  <IconRepeat size={12} />
+                  <span>Lặp (R)</span>
+                </button>
+                <button
+                  type="button"
+                  className={`gb sm ${autoPauseSentences ? 'hl' : ''}`}
+                  title="Tự dừng sau mỗi câu kiểu Language Reactor"
+                  onClick={() => setAutoPauseSentences((v) => !v)}
+                >
+                  Auto-Pause {autoPauseSentences ? 'Bật' : ''}
+                </button>
+                <div className="seg">
+                  {READER_SPEEDS.map((sp) => (
+                    <button
+                      key={sp}
+                      type="button"
+                      className={karaokeRate === sp ? 'on' : ''}
+                      onClick={() => setKaraokeRate(sp)}
+                    >
+                      {sp}x
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               {article.sentences.map((sent, idx) => {
                 const isActive = idx === activeSentenceIdx;
+                const tokens = sent.en.split(/(\s+)/);
+                let charCursor = 0;
                 return (
                   <div
                     key={sent.id}
+                    ref={(el) => {
+                      sentenceRefs.current[idx] = el;
+                    }}
                     onClick={() => setActiveSentenceIdx(idx)}
                     style={{
                       padding: '12px 14px',
@@ -400,7 +687,7 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
                           aria-label={`Nghe song ngữ câu số ${idx + 1}`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            speakBilingual(sent.en, sent.vi);
+                            speakBilingual(sent.en, sent.vi, { rate: karaokeRate });
                           }}
                           title="Đọc song ngữ (EN bản xứ → VI VieNeu)"
                         >
@@ -412,9 +699,9 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
                           aria-label={`Nghe câu số ${idx + 1}`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            speakEnglish(sent.en);
+                            playKaraokeFrom(idx);
                           }}
-                          title="Nghe câu tiếng Anh"
+                          title="Nghe câu tiếng Anh (Karaoke highlight)"
                         >
                           <IconVolume size={13} />
                         </button>
@@ -422,17 +709,57 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
                     </div>
 
                     <div style={{ fontSize: 14, lineHeight: 1.7 }}>
-                      {sent.en.split(/(\s+)/).map((tok, i) => {
+                      {tokens.map((tok, i) => {
+                        const tokStart = charCursor;
+                        charCursor += tok.length;
                         if (/^\s+$/.test(tok)) return tok;
                         const clean = tok.toLowerCase().replace(/[^a-z]/g, '');
-                        const lv = wordFamiliarity[clean] ?? (READER_GLOSSARY[clean] ? 2 : 5);
+                        const lv = getWordFamiliarity(clean, wordFamiliarity, masteredSet);
+                        const isKaraokeWord =
+                          karaokeCharRange !== null &&
+                          karaokeCharRange.sentenceIdx === idx &&
+                          tokStart < karaokeCharRange.end &&
+                          tokStart + tok.length > karaokeCharRange.start;
                         return (
                           <span
                             key={i}
                             className={`w-tok lv${lv}`}
+                            style={
+                              isKaraokeWord
+                                ? {
+                                    background: 'var(--cyan-s)',
+                                    color: 'var(--cyan)',
+                                    borderRadius: 5,
+                                    padding: '1px 3px',
+                                    fontWeight: 700,
+                                  }
+                                : undefined
+                            }
                             onClick={(e) => {
                               e.stopPropagation();
-                              setInspectedWord({ word: tok, sentenceEn: sent.en, sentenceVi: sent.vi });
+                              setAiNuanceResult(null);
+                              if (e.shiftKey && phraseAnchor && phraseAnchor.sentenceIdx === idx) {
+                                const lo = Math.min(phraseAnchor.tokenIdx, i);
+                                const hi = Math.max(phraseAnchor.tokenIdx, i);
+                                const sliceText = tokens
+                                  .slice(lo, hi + 1)
+                                  .join('')
+                                  .trim();
+                                const wordCountInSlice = sliceText.split(/\s+/).filter(Boolean).length;
+                                if (wordCountInSlice >= 2 && wordCountInSlice <= 6) {
+                                  setInspectedWord({
+                                    word: sliceText,
+                                    sentenceEn: sent.en,
+                                    sentenceVi: sent.vi,
+                                    isPhrase: true,
+                                  });
+                                  speakEnglish(sliceText);
+                                  setPhraseAnchor(null);
+                                  return;
+                                }
+                              }
+                              setPhraseAnchor({ sentenceIdx: idx, tokenIdx: i });
+                              setInspectedWord({ word: tok, sentenceEn: sent.en, sentenceVi: sent.vi, isPhrase: false });
                               speakEnglish(clean || tok);
                             }}
                           >
@@ -528,35 +855,82 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
                   ))}
                 </div>
 
-                <button
-                  type="button"
-                  className="pb"
-                  style={{ width: '100%' }}
-                  onClick={() => {
-                    const escaped = inspectedGloss.key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-                    const cloze = inspectedWord.sentenceEn.replace(
-                      new RegExp(`\\b${escaped}\\b`, 'i'),
-                      `{{${inspectedGloss.key}}}`
-                    );
-                    onMineSentence({
-                      word: inspectedGloss.key,
-                      ipa: inspectedGloss.ipa,
-                      meaningVi: inspectedGloss.meaningVi,
-                      clozeSentence: cloze,
-                      translationVi: inspectedWord.sentenceVi,
-                      sourceTitle: article.title,
-                    });
-                  }}
-                >
-                  <IconPlus size={14} />
-                  <span>Mine Sentence sang FSRS v5</span>
-                </button>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="pb"
+                    style={{ width: '100%' }}
+                    onClick={() => {
+                      const escaped = inspectedGloss.key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                      const cloze = inspectedWord.sentenceEn.replace(
+                        new RegExp(`\\b${escaped}\\b`, 'i'),
+                        `{{${inspectedGloss.key}}}`
+                      );
+                      onMineSentence({
+                        word: inspectedGloss.key,
+                        ipa: inspectedGloss.ipa,
+                        meaningVi: inspectedGloss.meaningVi,
+                        clozeSentence: cloze,
+                        translationVi: inspectedWord.sentenceVi,
+                        sourceTitle: article.title,
+                      });
+                    }}
+                  >
+                    <IconPlus size={14} />
+                    <span>{inspectedWord.isPhrase ? 'Mine Phrase sang FSRS v5' : 'Mine Sentence sang FSRS v5'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    className="gb sm"
+                    style={{ width: '100%', justifyContent: 'center' }}
+                    disabled={aiNuanceLoading}
+                    onClick={async () => {
+                      setAiNuanceLoading(true);
+                      try {
+                        const res = await explainWordNuanceWithAI(
+                          inspectedGloss.key,
+                          inspectedWord.sentenceEn,
+                          aiConfig
+                        );
+                        setAiNuanceResult({ phrase: inspectedGloss.key, ...res });
+                      } finally {
+                        setAiNuanceLoading(false);
+                      }
+                    }}
+                  >
+                    <IconSparkles size={12} />
+                    <span>{aiNuanceLoading ? 'Đang giải thích sắc thái...' : 'Hỏi AI sắc thái câu/từ'}</span>
+                  </button>
+
+                  {aiNuanceResult && aiNuanceResult.phrase === inspectedGloss.key && (
+                    <div
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 10,
+                        background: 'var(--raised)',
+                        border: '1px solid var(--cyan)',
+                        fontSize: 11.5,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 4,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <b style={{ color: 'var(--cyan)' }}>Sắc thái ngữ cảnh</b>
+                        <span className="tag">{aiNuanceResult.registerVi}</span>
+                      </div>
+                      <div>{aiNuanceResult.nuanceVi}</div>
+                      <div style={{ color: 'var(--muted)' }}>VD: {aiNuanceResult.nativeExample}</div>
+                    </div>
+                  )}
+                </div>
               </div>
             ) : (
               <div className="panel" style={{ width: '100%' }}>
                 <div style={{ fontWeight: 650, marginBottom: 4 }}>Từ điển Popover 364px</div>
                 <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                  Bấm vào bất kỳ từ tiếng Anh nào trong bài đọc để mở thẻ tra từ kính mờ và đào nguyên câu sang FSRS.
+                  Bấm vào 1 từ hoặc giữ <kbd>Shift</kbd> + bấm từ thứ 2 để chọn cụm từ nhiều chữ, hỏi AI sắc thái và đào nguyên câu sang FSRS.
                 </div>
               </div>
             )}
@@ -591,6 +965,7 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
               )}
             </div>
           </div>
+        </div>
         </div>
       )}
 

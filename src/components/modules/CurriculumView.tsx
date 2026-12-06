@@ -5,13 +5,16 @@ import {
   PLACEMENT_TEST_QUESTIONS,
 } from '../../data/curriculumData';
 import { PHRASAL_VERBS_VAULT, type PhrasalVerbItem } from '../../data/phrasalVerbs';
+import type { MemoryLedgerItem } from '../../core/ai/tutorService';
 import { speakBilingual, speakEnglish, triggerHaptic } from '../../core/phonetics/speechIO';
-import { playSuccessSound } from '../../core/phonetics/soundEffects';
+import { playErrorSound, playSuccessSound } from '../../core/phonetics/soundEffects';
 import { IconCheck, IconHeadphones, IconPlus, IconVolume } from '../icons/Icons';
 
 interface CurriculumViewProps {
   completedUnitIds: string[];
   cefrLevel: string;
+  memoryLedger?: MemoryLedgerItem[];
+  onResolveLedgerItem?: (id: string) => void;
   onCompleteUnit: (unitId: string) => void;
   onSavePlacementLevel: (cefr: string) => void;
   onSavePhraseToFsrs?: (input: {
@@ -25,15 +28,49 @@ interface CurriculumViewProps {
   onShowToast: (msg: string) => void;
 }
 
+const FALLBACK_SMART_DRILLS: Array<{
+  id: string;
+  mistakePattern: string;
+  badSentence: string;
+  expectedFix: string;
+  tipVi: string;
+}> = [
+  {
+    id: 'fb-smart-1',
+    mistakePattern: 'discuss about -> discuss',
+    badSentence: 'Let us discuss about the architecture roadmap today.',
+    expectedFix: 'discuss the architecture roadmap',
+    tipVi: 'Động từ "discuss" là ngoại động từ, không dùng giới từ "about" phía sau.',
+  },
+  {
+    id: 'fb-smart-2',
+    mistakePattern: 'I am agree -> I agree',
+    badSentence: 'I am agree that local-first caching improves speed.',
+    expectedFix: 'i agree',
+    tipVi: 'Không dùng to-be "am/is/are" trước động từ thường "agree".',
+  },
+  {
+    id: 'fb-smart-3',
+    mistakePattern: 'despite of -> despite',
+    badSentence: 'Despite of the tight deadline, we shipped on time.',
+    expectedFix: 'despite the tight deadline',
+    tipVi: 'Chỉ dùng "despite" (không "of") hoặc "in spite of".',
+  },
+];
+
 export const CurriculumView: React.FC<CurriculumViewProps> = ({
   completedUnitIds,
   cefrLevel,
+  memoryLedger = [],
+  onResolveLedgerItem,
   onCompleteUnit,
   onSavePlacementLevel,
   onSavePhraseToFsrs,
   onShowToast,
 }) => {
-  const [mode, setMode] = useState<'units' | 'placement' | 'phrases'>('units');
+  const [mode, setMode] = useState<'units' | 'placement' | 'phrases' | 'smart'>('units');
+  const [smartAnswers, setSmartAnswers] = useState<Record<string, string>>({});
+  const [smartStatus, setSmartStatus] = useState<Record<string, { ok: boolean; msg: string }>>({});
   const [unitIdx, setUnitIdx] = useState(0);
   const [drillInput, setDrillInput] = useState('');
   const [drillResult, setDrillResult] = useState<null | boolean>(null);
@@ -88,12 +125,17 @@ export const CurriculumView: React.FC<CurriculumViewProps> = ({
     }
   };
 
+  const unresolvedLedger = useMemo(
+    () => memoryLedger.filter((m) => !m.resolved),
+    [memoryLedger]
+  );
+
   const allQuizCorrect = unit.quiz.every((q, idx) => quizChoices[idx] === q.answerIdx);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-        <div className="seg">
+        <div className="seg seg-wrap">
           <button type="button" className={mode === 'units' ? 'on' : ''} onClick={() => setMode('units')}>
             Lộ trình CEFR A1 → C2 ({completedUnitIds.length}/{CURRICULUM_UNITS.length} Units)
           </button>
@@ -102,6 +144,9 @@ export const CurriculumView: React.FC<CurriculumViewProps> = ({
           </button>
           <button type="button" className={mode === 'phrases' ? 'on' : ''} onClick={() => setMode('phrases')}>
             Phrasal Verbs &amp; Idioms ({PHRASAL_VERBS_VAULT.length})
+          </button>
+          <button type="button" className={mode === 'smart' ? 'on' : ''} onClick={() => setMode('smart')}>
+            Ôn Lỗi Yếu (Smart Review{unresolvedLedger.length > 0 ? ` · ${unresolvedLedger.length}` : ''})
           </button>
         </div>
 
@@ -406,6 +451,166 @@ export const CurriculumView: React.FC<CurriculumViewProps> = ({
               </div>
             )}
           </div>
+        </div>
+      ) : mode === 'smart' ? (
+        /* Busuu-style Weak-Grammar Smart Review turning Memory Ledger mistakes into interactive correction drills */
+        <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div className="ph" style={{ marginBottom: 0 }}>
+            <div>
+              <b>Ôn Lỗi Yếu Thông minh (Busuu Smart Grammar Review)</b>
+              <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                {unresolvedLedger.length > 0
+                  ? `Tự động biến ${unresolvedLedger.length} lỗi chưa khắc phục trong AI Memory Ledger thành bài tập sửa câu — vượt qua để tự đánh dấu Đã khắc phục!`
+                  : 'Tuyệt vời! Bạn đã xử lý sạch toàn bộ lỗi trong Memory Ledger — luyện thêm 3 bài ôn củng cố bên dưới nhé.'}
+              </div>
+            </div>
+            <span className="pill-stat amber">{unresolvedLedger.length} lỗi chờ sửa</span>
+          </div>
+
+          {unresolvedLedger.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {unresolvedLedger.map((item) => {
+                const [wrongPartRaw = item.mistakePattern, rightPartRaw = ''] = item.mistakePattern.split('->');
+                const wrongPart = wrongPartRaw.trim();
+                const rightPart = rightPartRaw.trim();
+                const val = smartAnswers[item.id] ?? '';
+                const status = smartStatus[item.id];
+                return (
+                  <div
+                    key={item.id}
+                    style={{
+                      padding: 12,
+                      borderRadius: 12,
+                      background: 'var(--raised)',
+                      border: '1px solid var(--line)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                      <div>
+                        <span className="tag" style={{ color: 'var(--rose)', background: 'var(--rose-s)', marginRight: 6 }}>
+                          Mẫu lỗi: {wrongPart}
+                        </span>
+                        <span className="tag">Mục tiêu: {item.targetVocab}</span>
+                      </div>
+                      <span style={{ fontSize: 11, color: 'var(--muted)' }}>{item.userGoal}</span>
+                    </div>
+
+                    <div style={{ fontSize: 12.5 }}>
+                      Hãy viết lại câu đúng không mắc lỗi <b style={{ color: 'var(--rose)' }}>&ldquo;{wrongPart}&rdquo;</b>
+                      {rightPart ? ` (gợi ý dùng "${rightPart}")` : ''}:
+                    </div>
+
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <input
+                        aria-label={`Sửa lỗi ${item.mistakePattern}`}
+                        className="input-field"
+                        style={{ flex: '1 1 240px' }}
+                        value={val}
+                        onChange={(e) => setSmartAnswers((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                        placeholder={rightPart ? `VD: We need to ${rightPart}...` : `Nhập câu đúng với "${item.targetVocab}"...`}
+                      />
+                      <button
+                        type="button"
+                        className="pb sm"
+                        onClick={() => {
+                          const norm = val.trim().toLowerCase();
+                          const stillWrong = wrongPart.length >= 4 && norm.includes(wrongPart.toLowerCase());
+                          const hasRight = rightPart
+                            ? norm.includes(rightPart.toLowerCase())
+                            : norm.includes(item.targetVocab.toLowerCase());
+                          if (norm.length >= 4 && !stillWrong && hasRight) {
+                            playSuccessSound();
+                            triggerHaptic('success');
+                            setSmartStatus((prev) => ({
+                              ...prev,
+                              [item.id]: { ok: true, msg: 'Chuẩn xác! Đã tự động đánh dấu lỗi này là Đã khắc phục trong Memory Ledger.' },
+                            }));
+                            onResolveLedgerItem?.(item.id);
+                            onShowToast(`Đã khắc phục lỗi "${item.mistakePattern}"!`);
+                          } else {
+                            playErrorSound();
+                            setSmartStatus((prev) => ({
+                              ...prev,
+                              [item.id]: {
+                                ok: false,
+                                msg: `Chưa đạt — hãy bỏ "${wrongPart}" và dùng đúng "${rightPart || item.targetVocab}".`,
+                              },
+                            }));
+                          }
+                        }}
+                      >
+                        Kiểm tra &amp; Đánh dấu Đã sửa
+                      </button>
+                    </div>
+
+                    {status && (
+                      <div style={{ fontSize: 12, color: status.ok ? 'var(--green)' : 'var(--rose)', fontWeight: 560 }}>
+                        {status.msg}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {FALLBACK_SMART_DRILLS.map((fb) => {
+                const val = smartAnswers[fb.id] ?? '';
+                const status = smartStatus[fb.id];
+                return (
+                  <div
+                    key={fb.id}
+                    style={{
+                      padding: 12,
+                      borderRadius: 12,
+                      background: 'var(--raised)',
+                      border: '1px solid var(--line)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 7,
+                    }}
+                  >
+                    <div style={{ fontSize: 12.5 }}>
+                      Sửa câu sai: <span style={{ color: 'var(--rose)' }}>&ldquo;{fb.badSentence}&rdquo;</span>
+                    </div>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      <input
+                        aria-label={`Ôn củng cố ${fb.mistakePattern}`}
+                        className="input-field"
+                        style={{ flex: '1 1 220px' }}
+                        value={val}
+                        onChange={(e) => setSmartAnswers((prev) => ({ ...prev, [fb.id]: e.target.value }))}
+                        placeholder="Viết lại câu chuẩn ngữ pháp..."
+                      />
+                      <button
+                        type="button"
+                        className="gb sm hl"
+                        onClick={() => {
+                          const ok = val.trim().toLowerCase().includes(fb.expectedFix);
+                          if (ok) playSuccessSound();
+                          else playErrorSound();
+                          setSmartStatus((prev) => ({
+                            ...prev,
+                            [fb.id]: { ok, msg: ok ? `Chuẩn xác! ${fb.tipVi}` : `Gợi ý: ${fb.tipVi}` },
+                          }));
+                        }}
+                      >
+                        Kiểm tra
+                      </button>
+                    </div>
+                    {status && (
+                      <div style={{ fontSize: 12, color: status.ok ? 'var(--green)' : 'var(--amber)' }}>
+                        {status.msg}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       ) : (
         /* Native Phrasal Verbs & Business/Tech Idioms Vault */

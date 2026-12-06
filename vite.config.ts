@@ -19,7 +19,13 @@ export default defineConfig({
           if (id.includes('/src/data/expandedCards') || id.includes('/src/data/dictionaries')) {
             return 'data-cards';
           }
-          if (id.includes('/src/data/ludwigCorpus') || id.includes('/src/data/wordRoots') || id.includes('/src/data/phrasalVerbs')) {
+          if (
+            id.includes('/src/data/ludwigCorpus') ||
+            id.includes('/src/data/wordRoots') ||
+            id.includes('/src/data/phrasalVerbs') ||
+            id.includes('/src/data/patternDrills') ||
+            id.includes('/src/data/curriculumData')
+          ) {
             return 'data-corpus';
           }
           return undefined;

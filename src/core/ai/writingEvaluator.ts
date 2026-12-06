@@ -1,5 +1,32 @@
 import type { WritingPrompt } from '../../data/writingPrompts';
+import { LUDWIG_CORPUS } from '../../data/ludwigCorpus';
+import { PHRASAL_VERBS_VAULT } from '../../data/phrasalVerbs';
 import { callAIJsonCompletion, type AIConfig } from './tutorService';
+
+export type WritingTone = 'ielts-academic' | 'business-email' | 'tech-rfc' | 'conversational';
+
+export interface WordinessFlag {
+  span: string;
+  shorter: string;
+  reasonVi: string;
+}
+
+export interface StyleDiagnostics {
+  tone: WritingTone;
+  passiveVoicePct: number;
+  fleschKincaidGrade: number;
+  sentenceLengthStdDev: number;
+  burstinessLabelVi: string;
+  cefrProfile: {
+    basicPct: number;
+    b2Pct: number;
+    c1c2Pct: number;
+  };
+  wordinessFlags: WordinessFlag[];
+  naturalnessHits: string[];
+  toneFitScore: number;
+  toneFeedbackVi: string;
+}
 
 export interface WritingInlineDiff {
   id: string;
@@ -22,6 +49,7 @@ export interface WritingEvaluationResult {
   inlineDiffs: WritingInlineDiff[];
   coachSummaryVi: string;
   rewrittenBand85?: string;
+  styleDiagnostics: StyleDiagnostics;
   source?: 'live' | 'builtin';
   fallbackReason?: string;
 }
@@ -215,12 +243,176 @@ const DIFF_RULES: Array<{
   },
 ];
 
+const WORDINESS_RULES: Array<{ re: RegExp; shorter: string; reasonVi: string }> = [
+  { re: /\bin order to\b/gi, shorter: 'to', reasonVi: 'Cụm "in order to" có thể rút gọn thành "to" cho câu gọn sắc hơn.' },
+  { re: /\bdue to the fact that\b/gi, shorter: 'because', reasonVi: 'Rút gọn cụm dài dòng "due to the fact that" thành "because".' },
+  { re: /\bat this point in time\b/gi, shorter: 'now / currently', reasonVi: 'Tránh rườm rà — thay bằng "currently" hoặc "now".' },
+  { re: /\bin the event that\b/gi, shorter: 'if', reasonVi: 'Thay "in the event that" bằng "if" để tăng tính trực diện.' },
+  { re: /\bhas the ability to\b/gi, shorter: 'can', reasonVi: 'Thay "has the ability to" bằng "can" giúp câu mạnh hơn.' },
+  { re: /\ba large number of\b/gi, shorter: 'many / numerous', reasonVi: 'Rút gọn bằng "numerous" hoặc "many".' },
+  { re: /\bit is important to note that\b/gi, shorter: 'notably,', reasonVi: 'Cụm sáo rỗng (cliché) — cắt thẳng vào ý chính hoặc dùng "notably".' },
+  { re: /\bin today's modern world\b/gi, shorter: 'today / currently', reasonVi: 'Cụm sáo rỗng hay bị giám khảo IELTS trừ điểm tự nhiên.' },
+  { re: /\bevery coin has two sides\b/gi, shorter: 'this trend entails both benefits and drawbacks', reasonVi: 'Thành ngữ khuôn mẫu quá phổ biến trong IELTS — nên diễn đạt cụ thể hơn.' },
+];
+
+function countSyllables(word: string): number {
+  const clean = word.toLowerCase().replace(/[^a-z]/g, '');
+  if (!clean) return 0;
+  if (clean.length <= 3) return 1;
+  const trimmed = clean.replace(/(?:[^laeiouy]es|ed|[^laeiouy]e)$/, '').replace(/^y/, '');
+  const groups = trimmed.match(/[aeiouy]{1,2}/g);
+  return Math.max(1, groups ? groups.length : 1);
+}
+
+function analyzeStyleDiagnostics(
+  clean: string,
+  words: string[],
+  sentences: string[],
+  tone: WritingTone
+): StyleDiagnostics {
+  const wordCount = words.length;
+  const sentenceCount = Math.max(1, sentences.length);
+  const lower = clean.toLowerCase();
+
+  if (wordCount === 0) {
+    return {
+      tone,
+      passiveVoicePct: 0,
+      fleschKincaidGrade: 0,
+      sentenceLengthStdDev: 0,
+      burstinessLabelVi: 'Chưa có dữ liệu',
+      cefrProfile: { basicPct: 0, b2Pct: 0, c1c2Pct: 0 },
+      wordinessFlags: [],
+      naturalnessHits: [],
+      toneFitScore: 0,
+      toneFeedbackVi: 'Nhập nội dung để phân tích Style X-Ray.',
+    };
+  }
+
+  // Passive voice ratio across sentences
+  const passiveRe = /\b(?:am|is|are|was|were|be|been|being)\s+(?:[a-z]+ly\s+)?[a-z]+(?:ed|en|built|made|done|known|seen|shown|taken|given|driven|written)\b/i;
+  const passiveSentences = sentences.filter((s) => passiveRe.test(s)).length;
+  const passiveVoicePct = Math.round((passiveSentences / sentenceCount) * 100);
+
+  // Flesch-Kincaid Grade Level
+  const totalSyllables = words.reduce((acc, w) => acc + countSyllables(w), 0);
+  const fkRaw = 0.39 * (wordCount / sentenceCount) + 11.8 * (totalSyllables / wordCount) - 15.59;
+  const fleschKincaidGrade = Math.round(Math.max(1, Math.min(18, fkRaw)) * 10) / 10;
+
+  // Sentence Length StdDev (Burstiness)
+  const sentLens = sentences.map((s) => s.split(/\s+/).filter(Boolean).length);
+  const meanLen = sentLens.reduce((a, b) => a + b, 0) / sentenceCount;
+  const variance = sentLens.reduce((acc, len) => acc + Math.pow(len - meanLen, 2), 0) / sentenceCount;
+  const sentenceLengthStdDev = Math.round(Math.sqrt(variance) * 10) / 10;
+  const burstinessLabelVi =
+    sentenceCount < 2
+      ? 'Cần ≥2 câu để đo nhịp điệu'
+      : sentenceLengthStdDev >= 5.5
+        ? 'Nhịp câu đa dạng (tự nhiên)'
+        : sentenceLengthStdDev >= 3.0
+          ? 'Nhịp câu ổn định'
+          : 'Đều đều (nên xen câu ngắn – dài)';
+
+  // CEFR Vocabulary Profile
+  let c1c2 = 0;
+  let b2 = 0;
+  let basic = 0;
+  for (const w of words) {
+    const norm = w.toLowerCase().replace(/[^a-z]/g, '');
+    if (!norm) continue;
+    if (ACADEMIC_WORDS.includes(norm) || norm.length >= 10) c1c2 += 1;
+    else if (norm.length >= 7) b2 += 1;
+    else basic += 1;
+  }
+  const totalLex = Math.max(1, c1c2 + b2 + basic);
+  const c1c2Pct = Math.round((c1c2 / totalLex) * 100);
+  const b2Pct = Math.round((b2 / totalLex) * 100);
+  const basicPct = Math.max(0, 100 - c1c2Pct - b2Pct);
+
+  // Wordiness / Cliché flags
+  const wordinessFlags: WordinessFlag[] = [];
+  for (const rule of WORDINESS_RULES) {
+    rule.re.lastIndex = 0;
+    const m = clean.match(rule.re);
+    if (m) {
+      wordinessFlags.push({ span: m[0], shorter: rule.shorter, reasonVi: rule.reasonVi });
+    }
+  }
+
+  // Naturalness collocation hits against PHRASAL_VERBS_VAULT & LUDWIG_CORPUS
+  const hitSet = new Set<string>();
+  for (const pv of PHRASAL_VERBS_VAULT) {
+    if (lower.includes(pv.phrase.toLowerCase())) hitSet.add(pv.phrase);
+  }
+  for (const entry of LUDWIG_CORPUS) {
+    const phrase = entry.preferredPhrase.split('/')[0].replace(/\[.*?\]/g, '').trim();
+    if (phrase.length >= 6 && lower.includes(phrase.toLowerCase())) hitSet.add(phrase);
+  }
+  const naturalnessHits = Array.from(hitSet).slice(0, 8);
+
+  // Tone Fit scoring
+  const hasContractions = /\b(?:don't|can't|won't|it's|i'm|we're|they're|isn't|aren't)\b/i.test(clean);
+  const hasCasualSlang = /\b(?:gonna|wanna|stuff|things|cool|awesome|super|kids|lots of)\b/i.test(clean);
+  const hasActionVerbs = /\b(?:propose|recommend|confirm|align|schedule|deliver|review|mitigate|deploy|benchmark|rollback)\b/i.test(clean);
+  let toneFitScore = 82;
+  let toneFeedbackVi = '';
+
+  if (tone === 'ielts-academic') {
+    if (hasContractions) toneFitScore -= 12;
+    if (hasCasualSlang) toneFitScore -= 14;
+    if (c1c2Pct >= 10) toneFitScore += 8;
+    if (wordinessFlags.length > 0) toneFitScore -= wordinessFlags.length * 4;
+    toneFeedbackVi = hasContractions || hasCasualSlang
+      ? 'IELTS Academic: tránh viết tắt (don\'t/can\'t) và từ khẩu ngữ (gonna/stuff/lots of).'
+      : 'Văn phong trang trọng, hợp chuẩn IELTS Academic.';
+  } else if (tone === 'business-email') {
+    if (passiveVoicePct > 35) toneFitScore -= 10;
+    if (hasActionVerbs) toneFitScore += 8;
+    if (meanLen > 24) toneFitScore -= 8;
+    toneFeedbackVi =
+      passiveVoicePct > 35 || meanLen > 24
+        ? 'Business Email: nên giảm câu bị động và rút gọn câu dưới 22 từ để sếp/khách hàng quét nhanh.'
+        : 'Giọng email chuyên nghiệp, súc tích và định hướng hành động rõ ràng.';
+  } else if (tone === 'tech-rfc') {
+    const hasMetricsOrTradeoffs = /\b(?:latency|p99|throughput|tradeoff|scalability|rollback|sla|slo|cache|index|bottleneck|resilient)\b/i.test(clean);
+    if (hasMetricsOrTradeoffs) toneFitScore += 10;
+    if (wordinessFlags.length > 0) toneFitScore -= 8;
+    toneFeedbackVi = hasMetricsOrTradeoffs
+      ? 'Tech RFC sắc bén: có thuật ngữ kiến trúc/tradeoff và cấu trúc trực diện.'
+      : 'Tech RFC: nên bổ sung chỉ số đo lường (latency/throughput) và đánh đổi kỹ thuật (tradeoffs).';
+  } else {
+    if (fleschKincaidGrade > 13) toneFitScore -= 10;
+    if (naturalnessHits.length > 0 || hasContractions) toneFitScore += 8;
+    toneFeedbackVi =
+      fleschKincaidGrade > 13
+        ? 'Conversational: câu hơi nặng học thuật (FK Grade > 13) — hãy tách câu ngắn và dùng thêm phrasal verbs.'
+        : 'Giọng văn tự nhiên, gần gũi và dễ đọc.';
+  }
+
+  return {
+    tone,
+    passiveVoicePct,
+    fleschKincaidGrade,
+    sentenceLengthStdDev,
+    burstinessLabelVi,
+    cefrProfile: { basicPct, b2Pct, c1c2Pct },
+    wordinessFlags,
+    naturalnessHits,
+    toneFitScore: Math.max(35, Math.min(99, toneFitScore)),
+    toneFeedbackVi,
+  };
+}
+
 function roundHalfBand(val: number, min = 2.5, max = 9.0): number {
   const clamped = Math.min(max, Math.max(min, val));
   return Math.round(clamped * 2) / 2;
 }
 
-export function evaluateWriting(text: string, prompt: WritingPrompt): WritingEvaluationResult {
+export function evaluateWriting(
+  text: string,
+  prompt: WritingPrompt,
+  tone: WritingTone = 'ielts-academic'
+): WritingEvaluationResult {
   const clean = text.trim();
   const words = clean ? clean.split(/\s+/).filter(Boolean) : [];
   const wordCount = words.length;
@@ -238,6 +430,7 @@ export function evaluateWriting(text: string, prompt: WritingPrompt): WritingEva
       cohesiveDeviceCount: 0,
       inlineDiffs: [],
       coachSummaryVi: 'Vui lòng nhập nội dung bài viết trước khi chấm điểm.',
+      styleDiagnostics: analyzeStyleDiagnostics('', [], [], tone),
       source: 'builtin',
     };
   }
@@ -248,6 +441,7 @@ export function evaluateWriting(text: string, prompt: WritingPrompt): WritingEva
     .filter((s) => s.length > 2);
   const sentenceCount = sentences.length;
   const lower = clean.toLowerCase();
+  const styleDiagnostics = analyzeStyleDiagnostics(clean, words, sentences, tone);
 
   let cohesiveDeviceCount = 0;
   for (const dev of COHESIVE_DEVICES) {
@@ -295,6 +489,7 @@ export function evaluateWriting(text: string, prompt: WritingPrompt): WritingEva
       cohesiveDeviceCount,
       inlineDiffs,
       coachSummaryVi: `Bài viết hiện mới có ${wordCount} từ (tối thiểu nên viết ${prompt.minWords}+ từ). Chưa đủ dung lượng để đánh giá toàn diện các tiêu chí IELTS.`,
+      styleDiagnostics,
       source: 'builtin',
     };
   }
@@ -355,6 +550,7 @@ export function evaluateWriting(text: string, prompt: WritingPrompt): WritingEva
     cohesiveDeviceCount,
     inlineDiffs,
     coachSummaryVi,
+    styleDiagnostics,
     source: 'builtin',
   };
 }
@@ -362,18 +558,27 @@ export function evaluateWriting(text: string, prompt: WritingPrompt): WritingEva
 export async function evaluateWritingWithAI(
   text: string,
   prompt: WritingPrompt,
-  config: AIConfig
+  config: AIConfig,
+  tone: WritingTone = 'ielts-academic'
 ): Promise<WritingEvaluationResult> {
-  const local = evaluateWriting(text, prompt);
+  const local = evaluateWriting(text, prompt, tone);
   if (local.wordCount === 0 || config.provider === 'builtin') {
     return local;
   }
 
+  const toneInstructionMap: Record<WritingTone, string> = {
+    'ielts-academic': 'IELTS Academic register (formal, zero contractions, cohesive academic prose)',
+    'business-email': 'Executive Business Email register (concise, active voice, clear action items)',
+    'tech-rfc': 'Staff Engineer Technical RFC register (crisp tradeoffs, measurable SLOs, zero fluff)',
+    conversational: 'Natural Conversational register (idiomatic, approachable, clear rhythm)',
+  };
+
   const sysInstruction =
-    `You are an IELTS Writing examiner. Grade the essay against prompt "${prompt.title}": "${prompt.promptText}". ` +
+    `You are an IELTS Writing & Style examiner evaluating in target register: ${toneInstructionMap[tone]}. ` +
+    `Grade the essay against prompt "${prompt.title}": "${prompt.promptText}". ` +
     `Return strict JSON with keys: overallBand (number 0-9), taskResponse (number), coherenceCohesion (number), ` +
     `lexicalResource (number), grammaticalRange (number), coachSummaryVi (string), ` +
-    `rewrittenBand85 (optional complete Band 8.5 upgraded version preserving the learner's arguments), ` +
+    `rewrittenBand85 (optional complete Band 8.5 upgraded version matching the requested register while preserving the learner's arguments), ` +
     `inlineDiffs (optional array of {originalSpan, replacement, category: "Grammar"|"Lexical Upgrade"|"Cohesion", reasonVi}).`;
 
   const completion = await callAIJsonCompletion({

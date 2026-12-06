@@ -1,30 +1,43 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { WRITING_PROMPTS, type WritingPrompt } from '../../data/writingPrompts';
 import { searchLudwigCorpus } from '../../data/ludwigCorpus';
 import {
   evaluateWriting,
   evaluateWritingWithAI,
   type WritingEvaluationResult,
+  type WritingTone,
 } from '../../core/ai/writingEvaluator';
 import type { AIConfig } from '../../core/ai/tutorService';
+import type { WritingRevisionSnapshot } from '../../core/storage/db';
 import { playSuccessSound } from '../../core/phonetics/soundEffects';
 import { IconClock, IconSearch, IconSparkChat } from '../icons/Icons';
 
 interface WritingStudioViewProps {
   aiConfig?: AIConfig;
   writingDrafts?: Record<string, string>;
+  writingHistory?: Record<string, WritingRevisionSnapshot[]>;
   onUpdateDraft?: (promptId: string, text: string) => void;
+  onRecordWritingResult?: (promptId: string, snapshot: WritingRevisionSnapshot) => void;
   onRecordWritingMinutes: (mins: number) => void;
   onSavePhraseToFsrs: (word: string, meaningVi: string, sentence: string) => void;
   onShowToast: (msg: string) => void;
 }
+
+const TONE_OPTIONS: Array<{ id: WritingTone; label: string }> = [
+  { id: 'ielts-academic', label: 'IELTS Academic' },
+  { id: 'business-email', label: 'Business Email' },
+  { id: 'tech-rfc', label: 'Tech RFC' },
+  { id: 'conversational', label: 'Conversational' },
+];
 
 const escapeRegExp = (str: string) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
   aiConfig,
   writingDrafts = {},
+  writingHistory = {},
   onUpdateDraft,
+  onRecordWritingResult,
   onRecordWritingMinutes,
   onSavePhraseToFsrs,
   onShowToast,
@@ -34,6 +47,7 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
   const [essay, setEssay] = useState(
     writingDrafts[initialPrompt.id] ?? initialPrompt.starterDraft
   );
+  const [tone, setTone] = useState<WritingTone>('ielts-academic');
   const [evaluation, setEvaluation] = useState<WritingEvaluationResult | null>(null);
   const [preRewriteEssay, setPreRewriteEssay] = useState<string | null>(null);
   const [isGrading, setIsGrading] = useState(false);
@@ -42,7 +56,19 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
   const [secondsLeft, setSecondsLeft] = useState(initialPrompt.timeLimitMin * 60);
   const [ludwigQuery, setLudwigQuery] = useState('mitigate * risk');
 
+  const mountedRef = useRef(true);
+  const gradeSeqRef = useRef(0);
   const prompt: WritingPrompt = WRITING_PROMPTS[promptIdx] ?? WRITING_PROMPTS[0];
+  const activePromptIdRef = useRef(prompt.id);
+  activePromptIdRef.current = prompt.id;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      gradeSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (!timerActive) return;
@@ -58,6 +84,8 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
   };
 
   const handleSelectPrompt = (idx: number) => {
+    gradeSeqRef.current += 1;
+    setIsGrading(false);
     setPromptIdx(idx);
     const next = WRITING_PROMPTS[idx] ?? WRITING_PROMPTS[0];
     setEssay(writingDrafts[next.id] ?? next.starterDraft);
@@ -73,6 +101,7 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
   );
 
   const ludwigResults = useMemo(() => searchLudwigCorpus(ludwigQuery), [ludwigQuery]);
+  const promptRevisions = writingHistory[prompt.id] ?? [];
 
   const handleEvaluate = async () => {
     if (wordCount === 0 || isGrading) {
@@ -80,19 +109,36 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
       return;
     }
 
+    const seq = ++gradeSeqRef.current;
+    const capturedPrompt = prompt;
+    const capturedEssay = essay;
+    const capturedTone = tone;
     setIsGrading(true);
     try {
       const res = aiConfig
-        ? await evaluateWritingWithAI(essay, prompt, aiConfig)
-        : evaluateWriting(essay, prompt);
+        ? await evaluateWritingWithAI(capturedEssay, capturedPrompt, aiConfig, capturedTone)
+        : evaluateWriting(capturedEssay, capturedPrompt, capturedTone);
+      if (!mountedRef.current || seq !== gradeSeqRef.current || activePromptIdRef.current !== capturedPrompt.id) {
+        return;
+      }
       setEvaluation(res);
+      onRecordWritingResult?.(capturedPrompt.id, {
+        id: `rev-${Date.now()}`,
+        timestamp: Date.now(),
+        tone: capturedTone,
+        overallBand: res.overallBand,
+        wordCount: res.wordCount,
+        text: capturedEssay,
+      });
       onRecordWritingMinutes(4);
       playSuccessSound();
       onShowToast(
         `Điểm Writing (${res.source === 'live' ? 'Live AI' : 'Offline Rubric'}): Band ${res.overallBand.toFixed(1)}`
       );
     } finally {
-      setIsGrading(false);
+      if (mountedRef.current && seq === gradeSeqRef.current) {
+        setIsGrading(false);
+      }
     }
   };
 
@@ -108,7 +154,7 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
       reasonVi,
       `In academic writing, use {{${firstOpt}}} instead of "${originalSpan}".`
     );
-    const updatedLocal = evaluateWriting(nextEssay, prompt);
+    const updatedLocal = evaluateWriting(nextEssay, prompt, tone);
     setEvaluation((prev) => {
       if (prev?.source === 'live') {
         return {
@@ -117,6 +163,7 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
           sentenceCount: updatedLocal.sentenceCount,
           academicWordRatio: updatedLocal.academicWordRatio,
           cohesiveDeviceCount: updatedLocal.cohesiveDeviceCount,
+          styleDiagnostics: updatedLocal.styleDiagnostics,
           inlineDiffs: prev.inlineDiffs.filter((item) => item.id !== diffId),
         };
       }
@@ -419,6 +466,65 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
               </div>
             </div>
 
+            {/* Tone / Register Selector (Grammarly Pro Style) */}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+              <span style={{ fontSize: 11.5, color: 'var(--muted)', fontWeight: 600 }}>Văn phong mục tiêu (Tone):</span>
+              <div className="seg seg-wrap">
+                {TONE_OPTIONS.map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className={tone === t.id ? 'on' : ''}
+                    onClick={() => setTone(t.id)}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {promptRevisions.length > 0 && (
+              <div
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 10,
+                  background: 'var(--raised)',
+                  border: '1px solid var(--line)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  flexWrap: 'wrap',
+                  fontSize: 11.5,
+                }}
+              >
+                <span style={{ color: 'var(--muted)', fontWeight: 620 }}>Lịch sử bản sửa:</span>
+                {promptRevisions.map((rev, idx) => {
+                  const prevBand = idx > 0 ? promptRevisions[idx - 1].overallBand : null;
+                  const delta = prevBand !== null ? Math.round((rev.overallBand - prevBand) * 10) / 10 : null;
+                  return (
+                    <button
+                      key={rev.id}
+                      type="button"
+                      className="gb sm"
+                      title={`Khôi phục bản v${idx + 1} (${rev.wordCount} từ)`}
+                      onClick={() => {
+                        updateEssayText(rev.text);
+                        setTone(rev.tone);
+                        onShowToast(`Đã khôi phục bản sửa v${idx + 1} (Band ${rev.overallBand.toFixed(1)})`);
+                      }}
+                    >
+                      <span className="mono">
+                        v{idx + 1}: {rev.overallBand.toFixed(1)}
+                        {delta !== null && delta !== 0
+                          ? ` (${delta > 0 ? '+' : ''}${delta.toFixed(1)})`
+                          : ''}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             <textarea
               id="writing-essay-editor"
               name="essay"
@@ -529,6 +635,55 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
                   Cohesive Devices: {evaluation.cohesiveDeviceCount}
                 </span>
               </div>
+
+              {/* Grammarly / Superfluent Style X-Ray Metrics Panel */}
+              {evaluation.styleDiagnostics && (
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: 12,
+                    background: 'var(--raised)',
+                    border: '1px solid var(--line)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                    <b style={{ fontSize: 12 }}>Style X-Ray · {TONE_OPTIONS.find((t) => t.id === evaluation.styleDiagnostics.tone)?.label}</b>
+                    <span className="pill-stat cyan mono">Tone Fit {evaluation.styleDiagnostics.toneFitScore}%</span>
+                  </div>
+                  <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                    {evaluation.styleDiagnostics.toneFeedbackVi}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    <span className="tag mono">Passive: {evaluation.styleDiagnostics.passiveVoicePct}%</span>
+                    <span className="tag mono">FK Grade: {evaluation.styleDiagnostics.fleschKincaidGrade}</span>
+                    <span className="tag mono">
+                      Burstiness: σ={evaluation.styleDiagnostics.sentenceLengthStdDev} ({evaluation.styleDiagnostics.burstinessLabelVi})
+                    </span>
+                    <span className="tag mono">
+                      CEFR: Basic {evaluation.styleDiagnostics.cefrProfile.basicPct}% · B2 {evaluation.styleDiagnostics.cefrProfile.b2Pct}% · C1+ {evaluation.styleDiagnostics.cefrProfile.c1c2Pct}%
+                    </span>
+                  </div>
+                  {evaluation.styleDiagnostics.naturalnessHits.length > 0 && (
+                    <div style={{ fontSize: 11.5, color: 'var(--green)' }}>
+                      <b>Collocations tự nhiên:</b> {evaluation.styleDiagnostics.naturalnessHits.join(' · ')}
+                    </div>
+                  )}
+                  {evaluation.styleDiagnostics.wordinessFlags.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      <div style={{ fontSize: 11, fontWeight: 620, color: 'var(--amber)' }}>Cụm rườm rà / Cliché cần cắt gọn:</div>
+                      {evaluation.styleDiagnostics.wordinessFlags.map((wf, i) => (
+                        <div key={i} style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                          <span style={{ color: 'var(--rose)', textDecoration: 'line-through' }}>{wf.span}</span> →{' '}
+                          <b style={{ color: 'var(--green)' }}>{wf.shorter}</b> ({wf.reasonVi})
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {evaluation.rewrittenBand85 && (
                 <div

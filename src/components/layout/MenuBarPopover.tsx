@@ -1,8 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import type { FsrsCard, FsrsRating } from '../../core/fsrs/fsrsEngine';
-import { getSchedulingOptions } from '../../core/fsrs/fsrsEngine';
-import { speakEnglish } from '../../core/phonetics/speechIO';
-import { IconCards, IconLogo, IconSearch, IconVolume } from '../icons/Icons';
+import { getSchedulingOptions, isCardQueueEligible } from '../../core/fsrs/fsrsEngine';
+import { CORE_LEXICON, lookupCoreLexicon } from '../../data/coreLexicon';
+import { wordToIpa } from '../../core/phonetics/ipaScorer';
+import { readClipboardText, speakEnglish } from '../../core/phonetics/speechIO';
+import { IconCards, IconLogo, IconPlus, IconSearch, IconVolume } from '../icons/Icons';
 
 interface MenuBarPopoverProps {
   cards: FsrsCard[];
@@ -11,6 +13,14 @@ interface MenuBarPopoverProps {
   streakDays: number;
   nativeEmbed?: boolean;
   onRateCard: (cardId: string, rating: FsrsRating) => void;
+  onQuickAddCard?: (input: {
+    word: string;
+    ipa: string;
+    meaningVi: string;
+    clozeSentence: string;
+    deck: string;
+  }) => void;
+  onClipboardQuickMine?: () => void;
   onOpenFullApp?: () => void;
 }
 
@@ -21,17 +31,21 @@ export const MenuBarPopover: React.FC<MenuBarPopoverProps> = ({
   streakDays,
   nativeEmbed = false,
   onRateCard,
+  onQuickAddCard,
+  onClipboardQuickMine,
   onOpenFullApp,
 }) => {
   const [tab, setTab] = useState<'flash' | 'lookup'>('flash');
   const [query, setQuery] = useState('');
   const [revealed, setRevealed] = useState(false);
+  const [clipNotice, setClipNotice] = useState('');
 
-  const dueCards = useMemo(
-    () => cards.filter((c) => c.state === 'new' || c.due <= Date.now()),
-    [cards]
-  );
-  const currentCard = dueCards[0] ?? cards[0];
+  const dueCards = useMemo(() => {
+    const now = Date.now();
+    return cards.filter((c) => isCardQueueEligible(c, now) && (c.state === 'new' || c.due <= now));
+  }, [cards]);
+  const eligibleFallback = useMemo(() => cards.find((c) => isCardQueueEligible(c)), [cards]);
+  const currentCard = dueCards[0] ?? eligibleFallback ?? cards[0];
   const options = useMemo(
     () => (currentCard ? getSchedulingOptions(currentCard) : []),
     [currentCard]
@@ -44,6 +58,62 @@ export const MenuBarPopover: React.FC<MenuBarPopoverProps> = ({
       (c) => c.word.toLowerCase().includes(q) || c.meaningVi.toLowerCase().includes(q)
     );
   }, [query, cards]);
+
+  const lexiconMatches = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q || q.length < 2) return [];
+    const deckWords = new Set(cards.map((c) => c.word.toLowerCase()));
+    const out: Array<{ word: string; ipa: string; meaningVi: string; collocation: string }> = [];
+    const exact = lookupCoreLexicon(q);
+    if (exact && !deckWords.has(q)) {
+      out.push({ word: q, ipa: exact.ipa, meaningVi: exact.meaningVi, collocation: exact.collocation });
+    }
+    for (const [w, entry] of Object.entries(CORE_LEXICON)) {
+      if (out.length >= 4) break;
+      if (w === q || deckWords.has(w)) continue;
+      if (w.includes(q) || entry.meaningVi.toLowerCase().includes(q)) {
+        out.push({ word: w, ipa: entry.ipa, meaningVi: entry.meaningVi, collocation: entry.collocation });
+      }
+    }
+    if (out.length === 0 && /^[a-z][a-z\s'-]{1,32}$/i.test(q) && !deckWords.has(q)) {
+      out.push({
+        word: q,
+        ipa: `/${wordToIpa(q)}/`,
+        meaningVi: `Thêm từ nhanh từ Menu Bar (${q})`,
+        collocation: `${q} in context`,
+      });
+    }
+    return out;
+  }, [query, cards]);
+
+  const handleMineClipboard = async () => {
+    if (onClipboardQuickMine) {
+      onClipboardQuickMine();
+      setClipNotice('Đã đào từ từ Clipboard vào FSRS!');
+      return;
+    }
+    const text = (await readClipboardText()).trim();
+    if (!text) {
+      setClipNotice('Clipboard đang trống.');
+      return;
+    }
+    const word = text.split(/[\r\n.!?]+/)[0].trim().replace(/^[^a-zA-Z]+|[^a-zA-Z'-]+$/g, '').slice(0, 42);
+    if (!word) {
+      setClipNotice('Clipboard không có từ tiếng Anh hợp lệ.');
+      return;
+    }
+    const lex = lookupCoreLexicon(word.toLowerCase());
+    onQuickAddCard?.({
+      word,
+      ipa: lex?.ipa ?? `/${wordToIpa(word)}/`,
+      meaningVi: lex?.meaningVi ?? `Đào từ Clipboard (${word})`,
+      clozeSentence: `We use {{${word}}} naturally in context.`,
+      deck: 'Clipboard Mined Deck',
+    });
+    setQuery(word);
+    setTab('lookup');
+    setClipNotice(`Đã thêm "${word}" vào FSRS v5!`);
+  };
 
   const pct = Math.min(100, Math.round((dailyMinutesDone / Math.max(1, dailyGoalMinutes)) * 100));
 
@@ -64,12 +134,27 @@ export const MenuBarPopover: React.FC<MenuBarPopoverProps> = ({
             </div>
           </div>
         </div>
-        {onOpenFullApp && (
-          <button type="button" className="gb sm" onClick={onOpenFullApp}>
-            Mở App chính
+        <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
+          <button
+            type="button"
+            className="gb sm hl"
+            title="Đào nhanh từ vựng đang copy trong Clipboard (⌘⇧V)"
+            onClick={() => void handleMineClipboard()}
+          >
+            <IconPlus size={11} />
+            <span>Clipboard</span>
           </button>
-        )}
+          {onOpenFullApp && (
+            <button type="button" className="gb sm" onClick={onOpenFullApp}>
+              Mở App
+            </button>
+          )}
+        </div>
       </div>
+
+      {clipNotice && (
+        <div style={{ fontSize: 11, color: 'var(--green)' }}>{clipNotice}</div>
+      )}
 
       <div className="bar" style={{ marginTop: 0 }}>
         <div className="b-cyan" style={{ width: `${pct}%` }} />
@@ -177,6 +262,59 @@ export const MenuBarPopover: React.FC<MenuBarPopoverProps> = ({
             autoFocus
           />
           <div style={{ display: 'flex', flexDirection: 'column', gap: 5, maxHeight: 220, overflowY: 'auto' }}>
+            {lexiconMatches.map((lex) => (
+              <div
+                key={`lex-${lex.word}`}
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 10,
+                  border: '1px solid var(--cyan)',
+                  background: 'var(--sel)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 640, fontSize: 12.5 }}>
+                    {lex.word} <span className="mono" style={{ color: 'var(--cyan)', fontSize: 11 }}>{lex.ipa}</span>
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {lex.meaningVi}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="ib sm"
+                    aria-label={`Nghe phát âm ${lex.word}`}
+                    onClick={() => speakEnglish(lex.word)}
+                  >
+                    <IconVolume size={13} />
+                  </button>
+                  {onQuickAddCard && (
+                    <button
+                      type="button"
+                      className="pb sm"
+                      aria-label={`Thêm ${lex.word} vào FSRS`}
+                      onClick={() => {
+                        onQuickAddCard({
+                          word: lex.word,
+                          ipa: lex.ipa,
+                          meaningVi: lex.meaningVi,
+                          clozeSentence: `We naturally use {{${lex.word}}} in "${lex.collocation}".`,
+                          deck: 'MenuBar Quick Lookup',
+                        });
+                        setClipNotice(`Đã thêm "${lex.word}" vào FSRS v5!`);
+                      }}
+                    >
+                      + FSRS
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
             {searchResults.map((c) => (
               <div
                 key={c.id}

@@ -851,11 +851,57 @@ function pickBestSystemVoice(
   );
 }
 
+let activeWordBoundaryTimer: number | null = null;
+
+function clearWordBoundaryTimer(): void {
+  if (activeWordBoundaryTimer !== null && typeof globalThis.clearInterval === 'function') {
+    globalThis.clearInterval(activeWordBoundaryTimer);
+    activeWordBoundaryTimer = null;
+  }
+}
+
+function startProportionalWordBoundary(
+  text: string,
+  rate: number,
+  onWordBoundary: (charIdx: number, charLen: number) => void,
+  durationMsOverride?: number
+): () => void {
+  clearWordBoundaryTimer();
+  const spans: Array<{ idx: number; len: number }> = [];
+  const re = /\S+/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    spans.push({ idx: m.index, len: m[0].length });
+  }
+  if (spans.length === 0) return () => undefined;
+
+  const estDurationMs =
+    durationMsOverride && Number.isFinite(durationMsOverride) && durationMsOverride > 0
+      ? durationMsOverride
+      : Math.max(600, Math.round((spans.length / (2.7 * Math.max(0.5, rate))) * 1000));
+  const stepMs = Math.max(90, Math.round(estDurationMs / spans.length));
+  let cursor = 0;
+  onWordBoundary(spans[0].idx, spans[0].len);
+
+  activeWordBoundaryTimer = Number(
+    globalThis.setInterval(() => {
+      cursor += 1;
+      if (cursor >= spans.length) {
+        clearWordBoundaryTimer();
+        return;
+      }
+      onWordBoundary(spans[cursor].idx, spans[cursor].len);
+    }, stepMs)
+  );
+  return clearWordBoundaryTimer;
+}
+
 function speakWithSystemSpeech(
   text: string,
   targetLang: 'en-US' | 'en-GB' | 'en-AU' | 'vi-VN',
   rate?: number,
-  onEnd?: () => void
+  onEnd?: () => void,
+  onWordBoundary?: (charIdx: number, charLen: number) => void
 ): void {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
     emitSpeechState({ status: 'idle' });
@@ -865,25 +911,49 @@ function speakWithSystemSpeech(
 
   try {
     window.speechSynthesis.cancel();
+    clearWordBoundaryTimer();
     const utter = new SpeechSynthesisUtterance(text);
+    const effectiveRate = rate ?? (targetLang === 'vi-VN' ? activeTtsConfig.speed || 1.0 : 0.96);
     utter.lang = targetLang;
-    utter.rate = rate ?? (targetLang === 'vi-VN' ? activeTtsConfig.speed || 1.0 : 0.96);
+    utter.rate = effectiveRate;
 
     const voices = window.speechSynthesis.getVoices();
     const preferred = pickBestSystemVoice(voices, targetLang);
     if (preferred) utter.voice = preferred;
 
+    let nativeBoundaryFired = false;
+    if (onWordBoundary) {
+      utter.onboundary = (ev) => {
+        if (ev.name === 'word' || ev.name === undefined) {
+          nativeBoundaryFired = true;
+          clearWordBoundaryTimer();
+          const rest = text.slice(ev.charIndex);
+          const nextWord = rest.match(/^\S+/);
+          onWordBoundary(ev.charIndex, ev.charLength || nextWord?.[0].length || 1);
+        }
+      };
+      // Proportional fallback for WebKit/environments where onboundary never fires
+      globalThis.setTimeout(() => {
+        if (!nativeBoundaryFired && runtimeState.status === 'playing' && runtimeState.text === text) {
+          startProportionalWordBoundary(text, effectiveRate, onWordBoundary);
+        }
+      }, 280);
+    }
+
     emitSpeechState({ status: 'playing', text, lang: targetLang, engineUsed: 'system' });
     utter.onend = () => {
+      clearWordBoundaryTimer();
       emitSpeechState({ status: 'idle' });
       onEnd?.();
     };
     utter.onerror = () => {
+      clearWordBoundaryTimer();
       emitSpeechState({ status: 'idle' });
       onEnd?.();
     };
     window.speechSynthesis.speak(utter);
   } catch {
+    clearWordBoundaryTimer();
     emitSpeechState({ status: 'idle' });
     onEnd?.();
   }
@@ -908,9 +978,14 @@ export function shouldRouteToVieneu(targetLang: 'en-US' | 'en-GB' | 'en-AU' | 'v
 function speakInternal(
   text: string,
   targetLang: 'en-US' | 'en-GB' | 'en-AU' | 'vi-VN',
-  options: { rate?: number; onEnd?: () => void } = {}
+  options: {
+    rate?: number;
+    onEnd?: () => void;
+    onWordBoundary?: (charIdx: number, charLen: number) => void;
+  } = {}
 ): void {
   const seq = ++speechRequestSeq;
+  clearWordBoundaryTimer();
   stopActiveVieneuAudio();
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
@@ -921,7 +996,7 @@ function speakInternal(
   }
 
   if (!shouldRouteToVieneu(targetLang)) {
-    speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd);
+    speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
     return;
   }
 
@@ -937,7 +1012,7 @@ function speakInternal(
         typeof URL === 'undefined' ||
         typeof URL.createObjectURL !== 'function'
       ) {
-        speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd);
+        speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
         return;
       }
 
@@ -949,6 +1024,7 @@ function speakInternal(
       activeAudioUrl = url;
 
       const cleanupAndDone = (callEnd: boolean) => {
+        clearWordBoundaryTimer();
         if (activeAudio === audio) {
           stopActiveVieneuAudio();
         } else if (typeof URL.revokeObjectURL === 'function') {
@@ -964,31 +1040,40 @@ function speakInternal(
       audio.onerror = () => {
         cleanupAndDone(false);
         if (seq === speechRequestSeq) {
-          speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd);
+          speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
         }
       };
 
       emitSpeechState({ status: 'playing', text, lang: targetLang, engineUsed: 'vieneu' });
+      if (options.onWordBoundary) {
+        const durMs = Number.isFinite(audio.duration) && audio.duration > 0 ? (audio.duration / audio.playbackRate) * 1000 : undefined;
+        startProportionalWordBoundary(text, targetRate, options.onWordBoundary, durMs);
+      }
       const playPromise = audio.play();
       if (playPromise && typeof playPromise.catch === 'function') {
         playPromise.catch(() => {
           cleanupAndDone(false);
           if (seq === speechRequestSeq) {
-            speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd);
+            speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
           }
         });
       }
     })
     .catch(() => {
       if (seq === speechRequestSeq) {
-        speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd);
+        speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
       }
     });
 }
 
 export function speakEnglish(
   text: string,
-  options: { accent?: EnglishAccent; rate?: number; onEnd?: () => void } = {}
+  options: {
+    accent?: EnglishAccent;
+    rate?: number;
+    onEnd?: () => void;
+    onWordBoundary?: (charIdx: number, charLen: number) => void;
+  } = {}
 ): void {
   const accent = options.accent ?? activeTtsConfig.englishAccent ?? 'US General';
   const targetLang = accent === 'UK RP' ? 'en-GB' : accent === 'AUS' ? 'en-AU' : 'en-US';
@@ -1032,6 +1117,7 @@ export function speakBilingual(
 
 export function stopSpeaking(): void {
   speechRequestSeq += 1;
+  clearWordBoundaryTimer();
   stopActiveVieneuAudio();
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
@@ -1051,6 +1137,7 @@ export function showNativeVocabNotification(payload: {
   example: string;
   cefr: string;
   hideMeaning?: boolean;
+  quizChoices?: Array<{ cardId: string; meaningVi: string; isCorrect: boolean }>;
 }): boolean {
   if (hasNativeMacBridge()) {
     try {
@@ -1109,12 +1196,101 @@ export interface SpeechRecognitionSession {
 }
 
 export function startSpeechCapture(callbacks: {
+  locale?: string;
   onInterim?: (text: string) => void;
-  onFinal: (text: string) => void;
+  onFinal: (text: string, meta?: { pauseRatio?: number }) => void;
+  onRms?: (rmsLevel: number, pauseRatio: number) => void;
   onError?: (reason: string) => void;
   onEnd?: () => void;
 }): SpeechRecognitionSession | null {
   if (typeof window === 'undefined') return null;
+
+  // Prefer Native macOS On-Device SFSpeechRecognizer + AVAudioEngine when running inside T-English.app
+  if (hasNativeMacBridge() && typeof window.addEventListener === 'function') {
+    const sessionId = `ns-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    let latest = '';
+    let latestPauseRatio = 0;
+    let delivered = false;
+    let stopped = false;
+
+    const cleanup = () => {
+      window.removeEventListener('tenglish-native-speech', onNativeEvent);
+    };
+
+    const deliverOnce = (txt: string) => {
+      if (delivered || !txt) return;
+      delivered = true;
+      callbacks.onFinal(txt, { pauseRatio: latestPauseRatio });
+    };
+
+    const onNativeEvent = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        sessionId?: string;
+        type?: string;
+        text?: string;
+        rmsLevel?: number;
+        pauseRatio?: number;
+        error?: string;
+      }>).detail;
+      if (!detail || detail.sessionId !== sessionId) return;
+      if (typeof detail.pauseRatio === 'number' && Number.isFinite(detail.pauseRatio)) {
+        latestPauseRatio = detail.pauseRatio;
+      }
+      if (detail.type === 'rms') {
+        callbacks.onRms?.(Number(detail.rmsLevel ?? 0), latestPauseRatio);
+      } else if (detail.type === 'interim') {
+        latest = String(detail.text ?? '').trim();
+        callbacks.onInterim?.(latest);
+      } else if (detail.type === 'final') {
+        latest = String(detail.text ?? '').trim();
+        if (latest) deliverOnce(latest);
+      } else if (detail.type === 'error') {
+        callbacks.onError?.(detail.error || 'speech_recognition_error');
+      } else if (detail.type === 'ended') {
+        cleanup();
+        if (latest) deliverOnce(latest);
+        callbacks.onEnd?.();
+      }
+    };
+
+    window.addEventListener('tenglish-native-speech', onNativeEvent);
+    try {
+      const win = window as unknown as {
+        webkit: { messageHandlers: { tenglish: { postMessage: (msg: unknown) => void } } };
+      };
+      win.webkit.messageHandlers.tenglish.postMessage({
+        action: 'startNativeSpeechCapture',
+        sessionId,
+        locale: callbacks.locale || 'en-US',
+      });
+    } catch {
+      cleanup();
+      callbacks.onError?.('Không thể khởi tạo nhận diện giọng nói macOS.');
+      return null;
+    }
+
+    return {
+      stop: () => {
+        if (stopped) return;
+        stopped = true;
+        try {
+          const win = window as unknown as {
+            webkit?: { messageHandlers?: { tenglish?: { postMessage: (msg: unknown) => void } } };
+          };
+          win.webkit?.messageHandlers?.tenglish?.postMessage({
+            action: 'stopNativeSpeechCapture',
+            sessionId,
+          });
+        } catch {
+          // ignore
+        }
+        cleanup();
+        if (latest) deliverOnce(latest);
+        callbacks.onEnd?.();
+      },
+    };
+  }
+
   const win = window as unknown as {
     SpeechRecognition?: new () => {
       lang: string;
@@ -1352,4 +1528,74 @@ export function exportTextFile(filename: string, content: string, mimeType = 'te
   a.download = filename;
   a.click();
   URL.revokeObjectURL(url);
+}
+
+export async function readClipboardText(): Promise<string> {
+  if (hasNativeMacBridge() && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    const requestId = `cb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        window.removeEventListener('tenglish-clipboard-response', onResp);
+        resolve('');
+      }, 2000);
+      const onResp = (ev: Event) => {
+        const detail = (ev as CustomEvent<{ requestId?: string; text?: string }>).detail;
+        if (!detail || detail.requestId !== requestId || settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        window.removeEventListener('tenglish-clipboard-response', onResp);
+        resolve(typeof detail.text === 'string' ? detail.text : '');
+      };
+      window.addEventListener('tenglish-clipboard-response', onResp);
+      const win = window as unknown as {
+        webkit: { messageHandlers: { tenglish: { postMessage: (msg: unknown) => void } } };
+      };
+      win.webkit.messageHandlers.tenglish.postMessage({ action: 'readClipboard', requestId });
+    });
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.readText) {
+    try {
+      return (await navigator.clipboard.readText()).trim();
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
+
+export function isAllowedExternalUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'youglish.com' && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
+export function openAllowedExternalUrl(rawUrl: string): boolean {
+  if (!isAllowedExternalUrl(rawUrl)) return false;
+  if (hasNativeMacBridge() && typeof window !== 'undefined') {
+    try {
+      const win = window as unknown as {
+        webkit: { messageHandlers: { tenglish: { postMessage: (msg: unknown) => void } } };
+      };
+      win.webkit.messageHandlers.tenglish.postMessage({
+        action: 'openExternalUrl',
+        requestId: `ext-${Date.now()}`,
+        url: rawUrl,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (typeof window !== 'undefined' && typeof window.open === 'function') {
+    window.open(rawUrl, '_blank', 'noopener,noreferrer');
+    return true;
+  }
+  return false;
 }

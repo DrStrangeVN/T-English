@@ -5,10 +5,74 @@ import { speakEnglish, triggerHaptic } from '../../core/phonetics/speechIO';
 import { playErrorSound, playKeyClickSound, playSuccessSound } from '../../core/phonetics/soundEffects';
 import { IconVolume } from '../icons/Icons';
 
+export interface DictationAlignmentResult {
+  matchPct: number;
+  wordComparison: Array<{ expected: string; got: string; match: boolean }>;
+}
+
+/**
+ * DP / Longest Common Subsequence (LCS) word-alignment diff for Dictation checking.
+ * Prevents a single missing or extra word from cascading false mismatches across the rest of the sentence.
+ */
+export function alignDictationWords(targetText: string, userText: string): DictationAlignmentResult {
+  const normalize = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^a-z'\s]/g, ' ')
+      .split(/\s+/)
+      .filter(Boolean);
+
+  const targetWords = normalize(targetText);
+  const userWords = normalize(userText);
+  const m = targetWords.length;
+  const n = userWords.length;
+
+  const dp: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (targetWords[i] === userWords[j]) {
+        dp[i][j] = 1 + dp[i + 1][j + 1];
+      } else {
+        dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+  }
+
+  const matchedUserForTarget = new Map<number, string>();
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (targetWords[i] === userWords[j]) {
+      matchedUserForTarget.set(i, userWords[j]);
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      i += 1;
+    } else {
+      j += 1;
+    }
+  }
+
+  let hits = 0;
+  const wordComparison = targetWords.map((expected, idx) => {
+    const matched = matchedUserForTarget.has(idx);
+    if (matched) hits += 1;
+    return {
+      expected,
+      got: matched ? matchedUserForTarget.get(idx)! : '',
+      match: matched,
+    };
+  });
+
+  const matchPct = Math.round((hits / Math.max(1, targetWords.length)) * 100);
+  return { matchPct, wordComparison };
+}
+
 interface QwertyDictationProps {
   bestWpm: number;
   soundEffectsEnabled: boolean;
   onUpdateBestWpm: (wpm: number) => void;
+  onRecordDictationScore?: (scorePct: number) => void;
   onShowToast: (msg: string) => void;
 }
 
@@ -16,6 +80,7 @@ export const QwertyDictation: React.FC<QwertyDictationProps> = ({
   bestWpm,
   soundEffectsEnabled,
   onUpdateBestWpm,
+  onRecordDictationScore,
   onShowToast,
 }) => {
   const [mode, setMode] = useState<'typing' | 'dictation'>('typing');
@@ -30,7 +95,7 @@ export const QwertyDictation: React.FC<QwertyDictationProps> = ({
   const startTimeRef = useRef<number | null>(null);
   const lastKeyTimeRef = useRef<number | null>(null);
   const [wpm, setWpm] = useState(0);
-  const [wpmHistory, setWpmHistory] = useState<number[]>([52, 58, 61, 64, 68]);
+  const [wpmHistory, setWpmHistory] = useState<number[]>(() => (bestWpm > 0 ? [bestWpm] : []));
 
   // Audio Dictation state
   const [dictIdx, setDictIdx] = useState(0);
@@ -98,25 +163,11 @@ export const QwertyDictation: React.FC<QwertyDictationProps> = ({
     totalKeystrokes > 0 ? Math.round((correctKeystrokes / totalKeystrokes) * 100) : 100;
 
   const checkDictation = () => {
-    const normalize = (s: string) =>
-      s
-        .toLowerCase()
-        .replace(/[^a-z\s]/g, '')
-        .split(/\s+/)
-        .filter(Boolean);
-    const targetWords = normalize(dictTrack.text);
-    const userWords = normalize(dictInput);
-    let hits = 0;
-    const wordComparison = targetWords.map((w, i) => {
-      const got = userWords[i] ?? '';
-      const match = got === w;
-      if (match) hits += 1;
-      return { expected: w, got, match };
-    });
-    const matchPct = Math.round((hits / Math.max(1, targetWords.length)) * 100);
-    setDictChecked({ matchPct, wordComparison });
-    if (matchPct >= 85 && soundEffectsEnabled) playSuccessSound();
-    onShowToast(`Độ chính xác chính tả: ${matchPct}%`);
+    const aligned = alignDictationWords(dictTrack.text, dictInput);
+    setDictChecked(aligned);
+    onRecordDictationScore?.(aligned.matchPct);
+    if (aligned.matchPct >= 85 && soundEffectsEnabled) playSuccessSound();
+    onShowToast(`Độ chính xác chính tả (LCS): ${aligned.matchPct}% (+${aligned.matchPct >= 80 ? 20 : 10} XP)`);
   };
 
   const maxWpmHist = Math.max(80, ...wpmHistory);
@@ -252,19 +303,25 @@ export const QwertyDictation: React.FC<QwertyDictationProps> = ({
                   Biểu đồ Tốc độ Gõ (Live WPM Sparkline)
                 </div>
                 <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'center', gap: 6, height: 48 }}>
-                  {wpmHistory.map((val, idx) => (
-                    <div
-                      key={idx}
-                      title={`${val} WPM`}
-                      style={{
-                        width: 14,
-                        height: Math.max(8, Math.round((val / maxWpmHist) * 42)),
-                        borderRadius: 4,
-                        background: idx === wpmHistory.length - 1 ? 'var(--cyan)' : 'var(--indigo)',
-                        opacity: idx === wpmHistory.length - 1 ? 1 : 0.65,
-                      }}
-                    />
-                  ))}
+                  {wpmHistory.length === 0 ? (
+                    <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                      Hoàn thành từ đầu tiên để vẽ biểu đồ WPM thực tế của bạn.
+                    </span>
+                  ) : (
+                    wpmHistory.map((val, idx) => (
+                      <div
+                        key={idx}
+                        title={`${val} WPM`}
+                        style={{
+                          width: 14,
+                          height: Math.max(8, Math.round((val / maxWpmHist) * 42)),
+                          borderRadius: 4,
+                          background: idx === wpmHistory.length - 1 ? 'var(--cyan)' : 'var(--indigo)',
+                          opacity: idx === wpmHistory.length - 1 ? 1 : 0.65,
+                        }}
+                      />
+                    ))
+                  )}
                 </div>
               </div>
             )}

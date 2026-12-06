@@ -498,7 +498,7 @@ int main() {
 }
 `);
     try {
-      execFileSync('clang++', ['-std=c++17', '-ObjC++', '-fobjc-arc', '-Wno-nonnull', '-framework', 'Cocoa', '-framework', 'WebKit', source, '-o', binary], { timeout: 20_000 });
+      execFileSync('clang++', ['-std=c++17', '-ObjC++', '-fobjc-arc', '-Wno-nonnull', '-framework', 'Cocoa', '-framework', 'WebKit', '-framework', 'Speech', '-framework', 'AVFoundation', source, '-o', binary], { timeout: 20_000 });
       try {
         expect(execFileSync(binary, { encoding: 'utf8', timeout: 15_000 })).toContain('native host regression harness passed');
       } catch (error) {

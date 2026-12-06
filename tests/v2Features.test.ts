@@ -226,7 +226,7 @@ describe('T-English v2.0 Expanded Engines & Curricula', () => {
 
   it('evaluates CEFR placement test scores accurately across A1-C2', () => {
     expect(PLACEMENT_TEST_QUESTIONS.length).toBe(12);
-    expect(CURRICULUM_UNITS.length).toBe(6);
+    expect(CURRICULUM_UNITS.length).toBe(10);
 
     expect(evaluatePlacementScore(11, 12).cefr).toBe('C2');
     expect(evaluatePlacementScore(9, 12).cefr).toBe('C1');

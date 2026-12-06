@@ -1,5 +1,5 @@
 import type { AIConfig, MemoryLedgerItem, TurnCorrection } from '../ai/tutorService';
-import type { FsrsCard } from '../fsrs/fsrsEngine';
+import type { FsrsCard, ReviewLogEntry } from '../fsrs/fsrsEngine';
 import type { ReaderArticle } from '../../data/readerArticles';
 import type { RoleplayScenario } from '../../data/roleplayScenarios';
 import { INITIAL_FSRS_CARDS } from '../../data/dictionaries';
@@ -81,6 +81,22 @@ export interface AppSettings {
   vocabNotifications: VocabNotificationConfig;
 }
 
+export interface WritingRevisionSnapshot {
+  id: string;
+  timestamp: number;
+  tone: 'ielts-academic' | 'business-email' | 'tech-rfc' | 'conversational';
+  overallBand: number;
+  wordCount: number;
+  text: string;
+}
+
+export interface SpeakingMetricsSnapshot {
+  date: string;
+  wpm: number;
+  fillerRate: number;
+  overallBand: number;
+}
+
 export interface StudyStats {
   immersionMinutes: number; // 1,000-hour target = 60,000 mins
   streakDays: number;
@@ -97,6 +113,10 @@ export interface StudyStats {
   wordFamiliarity: Record<string, 1 | 2 | 3 | 4 | 5>; // LingQ 1..5 scale
   dailyActivityLog: Record<string, number>; // YYYY-MM-DD -> activity units
   streakShieldUsedDate?: string;
+  dictationScores?: number[];
+  writingBandHistory?: number[];
+  matchBestSec?: number | null;
+  speakingMetricsHistory?: SpeakingMetricsSnapshot[];
 }
 
 export interface TEnglishState {
@@ -106,10 +126,12 @@ export interface TEnglishState {
   stats: StudyStats;
   memoryLedger: MemoryLedgerItem[];
   writingDrafts: Record<string, string>;
+  writingHistory: Record<string, WritingRevisionSnapshot[]>;
   customArticles: ReaderArticle[];
   customScenarios: RoleplayScenario[];
   tutorSessions: Record<string, SavedTutorSession>;
   notificationHistory: VocabNotificationLogItem[];
+  reviewHistory: ReviewLogEntry[];
 }
 
 export const STORAGE_KEY = 't-english-state-v2';
@@ -311,13 +333,19 @@ export function createDefaultState(): TEnglishState {
         bottleneck: 3,
       },
       dailyActivityLog: seededLog,
+      dictationScores: [],
+      writingBandHistory: [],
+      matchBestSec: null,
+      speakingMetricsHistory: [],
     },
     memoryLedger: DEFAULT_MEMORY_LEDGER,
     writingDrafts: {},
+    writingHistory: {},
     customArticles: [],
     customScenarios: [],
     tutorSessions: {},
     notificationHistory: [],
+    reviewHistory: [],
   };
 }
 
@@ -343,13 +371,19 @@ export function createCleanStartState(): TEnglishState {
       xpTotal: 0,
       wordFamiliarity: {},
       dailyActivityLog: {},
+      dictationScores: [],
+      writingBandHistory: [],
+      matchBestSec: null,
+      speakingMetricsHistory: [],
     },
     memoryLedger: [],
     writingDrafts: {},
+    writingHistory: {},
     customArticles: [],
     customScenarios: [],
     tutorSessions: {},
     notificationHistory: [],
+    reviewHistory: [],
   };
 }
 
@@ -431,13 +465,36 @@ export function hydrateState(parsed: Partial<TEnglishState>): TEnglishState {
           ? parsed.stats.wordFamiliarity
           : fallback.stats.wordFamiliarity,
       dailyActivityLog: activityLog,
+      dictationScores: Array.isArray(parsed.stats?.dictationScores)
+        ? parsed.stats.dictationScores.filter((n) => typeof n === 'number' && Number.isFinite(n)).slice(-20)
+        : [],
+      writingBandHistory: Array.isArray(parsed.stats?.writingBandHistory)
+        ? parsed.stats.writingBandHistory.filter((n) => typeof n === 'number' && Number.isFinite(n)).slice(-20)
+        : [],
+      matchBestSec:
+        typeof parsed.stats?.matchBestSec === 'number' && Number.isFinite(parsed.stats.matchBestSec)
+          ? parsed.stats.matchBestSec
+          : null,
+      speakingMetricsHistory: Array.isArray(parsed.stats?.speakingMetricsHistory)
+        ? parsed.stats.speakingMetricsHistory.slice(-20)
+        : [],
     },
     memoryLedger: Array.isArray(parsed.memoryLedger) ? parsed.memoryLedger : fallback.memoryLedger,
     writingDrafts: parsed.writingDrafts && typeof parsed.writingDrafts === 'object' ? parsed.writingDrafts : {},
+    writingHistory:
+      parsed.writingHistory && typeof parsed.writingHistory === 'object'
+        ? Object.fromEntries(
+            Object.entries(parsed.writingHistory).map(([k, v]) => [
+              k,
+              Array.isArray(v) ? v.slice(-10) : [],
+            ])
+          )
+        : {},
     customArticles: Array.isArray(parsed.customArticles) ? parsed.customArticles.slice(0, 30) : [],
     customScenarios: Array.isArray(parsed.customScenarios) ? parsed.customScenarios.slice(0, 20) : [],
     tutorSessions: parsed.tutorSessions && typeof parsed.tutorSessions === 'object' ? parsed.tutorSessions : {},
     notificationHistory: Array.isArray(parsed.notificationHistory) ? parsed.notificationHistory.slice(0, 100) : [],
+    reviewHistory: Array.isArray(parsed.reviewHistory) ? parsed.reviewHistory.slice(-1000) : [],
   };
 }
 

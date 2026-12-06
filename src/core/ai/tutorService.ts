@@ -292,6 +292,126 @@ export const GRAMMAR_RULES: Array<{
     memoryLabel: 'because ... so -> because ...',
     explainVi: 'Không dùng đồng thời cả "because" và "so" trong cùng một câu ghép — chỉ giữ một liên từ.',
   },
+  {
+    pattern: /\bi very like\b/gi,
+    fix: () => 'I really like',
+    issueSnippet: 'very like',
+    memoryLabel: 'I very like -> I really like',
+    explainVi: 'Không dùng "very" đứng trước động từ thường "like". Dùng "I really like" hoặc "I thoroughly enjoy".',
+  },
+  {
+    pattern: /\blisten music\b/gi,
+    fix: () => 'listen to music',
+    issueSnippet: 'listen music',
+    memoryLabel: 'listen music -> listen to music',
+    explainVi: 'Động từ "listen" là nội động từ, bắt buộc đi kèm giới từ "to" trước tân ngữ: "listen to music / podcasts".',
+  },
+  {
+    pattern: /\bwait (me|you|him|her|us|them)\b/gi,
+    fix: (m) => `wait for ${m.split(' ')[1]}`,
+    issueSnippet: 'wait + object',
+    memoryLabel: 'wait someone -> wait for someone',
+    explainVi: 'Cụm chuẩn là "wait for someone/something", không bỏ giới từ "for".',
+  },
+  {
+    pattern: /\bgraduate university\b/gi,
+    fix: () => 'graduate from university',
+    issueSnippet: 'graduate university',
+    memoryLabel: 'graduate university -> graduate from university',
+    explainVi: 'Cụm chuẩn là "graduate from university / college" (tốt nghiệp từ trường).',
+  },
+  {
+    pattern: /\benjoy to ([a-z]+)\b/gi,
+    fix: (m) => {
+      const v = m.replace(/^enjoy to /i, '');
+      const ing = v.endsWith('e') && !v.endsWith('ee') ? `${v.slice(0, -1)}ing` : `${v}ing`;
+      return `enjoy ${ing}`;
+    },
+    issueSnippet: 'enjoy to V',
+    memoryLabel: 'enjoy to V -> enjoy V-ing',
+    explainVi: 'Sau "enjoy" bắt buộc dùng danh động từ V-ing (enjoy learning/working), không dùng "to V".',
+  },
+  {
+    pattern: /\bavoid to ([a-z]+)\b/gi,
+    fix: (m) => {
+      const v = m.replace(/^avoid to /i, '');
+      const ing = v.endsWith('e') && !v.endsWith('ee') ? `${v.slice(0, -1)}ing` : `${v}ing`;
+      return `avoid ${ing}`;
+    },
+    issueSnippet: 'avoid to V',
+    memoryLabel: 'avoid to V -> avoid V-ing',
+    explainVi: 'Sau "avoid" luôn dùng V-ing (avoid making mistakes), không dùng "to V".',
+  },
+  {
+    pattern: /\bmost of people\b/gi,
+    fix: () => 'most people',
+    issueSnippet: 'most of people',
+    memoryLabel: 'most of people -> most people',
+    explainVi: 'Nói chung dùng "most people" (không có "of"). Chỉ dùng "most of the people" khi có mạo từ xác định "the".',
+  },
+  {
+    pattern: /\bcontact with (me|us|them|the|our)\b/gi,
+    fix: (m) => m.replace(/\bcontact with\b/i, 'contact'),
+    issueSnippet: 'contact with',
+    memoryLabel: 'contact with -> contact',
+    explainVi: 'Động từ "contact" là ngoại động từ đi trực tiếp với tân ngữ ("contact us"), chỉ dùng "in contact with" khi là danh từ.',
+  },
+  {
+    pattern: /\bemphasize on\b/gi,
+    fix: () => 'emphasize',
+    issueSnippet: 'emphasize on',
+    memoryLabel: 'emphasize on -> emphasize',
+    explainVi: 'Động từ "emphasize" không đi kèm "on" ("emphasize the point"). Chỉ dùng "place emphasis on" khi là danh từ.',
+  },
+  {
+    pattern: /\bcomprise of\b/gi,
+    fix: () => 'comprise',
+    issueSnippet: 'comprise of',
+    memoryLabel: 'comprise of -> comprise / consist of',
+    explainVi: 'Dùng "comprise" (không có "of") hoặc "consist of / be composed of".',
+  },
+  {
+    pattern: /\breply (me|him|her|us|them)\b/gi,
+    fix: (m) => `reply to ${m.split(' ')[1]}`,
+    issueSnippet: 'reply + person',
+    memoryLabel: 'reply me -> reply to me',
+    explainVi: 'Động từ "reply" cần giới từ "to" trước người nhận: "reply to me / reply to the email".',
+  },
+  {
+    pattern: /\bcan able to\b/gi,
+    fix: () => 'am able to',
+    issueSnippet: 'can able to',
+    memoryLabel: 'can able to -> can / be able to',
+    explainVi: 'Không ghép đồng thời "can" và "able to" vì trùng nghĩa khả năng — chỉ dùng một trong hai.',
+  },
+  {
+    pattern: /\bdid not went\b/gi,
+    fix: () => 'did not go',
+    issueSnippet: 'did not went',
+    memoryLabel: 'did not went -> did not go',
+    explainVi: 'Sau trợ động từ quá khứ "did / did not", động từ chính trở về dạng nguyên mẫu ("go", không chia "went").',
+  },
+  {
+    pattern: /\bdoesn't has\b/gi,
+    fix: () => "doesn't have",
+    issueSnippet: "doesn't has",
+    memoryLabel: "doesn't has -> doesn't have",
+    explainVi: 'Sau trợ động từ "doesn\'t", động từ phải ở dạng nguyên mẫu "have".',
+  },
+  {
+    pattern: /\bborrow me\b/gi,
+    fix: () => 'lend me',
+    issueSnippet: 'borrow me',
+    memoryLabel: 'borrow me -> lend me',
+    explainVi: '"Borrow" là đi mượn (borrow from), còn cho ai mượn phải dùng "lend me" (hoặc "Could I borrow...?").',
+  },
+  {
+    pattern: /\bopen the light\b/gi,
+    fix: () => 'turn on the light',
+    issueSnippet: 'open the light',
+    memoryLabel: 'open the light -> turn on the light',
+    explainVi: 'Bật/tắt thiết bị điện dùng "turn on / turn off" (không dịch từng chữ tiếng Việt thành "open the light").',
+  },
 ];
 
 function upgradeSentenceToC1(text: string): string {
@@ -649,7 +769,7 @@ export async function testAIConnection(config: AIConfig): Promise<AIConnectionTe
       ok: true,
       provider: 'builtin',
       latencyMs: 1,
-      message: 'Built-in Offline Linguistic Engine (24 quy tắc ngữ pháp + C1 Upgrade) luôn sẵn sàng 0ms.',
+      message: `Built-in Offline Linguistic Engine (${GRAMMAR_RULES.length} quy tắc ngữ pháp + C1 Upgrade) luôn sẵn sàng 0ms.`,
     };
   }
 
@@ -698,7 +818,7 @@ export async function fetchAvailableAiModels(config: AIConfig): Promise<AIModelD
     return {
       ok: true,
       models: [],
-      message: 'Built-in Offline Engine (24 quy tắc ngữ pháp) chạy trực tiếp, không cần nạp model ngoài.',
+      message: `Built-in Offline Engine (${GRAMMAR_RULES.length} quy tắc ngữ pháp) chạy trực tiếp, không cần nạp model ngoài.`,
     };
   }
 
@@ -906,6 +1026,174 @@ export async function enrichVocabCardWithAI(
   };
 }
 
+export interface BilingualRescueResult {
+  viOriginal: string;
+  casual: string;
+  c1: string;
+  tipVi: string;
+  keyPhrase: string;
+  source: 'live' | 'phrasebook';
+}
+
+const BILINGUAL_RESCUE_PHRASEBOOK: Array<{
+  keywords: string[];
+  casual: string;
+  c1: string;
+  tipVi: string;
+  keyPhrase: string;
+}> = [
+  { keywords: ['đánh đổi', 'cân bằng', 'tradeoff', 'ưu nhược'], casual: 'There is a tradeoff between speed and quality.', c1: 'We have to strike a delicate balance between rapid delivery and architectural integrity.', tipVi: 'Dùng "strike a delicate balance" để ghi điểm Band 8.0+ khi bàn về ưu nhược điểm.', keyPhrase: 'strike a delicate balance' },
+  { keywords: ['nói thẳng', 'thẳng thắn', 'thật lòng'], casual: 'To be honest, this plan feels too risky.', c1: 'To put it bluntly, this approach exposes us to unnecessary operational risk.', tipVi: '"To put it bluntly" sắc nét và chuyên nghiệp hơn "Honestly" trong công việc.', keyPhrase: 'to put it bluntly' },
+  { keywords: ['tắc nghẽn', 'chậm', 'độ trễ', 'nghẽn'], casual: 'The database is slowing everything down.', c1: 'The unindexed query has become our primary latency bottleneck.', tipVi: 'Thay "slow down" bằng "latency bottleneck" chuẩn System Design.', keyPhrase: 'latency bottleneck' },
+  { keywords: ['hoãn', 'dời lịch', 'đổi lịch', 'hẹn lại'], casual: 'Can we move the meeting to tomorrow?', c1: 'Would it be possible to reschedule our sync to tomorrow afternoon?', tipVi: 'Dùng "Would it be possible to reschedule..." cực kỳ lịch sự với khách hàng/sếp.', keyPhrase: 'reschedule our sync' },
+  { keywords: ['cốt lõi', 'tóm lại', 'quy về', 'chủ yếu'], casual: 'Basically, it is all about consistency.', c1: 'Ultimately, it boils down to sustained consistency rather than intensity.', tipVi: '"Boils down to" là phrasal verb bản xứ rất tự nhiên khi chốt ý.', keyPhrase: 'boils down to' },
+  { keywords: ['đồng ý', 'nhất trí', 'tán thành'], casual: 'I totally agree with your point.', c1: 'I completely concur with your assessment, particularly regarding scalability.', tipVi: 'Tránh lỗi "I am agree"; dùng "I completely agree / concur with".', keyPhrase: 'concur with' },
+  { keywords: ['không đồng ý', 'phản đối', 'khác ý', 'góc nhìn khác'], casual: 'I see your point, but I look at it differently.', c1: 'I appreciate your perspective; that being said, I have reservations about the timeline.', tipVi: '"Have reservations about" giúp phản biện lịch sự kiểu executive.', keyPhrase: 'have reservations about' },
+  { keywords: ['giảm thiểu', 'rủi ro', 'phòng ngừa'], casual: 'We should lower the risk before launching.', c1: 'We should implement safeguards to mitigate potential rollout risks.', tipVi: 'Collocation vàng: "mitigate risk" (không dùng "reduce down risk").', keyPhrase: 'mitigate potential risks' },
+  { keywords: ['giải thích', 'làm rõ', 'chưa hiểu'], casual: 'Could you explain that part again?', c1: 'Could you elaborate on the rationale behind that decision?', tipVi: 'Dùng "elaborate on" (giải thích sâu thêm) chuẩn C1.', keyPhrase: 'elaborate on' },
+  { keywords: ['bận', 'quá tải', 'nhiều việc'], casual: 'I have a lot on my plate this week.', c1: 'My bandwidth is fairly constrained this sprint due to competing priorities.', tipVi: '"Have a lot on my plate" (tự nhiên) vs "bandwidth is constrained" (chuyên nghiệp).', keyPhrase: 'a lot on my plate' },
+  { keywords: ['bắt đầu', 'triển khai', 'xắn tay'], casual: 'Let us get the ball rolling today.', c1: 'Let us initiate the rollout and establish clear milestones.', tipVi: '"Get the ball rolling" là idiom thông dụng khi khởi động dự án.', keyPhrase: 'get the ball rolling' },
+  { keywords: ['kiểm tra lại', 'xem kỹ', 'rà soát'], casual: 'Let me double-check the numbers first.', c1: 'Allow me to scrutinize the telemetry before finalizing the proposal.', tipVi: 'Dùng "double-check" trong chat nhanh và "scrutinize" khi cần sự chặt chẽ.', keyPhrase: 'scrutinize the telemetry' },
+  { keywords: ['phụ thuộc', 'tùy thuộc', 'tùy vào'], casual: 'It really depends on our budget.', c1: 'The optimal path is largely contingent upon our resource constraints.', tipVi: 'Tránh "depend of" → dùng "depend on" (casual) hoặc "contingent upon" (C1).', keyPhrase: 'contingent upon' },
+  { keywords: ['cải thiện', 'tốt hơn', 'nâng cấp'], casual: 'We can make the user flow much smoother.', c1: 'We can substantially streamline the user journey to boost retention.', tipVi: '"Streamline" diễn đạt cực chuẩn cho việc tối ưu quy trình gọn mượt.', keyPhrase: 'streamline' },
+  { keywords: ['thảo luận', 'bàn bạc', 'trao đổi'], casual: 'Let us discuss the launch plan.', c1: 'Let us align on the strategic roadmap before diving into tactics.', tipVi: 'Không dùng "discuss about"; dùng trực tiếp "discuss [topic]" hoặc "align on".', keyPhrase: 'align on' },
+  { keywords: ['xin lỗi', 'trễ', 'muộn'], casual: 'Sorry I am running a few minutes late.', c1: 'My apologies for the brief delay—thank you for your patience.', tipVi: '"Thank you for your patience" tích cực hơn việc lặp lại "sorry" nhiều lần.', keyPhrase: 'running a few minutes late' },
+  { keywords: ['theo tôi', 'ý kiến', 'quan điểm'], casual: 'In my view, simpler is better.', c1: 'From my perspective, minimalism is far more conducive to sustained focus.', tipVi: 'Không nói "According to me"; dùng "From my perspective" hoặc "In my view".', keyPhrase: 'from my perspective' },
+  { keywords: ['trầm trọng', 'tệ hơn', 'nặng hơn'], casual: 'Ignoring the bug will only make things worse.', c1: 'Deferring this fix will inevitably exacerbate technical debt.', tipVi: '"Exacerbate" là động từ C2 ăn điểm cao trong IELTS và RFC.', keyPhrase: 'exacerbate' },
+  { keywords: ['linh hoạt', 'thích nghi', 'bền bỉ'], casual: 'The system bounces back quickly from errors.', c1: 'The architecture is remarkably resilient under intermittent network failures.', tipVi: '"Resilient" là tính từ vàng cho cả công nghệ và chủ đề xã hội.', keyPhrase: 'resilient' },
+  { keywords: ['khả thi', 'thực tế', 'áp dụng được'], casual: 'That sounds like a practical solution.', c1: 'That appears to be a highly pragmatic and viable approach.', tipVi: '"Pragmatic and viable" thể hiện tư duy giải quyết vấn đề thực tế.', keyPhrase: 'pragmatic and viable' },
+  { keywords: ['tác động', 'ảnh hưởng', 'hệ quả'], casual: 'This change will have a big effect on users.', c1: 'This policy shift will have far-reaching ramifications for end users.', tipVi: '"Far-reaching ramifications" thay thế hoàn hảo cho "big effect".', keyPhrase: 'far-reaching ramifications' },
+  { keywords: ['chú ý', 'bỏ sót', 'quên mất'], casual: 'Do not forget about mobile users.', c1: 'We should be careful not to overlook edge cases on mobile viewports.', tipVi: '"Overlook" mang sắc thái bỏ sót do thiếu chú ý, tự nhiên hơn "forget".', keyPhrase: 'overlook' },
+  { keywords: ['mở rộng', 'quy mô', 'tăng trưởng'], casual: 'We need it to handle ten times more traffic.', c1: 'We must ensure the platform scales seamlessly under a tenfold surge in demand.', tipVi: '"Scale seamlessly" là collocation cực chuẩn cho phỏng vấn kỹ thuật.', keyPhrase: 'scales seamlessly' },
+  { keywords: ['gọi món', 'nhà hàng', 'cà phê', 'đặt bàn'], casual: 'Could I grab an iced latte with oat milk, please?', c1: 'I would appreciate a table near the window if one is available.', tipVi: 'Trong quán cà phê, người bản xứ dùng "Could I grab..." hoặc "I will have...".', keyPhrase: 'could I grab' },
+  { keywords: ['cảm ơn', 'giúp đỡ', 'hỗ trợ'], casual: 'Thanks a ton for jumping in to help!', c1: 'I truly appreciate your prompt support in unblocking the team.', tipVi: '"Jumping in to help" thân thiện; "unblocking the team" chuẩn môi trường tech.', keyPhrase: 'truly appreciate' },
+];
+
+function stripViDiacritics(s: string): string {
+  return s
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd');
+}
+
+/**
+ * Praktika-style Bilingual Rescue: user types what they want to say in Vietnamese
+ * and gets both a natural Casual version and a polished C1 version.
+ */
+export async function rescueVietnamesePhrase(
+  viText: string,
+  context = 'General English conversation',
+  aiConfig?: AIConfig
+): Promise<BilingualRescueResult> {
+  const clean = viText.trim();
+  const normInput = stripViDiacritics(clean);
+
+  let bestMatch = BILINGUAL_RESCUE_PHRASEBOOK[0];
+  let bestHits = 0;
+  for (const entry of BILINGUAL_RESCUE_PHRASEBOOK) {
+    let hits = 0;
+    for (const kw of entry.keywords) {
+      if (clean.toLowerCase().includes(kw) || normInput.includes(stripViDiacritics(kw))) {
+        hits += kw.length;
+      }
+    }
+    if (hits > bestHits) {
+      bestHits = hits;
+      bestMatch = entry;
+    }
+  }
+
+  const fallback: BilingualRescueResult =
+    bestHits > 0
+      ? {
+          viOriginal: clean,
+          casual: bestMatch.casual,
+          c1: bestMatch.c1,
+          tipVi: bestMatch.tipVi,
+          keyPhrase: bestMatch.keyPhrase,
+          source: 'phrasebook',
+        }
+      : {
+          viOriginal: clean,
+          casual: `What I want to say is that "${clean}" matters a lot in this situation.`,
+          c1: `From my perspective, addressing "${clean}" is paramount to moving forward effectively.`,
+          tipVi: 'Mẹo: Bật Live AI Provider trong Cài đặt để dịch sắc thái mọi câu tiếng Việt tự do theo đúng bối cảnh hội thoại.',
+          keyPhrase: 'from my perspective',
+          source: 'phrasebook',
+        };
+
+  if (!aiConfig || aiConfig.provider === 'builtin' || !clean) {
+    return fallback;
+  }
+
+  const res = await callAIJsonCompletion({
+    config: aiConfig,
+    systemPrompt:
+      `You are a bilingual Vietnamese-English speaking coach in context: "${context}". ` +
+      'Given what the learner wants to express in Vietnamese, return strict JSON with keys: ' +
+      'casual (natural everyday spoken English), c1 (idiomatic C1/IELTS 8.0 English), ' +
+      'tipVi (1 short Vietnamese usage nuance tip), keyPhrase (the best 2-4 word English expression to save).',
+    messages: [{ role: 'user', content: clean }],
+    temperature: 0.35,
+    timeoutMs: 10_000,
+  });
+
+  if (!res.ok) return fallback;
+  const d = res.data;
+  if (typeof d.casual !== 'string' || typeof d.c1 !== 'string') return fallback;
+  return {
+    viOriginal: clean,
+    casual: d.casual.trim() || fallback.casual,
+    c1: d.c1.trim() || fallback.c1,
+    tipVi: typeof d.tipVi === 'string' && d.tipVi.trim() ? d.tipVi.trim() : fallback.tipVi,
+    keyPhrase: typeof d.keyPhrase === 'string' && d.keyPhrase.trim() ? d.keyPhrase.trim() : fallback.keyPhrase,
+    source: 'live',
+  };
+}
+
+export async function explainWordNuanceWithAI(
+  phrase: string,
+  sentenceEn: string,
+  aiConfig?: AIConfig
+): Promise<{ nuanceVi: string; registerVi: string; nativeExample: string; source: 'live' | 'local' }> {
+  const clean = phrase.trim();
+  const lex = lookupCoreLexicon(clean.toLowerCase());
+  const localFallback = {
+    nuanceVi: lex
+      ? `"${clean}" (${lex.pos}) mang nghĩa "${lex.meaningVi}" — thường xuất hiện trong cụm "${lex.collocation}". Trong câu này nó nhấn mạnh ý chính theo mạch ngữ cảnh.`
+      : `"${clean}" đang đóng vai trò biểu đạt trọng tâm trong câu "${sentenceEn.slice(0, 72)}...". Nên ghi nhớ theo cả cụm thay vì học từ rời.`,
+    registerVi: clean.length >= 9 ? 'Học thuật / Chuyên nghiệp (B2–C1)' : 'Tự nhiên hằng ngày & Công việc (B1–B2)',
+    nativeExample: lex
+      ? `In practice, strong teams use ${lex.collocation} to keep communication clear.`
+      : sentenceEn,
+    source: 'local' as const,
+  };
+
+  if (!aiConfig || aiConfig.provider === 'builtin' || !clean) {
+    return localFallback;
+  }
+
+  const res = await callAIJsonCompletion({
+    config: aiConfig,
+    systemPrompt:
+      'You are an English nuance coach for Vietnamese learners. Explain the exact contextual nuance of the target word/phrase in the sentence. ' +
+      'Return strict JSON with keys: nuanceVi (2 concise Vietnamese sentences explaining exact tone/nuance), registerVi (register label in Vietnamese), nativeExample (1 fresh natural English example).',
+    messages: [{ role: 'user', content: `Target: "${clean}"\nSentence: "${sentenceEn}"` }],
+    temperature: 0.35,
+    timeoutMs: 10_000,
+  });
+
+  if (!res.ok) return localFallback;
+  const d = res.data;
+  return {
+    nuanceVi: typeof d.nuanceVi === 'string' && d.nuanceVi.trim() ? d.nuanceVi.trim() : localFallback.nuanceVi,
+    registerVi: typeof d.registerVi === 'string' && d.registerVi.trim() ? d.registerVi.trim() : localFallback.registerVi,
+    nativeExample: typeof d.nativeExample === 'string' && d.nativeExample.trim() ? d.nativeExample.trim() : localFallback.nativeExample,
+    source: 'live',
+  };
+}
+
 export async function generateTutorReply(params: {
   scenarioTitle: string;
   scenarioPrompt: string;
@@ -913,8 +1201,21 @@ export async function generateTutorReply(params: {
   history?: Array<{ sender: 'ai' | 'user'; text: string }>;
   memoryLedger: MemoryLedgerItem[];
   config: AIConfig;
+  scenarioMissions?: Array<{ id: string; labelVi: string; checkKeywords: string[] }>;
+  completedMissions?: string[];
+  targetVocab?: string[];
 }): Promise<TutorReply> {
-  const { scenarioTitle, scenarioPrompt, userText, history = [], memoryLedger, config } = params;
+  const {
+    scenarioTitle,
+    scenarioPrompt,
+    userText,
+    history = [],
+    memoryLedger,
+    config,
+    scenarioMissions = [],
+    completedMissions = [],
+    targetVocab = [],
+  } = params;
   const localCorrection = analyzeUtteranceLocally(userText);
 
   const activeMemory = memoryLedger.find((m) => !m.resolved);
@@ -982,20 +1283,28 @@ export async function generateTutorReply(params: {
     }
   }
 
-  // Built-in context-aware Linguistic Tutor fallback
+  // Built-in scenario-aware Linguistic Tutor fallback (references remaining missions & targetVocab)
   const lower = userText.toLowerCase();
+  const nextMission = scenarioMissions.find((m) => !completedMissions.includes(m.id));
+  const unusedTarget = targetVocab.find((v) => !lower.includes(v.toLowerCase()));
   let aiText: string;
   let aiTextVi: string;
 
-  if (lower.includes('latency') || lower.includes('scale') || lower.includes('cache') || lower.includes('system')) {
+  if (nextMission) {
+    const vocabHint = unusedTarget ? ` Try weaving in "${unusedTarget}" as you respond.` : '';
+    const kwSample = nextMission.checkKeywords.slice(0, 2).join('" or "');
+    aiText = `Good progress in "${scenarioTitle}"! To move forward, could you address the next step—perhaps using "${kwSample}"?${vocabHint} ${memoryCue}`.trim();
+    aiTextVi = `Tiến độ rất tốt trong "${scenarioTitle}"! Bước tiếp theo bạn hãy hoàn thành nhiệm vụ: "${nextMission.labelVi}"${unusedTarget ? ` (thử lồng thêm từ "${unusedTarget}")` : ''}.`;
+  } else if (lower.includes('latency') || lower.includes('scale') || lower.includes('cache') || lower.includes('system')) {
     aiText = `That makes a lot of sense. What tradeoff would you accept between write consistency and p99 latency under heavy load? ${memoryCue}`.trim();
     aiTextVi = `Rất hợp lý. Bạn sẵn sàng đánh đổi điều gì giữa tính nhất quán khi ghi và độ trễ p99 khi hệ thống chịu tải cao?`;
   } else if (lower.includes('ielts') || lower.includes('opinion') || lower.includes('technology') || lower.includes('agree')) {
     aiText = `Good point. Could you support that argument with a concrete real-world example and mention one potential drawback? ${memoryCue}`.trim();
     aiTextVi = `Luận điểm tốt đấy. Bạn có thể củng cố ý kiến đó bằng một ví dụ thực tế cụ thể và nêu thêm một nhược điểm tiềm ẩn không?`;
   } else {
-    aiText = `I hear you—and notice how clean "${localCorrection.c1Upgrade}" sounds! How would you elaborate on the next step in this situation? ${memoryCue}`.trim();
-    aiTextVi = `Mình hiểu ý bạn rồi — hãy để ý cách diễn đạt nâng cấp rất tự nhiên ở thẻ bên cạnh! Bạn sẽ triển khai bước tiếp theo trong tình huống này như thế nào?`;
+    const vocabPrompt = unusedTarget ? ` How might "${unusedTarget}" fit into your next step?` : '';
+    aiText = `I hear you—and notice how clean "${localCorrection.c1Upgrade}" sounds in "${scenarioTitle}"!${vocabPrompt} ${memoryCue}`.trim();
+    aiTextVi = `Mình hiểu ý bạn rồi — hãy để ý cách diễn đạt nâng cấp rất tự nhiên ở thẻ bên cạnh cho tình huống "${scenarioTitle}"!`;
   }
 
   return {

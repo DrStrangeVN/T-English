@@ -3,7 +3,7 @@
  * Selects the highest-impact vocabulary card right before the learner forgets it
  * and builds interactive 4-option micro-quizzes for 5-second desktop/in-app reviews.
  */
-import { computeRetrievability, type FsrsCard } from './fsrsEngine';
+import { computeRetrievability, isCardQueueEligible, type FsrsCard } from './fsrsEngine';
 import {
   getTodayIsoDate,
   type VocabNotificationConfig,
@@ -45,13 +45,14 @@ export function pickNextNotificationCard(
   history: VocabNotificationLogItem[],
   now = Date.now()
 ): FsrsCard | null {
-  if (cards.length === 0) return null;
+  const eligibleCards = cards.filter((c) => isCardQueueEligible(c, now));
+  if (eligibleCards.length === 0) return null;
 
   const deckPool =
     config.deckFilter && config.deckFilter !== 'All'
-      ? cards.filter((c) => c.deck === config.deckFilter)
-      : cards;
-  const basePool = deckPool.length > 0 ? deckPool : cards;
+      ? eligibleCards.filter((c) => c.deck === config.deckFilter)
+      : eligibleCards;
+  const basePool = deckPool.length > 0 ? deckPool : eligibleCards;
 
   let candidates: FsrsCard[] = [];
   if (config.source === 'due') {

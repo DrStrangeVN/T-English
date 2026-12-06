@@ -417,4 +417,157 @@ export const CURRICULUM_UNITS: CurriculumUnit[] = [
       },
     ],
   },
+  {
+    id: 'unit-b2-7',
+    unitNumber: 7,
+    cefr: 'B2',
+    title: 'Diplomatic Softening & Executive Meeting Framing',
+    subtitleVi: 'Làm mềm ý kiến phản biện và đàm phán khéo léo trong họp công ty quốc tế',
+    estimatedMin: 16,
+    grammarBlueprint: {
+      formula: 'I appreciate [A]; however / that being said, I wonder if we could [softer proposal].',
+      usageVi: 'Trong môi trường quốc tế, nói thẳng "Your plan is wrong" dễ gây xung đột. Dùng câu đệm thừa nhận ý đối phương + câu hỏi giả định (would/could/wonder if) tạo sự thuyết phục cao.',
+      commonMistakeVi: 'Dùng mệnh lệnh trực tiếp ("You must change this") thay vì gợi mở hợp tác ("Could we explore an alternative?").',
+    },
+    keyPatterns: [
+      { en: 'I see where you are coming from; however, I have minor reservations about the rollout schedule.', vi: 'Tôi hiểu góc nhìn của bạn; tuy nhiên tôi hơi băn khoăn về lịch triển khai.' },
+      { en: 'Would it be feasible to pilot this with five percent of traffic first?', vi: 'Liệu có khả thi nếu chúng ta thử nghiệm trước với 5% lưu lượng không?' },
+      { en: 'Let us table the secondary features so we can hit the Q3 milestone.', vi: 'Hãy tạm gác các tính năng phụ để đảm bảo kịp cột mốc Quý 3.' },
+    ],
+    transformationDrill: {
+      promptEn: 'Làm mềm câu ra lệnh sau bằng "Would it be possible to": "Move the launch to Friday."',
+      hintKeyword: 'Would it be possible to',
+      acceptedAnswers: [
+        'Would it be possible to move the launch to Friday?',
+        'Would it be possible to move the launch to Friday',
+      ],
+      explanationVi: 'Khung "Would it be possible to + V" chuyển mệnh lệnh thành đề nghị chuyên nghiệp.',
+    },
+    quiz: [
+      {
+        q: 'Which phrase politely expresses disagreement in a stakeholder review?',
+        options: [
+          'Your estimate is completely unrealistic.',
+          'I appreciate the ambition; that being said, I have reservations about the timeline.',
+          'You are wrong about this schedule.',
+        ],
+        answerIdx: 1,
+        explainVi: 'Thừa nhận thiện chí trước rồi dùng "have reservations about" là chuẩn giao tiếp lãnh đạo.',
+      },
+    ],
+  },
+  {
+    id: 'unit-c1-8',
+    unitNumber: 8,
+    cefr: 'C1',
+    title: 'Technical RFCs & Blameless Incident Postmortems',
+    subtitleVi: 'Viết tài liệu kiến trúc RFC & báo cáo sự cố khách quan chuẩn Staff Engineer',
+    estimatedMin: 20,
+    grammarBlueprint: {
+      formula: 'Root Cause + Contributing Factor + Remediation (Preventative Safeguard) + Measurable SLO',
+      usageVi: 'Văn phong kỹ thuật C1 tập trung vào cơ chế hệ thống thay vì đổ lỗi cá nhân, sử dụng động từ chính xác (trigger, cascade, isolate, remediate) và số liệu rõ ràng.',
+      commonMistakeVi: 'Viết mơ hồ "The server broke because of a bug" thay vì "An unbounded retry loop exhausted the connection pool, pushing p99 latency above 2 seconds."',
+    },
+    keyPatterns: [
+      { en: 'The outage was triggered by a misconfigured timeout that caused retries to cascade.', vi: 'Sự cố bị kích hoạt bởi cấu hình timeout sai khiến các lượt thử lại lan truyền dây chuyền.' },
+      { en: 'To prevent recurrence, we introduced circuit breakers and automated canary rollbacks.', vi: 'Để ngăn tái diễn, chúng tôi đã bổ sung bộ ngắt mạch và cơ chế hoàn tác canary tự động.' },
+    ],
+    transformationDrill: {
+      promptEn: 'Chuyển sang văn phong Postmortem khách quan dùng "was triggered by": "John broke the API with a bad config."',
+      hintKeyword: 'was triggered by',
+      acceptedAnswers: [
+        'The API outage was triggered by a misconfigured deployment.',
+        'The API issue was triggered by a bad config.',
+      ],
+      explanationVi: 'Tập trung vào sự cố hệ thống + "was triggered by" thay vì nêu tên cá nhân.',
+    },
+    quiz: [
+      {
+        q: 'Which sentence follows blameless engineering postmortem principles?',
+        options: [
+          'The junior developer forgot to add a lock and broke sync.',
+          'A missing cross-process file lock allowed concurrent writes to overwrite queued updates.',
+          'Someone messed up the JSON file again.',
+        ],
+        answerIdx: 1,
+        explainVi: 'Mô tả chính xác cơ chế lỗi hệ thống giúp cả đội sửa tận gốc thay vì đổ lỗi.',
+      },
+    ],
+  },
+  {
+    id: 'unit-c1-9',
+    unitNumber: 9,
+    cefr: 'C1',
+    title: 'IELTS Speaking Part 3 Hedging & Speculation',
+    subtitleVi: 'Ngôn ngữ rào đón học thuật (Hedging) và suy luận tương lai để tránh tuyệt đối hóa',
+    estimatedMin: 18,
+    grammarBlueprint: {
+      formula: 'It is plausible that... / By and large, ... tend to ... / In all likelihood, ...',
+      usageVi: 'Giám khảo IELTS đánh giá cao khả năng diễn đạt mức độ chắc chắn tinh tế thay vì khẳng định cực đoan ("Always / Never / Everyone").',
+      commonMistakeVi: 'Khẳng định tuyệt đối "AI will definitely replace all jobs" thay vì "AI is likely to automate routine tasks while augmenting complex judgment."',
+    },
+    keyPatterns: [
+      { en: 'By and large, commuters tend to favor rail networks when reliability exceeds ninety percent.', vi: 'Nhìn chung, người đi làm có xu hướng chuộng tàu hỏa khi độ tin cậy vượt mức 90%.' },
+      { en: 'In all likelihood, hybrid work arrangements will remain the norm for knowledge workers.', vi: 'Nhiều khả năng mô hình làm việc kết hợp sẽ tiếp tục là chuẩn mực với lao động tri thức.' },
+    ],
+    transformationDrill: {
+      promptEn: 'Làm mềm khẳng định tuyệt đối bằng "tend to": "All young people prefer short videos."',
+      hintKeyword: 'tend to',
+      acceptedAnswers: [
+        'Young people tend to prefer short videos.',
+        'By and large, young people tend to prefer short videos.',
+      ],
+      explanationVi: 'Dùng "tend to" thể hiện xu hướng đa số mà không cực đoan hóa.',
+    },
+    quiz: [
+      {
+        q: 'Which option demonstrates natural C1 hedging in IELTS Speaking Part 3?',
+        options: [
+          'Every single city will definitely ban cars next year.',
+          'It is plausible that major cities will gradually restrict private cars in downtown zones.',
+          'Cities always hate cars.',
+        ],
+        answerIdx: 1,
+        explainVi: '"It is plausible that... gradually..." thể hiện tư duy phân tích khách quan chuẩn C1.',
+      },
+    ],
+  },
+  {
+    id: 'unit-c2-10',
+    unitNumber: 10,
+    cefr: 'C2',
+    title: 'Cleft Sentences, Participle Clauses & Rhetorical Mastery',
+    subtitleVi: 'Câu chẻ nhấn mạnh (What/It is... that) & Mệnh đề phân từ rút gọn chuẩn C2',
+    estimatedMin: 22,
+    grammarBlueprint: {
+      formula: 'Having + V3, [Subject] + [Main Verb]  |  What distinguishes [X] is [Noun Clause]',
+      usageVi: 'Kết hợp mệnh đề phân từ hoàn thành (Having analyzed...) và câu chẻ (What sets this apart is...) tạo nhịp điệu văn phong sắc sảo, giàu sức nặng thuyết phục.',
+      commonMistakeVi: 'Lỗi chủ ngữ lơ lửng (Dangling participle): "Having finished the test, the score appeared" (Ai làm bài? Phải là "...I saw the score").',
+    },
+    keyPatterns: [
+      { en: 'Having audited nineteen competing platforms, the team prioritized offline speed and accuracy.', vi: 'Sau khi phân tích 19 nền tảng đối thủ, đội ngũ ưu tiên tốc độ ngoại tuyến và độ chính xác.' },
+      { en: 'What truly distinguishes fluent speakers is their effortless command of collocations.', vi: 'Điều thực sự tạo nên sự khác biệt ở người nói trôi chảy là khả năng làm chủ cụm từ cố định.' },
+    ],
+    transformationDrill: {
+      promptEn: 'Viết lại thành câu chẻ nhấn mạnh bắt đầu bằng "What matters most is": "Daily consistency matters most."',
+      hintKeyword: 'What matters most is',
+      acceptedAnswers: [
+        'What matters most is daily consistency.',
+        'What matters most is daily consistency',
+      ],
+      explanationVi: 'Câu chẻ "What matters most is + [trọng tâm]" tạo điểm nhấn tu từ tự nhiên ở cuối câu.',
+    },
+    quiz: [
+      {
+        q: 'Which participle clause avoids a dangling modifier error?',
+        options: [
+          'Having calibrated the FSRS weights, the flashcards became easier.',
+          'Having calibrated the FSRS weights, the learner achieved ninety percent retention with fewer reviews.',
+          'Walking to the station, the rain soaked my coat.',
+        ],
+        answerIdx: 1,
+        explainVi: 'Chủ ngữ sau dấu phẩy ("the learner") phải khớp chính xác với chủ thể thực hiện hành động "Having calibrated".',
+      },
+    ],
+  },
 ];

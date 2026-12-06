@@ -50,6 +50,12 @@ const GATEWAY_PRESETS = [
   { label: 'OpenRouter', url: 'https://openrouter.ai/api/v1', model: 'openai/gpt-4o-mini' },
   { label: 'DeepSeek', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   { label: 'Groq', url: 'https://api.groq.com/openai/v1', model: 'llama-3.3-70b-versatile' },
+  { label: 'Mistral', url: 'https://api.mistral.ai/v1', model: 'mistral-small-latest' },
+  { label: 'xAI Grok', url: 'https://api.x.ai/v1', model: 'grok-2-latest' },
+  { label: 'Together', url: 'https://api.together.xyz/v1', model: 'meta-llama/Llama-3.3-70B-Instruct-Turbo' },
+  { label: 'Fireworks', url: 'https://api.fireworks.ai/inference/v1', model: 'accounts/fireworks/models/llama-v3p3-70b-instruct' },
+  { label: 'Cerebras', url: 'https://api.cerebras.ai/v1', model: 'llama-3.3-70b' },
+  { label: 'Perplexity', url: 'https://api.perplexity.ai', model: 'sonar' },
 ] as const;
 
 function defaultModelForProvider(provider: AIProvider, baseUrl?: string): string {
@@ -1032,13 +1038,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </section>
 
-      {/* MCP Integration Hub (Model Context Protocol v4.0) */}
+      {/* MCP Integration Hub (Model Context Protocol v5.0 — 16 Tools, 6 Resources, 4 Prompts) */}
       <section className="bento-card">
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
           <div>
-            <b style={{ fontSize: 15 }}>MCP Server &amp; Two-Way Live Sync (Antigravity · Claude · Cursor · Codex)</b>
+            <b style={{ fontSize: 15 }}>MCP Server &amp; Two-Way Live Sync (v5.0 · 16 Tools · 6 Resources · 4 Prompts)</b>
             <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-              Cho phép AI Agent bên ngoài đọc tiến độ, thêm thẻ FSRS, chấm bài IELTS và bật trực tiếp macOS Vocab HUD
+              Cho phép Antigravity / Claude / Cursor / Codex đọc True Retention, phân tích Prosody, thêm thẻ hàng loạt và bật macOS Vocab HUD
             </div>
           </div>
           <span
@@ -1057,11 +1063,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             'get_learning_dashboard',
             'list_due_cards',
             'add_flashcard',
+            'batch_add_flashcards',
             'review_flashcard',
+            'get_retention_analytics',
+            'suspend_or_bury_card',
             'trigger_vocab_hud',
             'analyze_english_text',
+            'analyze_speaking_transcript',
             'grade_ielts_writing',
             'lookup_collocations_and_roots',
+            'get_known_words_stats',
+            'manage_memory_ledger',
             'generate_study_plan',
             'import_reading_article',
           ].map((tool) => (

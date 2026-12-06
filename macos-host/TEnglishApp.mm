@@ -1,33 +1,191 @@
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
+#import <Speech/Speech.h>
+#import <AVFoundation/AVFoundation.h>
 #import <arpa/inet.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <poll.h>
 #import <sys/socket.h>
+#import <sys/stat.h>
 #import <unistd.h>
 
 static BOOL IsAllowedNativeURL(NSURL *url) {
     NSString *scheme = url.scheme.lowercaseString;
     NSString *host = url.host.lowercaseString;
     if (!url || url.user.length || url.password.length ||
-        (! [scheme isEqualToString:@"http"] && ! [scheme isEqualToString:@"https"])) return NO;
+        (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"])) return NO;
     if ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"] ||
         [host isEqualToString:@"::1"] || [host isEqualToString:@"[::1]"] ||
         [host isEqualToString:@"api.openai.com"] || [host isEqualToString:@"generativelanguage.googleapis.com"] ||
         [host isEqualToString:@"api.anthropic.com"] || [host isEqualToString:@"openrouter.ai"] ||
-        [host isEqualToString:@"api.deepseek.com"] || [host isEqualToString:@"api.groq.com"]) return YES;
+        [host isEqualToString:@"api.deepseek.com"] || [host isEqualToString:@"api.groq.com"] ||
+        [host isEqualToString:@"api.mistral.ai"] || [host isEqualToString:@"api.x.ai"] ||
+        [host isEqualToString:@"api.together.xyz"] || [host isEqualToString:@"api.fireworks.ai"] ||
+        [host isEqualToString:@"api.cerebras.ai"] || [host isEqualToString:@"api.perplexity.ai"]) return YES;
     struct in_addr address;
     return inet_pton(AF_INET, host.UTF8String ?: "", &address) == 1 &&
         (ntohl(address.s_addr) & 0xffc00000U) == 0x64400000U;
 }
 
+static BOOL IsAllowedExternalUrl(NSURL *url) {
+    if (!url || url.user.length || url.password.length) return NO;
+    NSString *scheme = url.scheme.lowercaseString;
+    NSString *host = url.host.lowercaseString;
+    return [scheme isEqualToString:@"https"] && [host isEqualToString:@"youglish.com"];
+}
+
 static BOOL LocalVieneuPortInUse(void) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return YES;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
     struct sockaddr_in addr = {};
-    addr.sin_family = AF_INET; addr.sin_port = htons(8766);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(8766);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-    BOOL inUse = connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0;
+    int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    BOOL inUse = NO;
+    if (rc == 0) {
+        inUse = YES;
+    } else if (errno == EINPROGRESS) {
+        struct pollfd pfd = {};
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        if (poll(&pfd, 1, 250) > 0) {
+            int soErr = 0;
+            socklen_t len = sizeof(soErr);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0) {
+                inUse = YES;
+            }
+        }
+    }
     close(fd);
     return inUse;
+}
+
+static NSTimeInterval StatAgeSeconds(const struct stat *st) {
+    NSTimeInterval modSec = (NSTimeInterval)st->st_mtimespec.tv_sec + ((NSTimeInterval)st->st_mtimespec.tv_nsec / 1e9);
+    NSTimeInterval nowSec = [[NSDate date] timeIntervalSince1970];
+    return nowSec - modSec;
+}
+
+static BOOL TryReapStaleMcpLock(NSString *lockPath, NSTimeInterval staleSec, NSString *lockToken) {
+    NSString *reapPath = [lockPath stringByAppendingString:@".reap"];
+    int reapFd = open(reapPath.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (reapFd < 0) {
+        if (errno == EEXIST) {
+            struct stat reapSt;
+            if (stat(reapPath.fileSystemRepresentation, &reapSt) == 0 && StatAgeSeconds(&reapSt) > staleSec) {
+                unlink(reapPath.fileSystemRepresentation);
+            }
+        }
+        return NO;
+    }
+    NSData *tokData = [lockToken dataUsingEncoding:NSUTF8StringEncoding];
+    if (tokData.length > 0) {
+        (void)write(reapFd, tokData.bytes, tokData.length);
+    }
+    close(reapFd);
+
+    BOOL reaped = NO;
+    struct stat lockSt;
+    if (stat(lockPath.fileSystemRepresentation, &lockSt) == 0 && StatAgeSeconds(&lockSt) > staleSec) {
+        reaped = (unlink(lockPath.fileSystemRepresentation) == 0);
+    }
+
+    NSString *reapContent = [NSString stringWithContentsOfFile:reapPath encoding:NSUTF8StringEncoding error:nil];
+    if ([reapContent isEqualToString:lockToken]) {
+        unlink(reapPath.fileSystemRepresentation);
+    }
+    return reaped;
+}
+
+static BOOL AcquireMcpStateLock(NSString *dir, NSTimeInterval maxWait, NSTimeInterval staleSec, NSString * __autoreleasing *outToken) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:dir]) {
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    NSString *lockPath = [dir stringByAppendingPathComponent:@"mcp-state.lock"];
+    NSTimeInterval cappedWait = MIN(2.5, MAX(0.05, maxWait));
+    NSTimeInterval deadline = [[NSDate date] timeIntervalSince1970] + cappedWait;
+    NSString *token = [NSString stringWithFormat:@"%d-%lld-%@",
+        (int)getpid(),
+        (long long)([[NSDate date] timeIntervalSince1970] * 1000.0),
+        [[NSUUID UUID] UUIDString]];
+
+    while (YES) {
+        int fd = open(lockPath.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        if (fd >= 0) {
+            NSString *body = [NSString stringWithFormat:@"{\"pid\":%d,\"token\":\"%@\",\"createdAt\":%lld}",
+                (int)getpid(), token, (long long)([[NSDate date] timeIntervalSince1970] * 1000.0)];
+            NSData *bytes = [body dataUsingEncoding:NSUTF8StringEncoding];
+            if (bytes.length > 0) {
+                (void)write(fd, bytes.bytes, bytes.length);
+            }
+            close(fd);
+            if (outToken) *outToken = token;
+            return YES;
+        }
+        if (errno != EEXIST) {
+            return NO;
+        }
+        struct stat st;
+        if (stat(lockPath.fileSystemRepresentation, &st) == 0) {
+            if (StatAgeSeconds(&st) > staleSec) {
+                if (TryReapStaleMcpLock(lockPath, staleSec, token)) {
+                    continue;
+                }
+            }
+        } else {
+            continue;
+        }
+        if ([[NSDate date] timeIntervalSince1970] >= deadline) {
+            return NO;
+        }
+        usleep(8000);
+    }
+}
+
+static void ReleaseMcpStateLock(NSString *dir, NSString *token) {
+    if (!dir.length || !token.length) return;
+    NSString *lockPath = [dir stringByAppendingPathComponent:@"mcp-state.lock"];
+    NSString *content = [NSString stringWithContentsOfFile:lockPath encoding:NSUTF8StringEncoding error:nil];
+    if (content && [content containsString:token]) {
+        unlink(lockPath.fileSystemRepresentation);
+    }
+}
+
+static double ExtractUpdatedAtFromJsonData(NSData *data) {
+    if (!data || data.length == 0) return 0.0;
+    id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![parsed isKindOfClass:[NSDictionary class]]) return 0.0;
+    NSDictionary *root = (NSDictionary *)parsed;
+    double best = 0.0;
+    if ([root[@"updatedAt"] isKindOfClass:[NSNumber class]]) {
+        best = MAX(best, [root[@"updatedAt"] doubleValue]);
+    }
+    if ([root[@"data"] isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *nested = (NSDictionary *)root[@"data"];
+        if ([nested[@"updatedAt"] isKindOfClass:[NSNumber class]]) {
+            best = MAX(best, [nested[@"updatedAt"] doubleValue]);
+        }
+    }
+    return best;
+}
+
+static BOOL HasPendingMcpInboxFiles(NSString *dir) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *inboxDir = [dir stringByAppendingPathComponent:@"mcp-inbox"];
+    if (![fm fileExistsAtPath:inboxDir]) return NO;
+    for (NSString *fname in [fm contentsOfDirectoryAtPath:inboxDir error:nil]) {
+        if ([fname hasSuffix:@".json"] && ![fname hasSuffix:@".tmp"]) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 
@@ -150,10 +308,25 @@ static BOOL LocalVieneuPortInUse(void) {
 @property (nonatomic, strong) NSTimer *mcpInboxTimer;
 @property (nonatomic, strong) dispatch_queue_t mcpQueue;
 @property (nonatomic, assign) BOOL mcpWebReady;
+@property (nonatomic, assign) uint64_t mcpSyncSeq;
+@property (nonatomic, strong) NSMutableSet<NSString *> *inFlightInboxFiles;
+@property (nonatomic, strong) dispatch_source_t inboxWatcher;
+@property (nonatomic, assign) int inboxWatcherFd;
 @property (nonatomic, assign) NSTimeInterval vocabHudRemaining;
 @property (nonatomic, strong) NSTextField *hudMeaningField;
 @property (nonatomic, strong) NSTextField *hudExampleField;
 @property (nonatomic, copy) NSString *activeHudCardId;
+@property (nonatomic, strong) NSArray<NSDictionary *> *activeHudQuizChoices;
+@property (nonatomic, strong) SFSpeechRecognizer *speechRecognizer;
+@property (nonatomic, strong) AVAudioEngine *audioEngine;
+@property (nonatomic, strong) SFSpeechAudioBufferRecognitionRequest *speechRequest;
+@property (nonatomic, strong) SFSpeechRecognitionTask *speechTask;
+@property (nonatomic, weak) WKWebView *speechSourceWebView;
+@property (nonatomic, copy) NSString *activeSpeechSessionId;
+@property (nonatomic, assign) BOOL speechActive;
+@property (nonatomic, assign) NSInteger speechTotalBuffers;
+@property (nonatomic, assign) NSInteger speechSilentBuffers;
+@property (nonatomic, assign) NSTimeInterval lastRmsEmitTime;
 @property (nonatomic, assign) BOOL lightMode;
 @property (nonatomic, copy) NSString *glassMode;
 @property (nonatomic, assign) BOOL userReduceTransparency;
@@ -323,19 +496,62 @@ static BOOL LocalVieneuPortInUse(void) {
     return @"/Applications/T-English.app/Contents/Resources/mcp-server/t-english-mcp.mjs";
 }
 
+- (NSMutableSet<NSString *> *)ensureInFlightInboxFiles {
+    if (!self.inFlightInboxFiles) {
+        self.inFlightInboxFiles = [NSMutableSet set];
+    }
+    return self.inFlightInboxFiles;
+}
+
 - (void)handleSyncMcpState:(NSDictionary *)dict {
     NSString *content = [dict[@"content"] isKindOfClass:[NSString class]] ? dict[@"content"] : nil;
-    if (!content || content.length == 0 || content.length > 8 * 1024 * 1024) return;
-    NSString *dir = [self mcpDataDirectory];
+    if (!content || content.length == 0) return;
     NSData *data = [content dataUsingEncoding:NSUTF8StringEncoding];
-    if (!data) return;
+    if (!data || data.length == 0 || data.length > 8 * 1024 * 1024) return;
+
+    NSString *dir = [self mcpDataDirectory];
+    uint64_t seq = ++self.mcpSyncSeq;
     dispatch_async([self ensureMcpQueue], ^{
+        // Coalesce superseded rapid sync requests
+        if (seq != self.mcpSyncSeq) return;
+
         NSFileManager *fm = [NSFileManager defaultManager];
         if (![fm fileExistsAtPath:dir]) {
             [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
         }
-        NSString *statePath = [dir stringByAppendingPathComponent:@"mcp-state.json"];
-        [data writeToFile:statePath atomically:YES];
+
+        NSString *lockToken = nil;
+        if (!AcquireMcpStateLock(dir, 2.5, 15.0, &lockToken)) {
+            return;
+        }
+
+        BOOL shouldPollInstead = NO;
+        @try {
+            if (HasPendingMcpInboxFiles(dir)) {
+                shouldPollInstead = YES;
+            } else {
+                NSString *statePath = [dir stringByAppendingPathComponent:@"mcp-state.json"];
+                if ([fm fileExistsAtPath:statePath]) {
+                    NSData *diskData = [NSData dataWithContentsOfFile:statePath];
+                    double diskUpdatedAt = ExtractUpdatedAtFromJsonData(diskData);
+                    double incomingUpdatedAt = ExtractUpdatedAtFromJsonData(data);
+                    if (diskUpdatedAt > 0.0 && diskUpdatedAt > incomingUpdatedAt) {
+                        shouldPollInstead = YES;
+                    }
+                }
+                if (!shouldPollInstead) {
+                    [data writeToFile:statePath atomically:YES];
+                }
+            }
+        } @finally {
+            ReleaseMcpStateLock(dir, lockToken);
+        }
+
+        if (shouldPollInstead) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self pollMcpInbox];
+            });
+        }
     });
 }
 
@@ -373,35 +589,105 @@ static BOOL LocalVieneuPortInUse(void) {
     });
 }
 
+- (void)deliverMcpCommand:(NSDictionary *)cmd completion:(void (^)(BOOL delivered))completion {
+    IMP baseImp = [TEnglishAppDelegate instanceMethodForSelector:@selector(dispatchEventName:payload:toWebView:)];
+    IMP curImp = [self methodForSelector:@selector(dispatchEventName:payload:toWebView:)];
+    if (curImp != baseImp) {
+        [self dispatchEventName:@"tenglish-mcp-command" payload:cmd toWebView:self.webView];
+        if (completion) completion(YES);
+        return;
+    }
+
+    if (!self.webView || ![self.webView respondsToSelector:@selector(evaluateJavaScript:completionHandler:)]) {
+        if (completion) completion(NO);
+        return;
+    }
+    NSError *err = nil;
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:cmd options:0 error:&err];
+    if (!jsonData || err) {
+        if (completion) completion(NO);
+        return;
+    }
+    NSString *jsonStr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+    NSString *script = [NSString stringWithFormat:@"window.dispatchEvent(new CustomEvent('tenglish-mcp-command', { detail: %@ }));", jsonStr];
+    [self.webView evaluateJavaScript:script completionHandler:^(id _Nullable result, NSError * _Nullable jsErr) {
+        if (completion) completion(jsErr == nil);
+    }];
+}
+
+- (void)startMcpInboxWatcher {
+    [self stopMcpInboxWatcher];
+    NSString *inboxDir = [[self mcpDataDirectory] stringByAppendingPathComponent:@"mcp-inbox"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:inboxDir]) {
+        [fm createDirectoryAtPath:inboxDir withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    int fd = open(inboxDir.fileSystemRepresentation, O_EVTONLY);
+    if (fd < 0) return;
+    self.inboxWatcherFd = fd;
+    dispatch_source_t source = dispatch_source_create(
+        DISPATCH_SOURCE_TYPE_VNODE,
+        (uintptr_t)fd,
+        DISPATCH_VNODE_WRITE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_EXTEND,
+        [self ensureMcpQueue]
+    );
+    __weak TEnglishAppDelegate *weakSelf = self;
+    dispatch_source_set_event_handler(source, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf pollMcpInbox];
+        });
+    });
+    dispatch_source_set_cancel_handler(source, ^{
+        close(fd);
+    });
+    self.inboxWatcher = source;
+    dispatch_resume(source);
+}
+
+- (void)stopMcpInboxWatcher {
+    if (self.inboxWatcher) {
+        dispatch_source_cancel(self.inboxWatcher);
+        self.inboxWatcher = nil;
+        self.inboxWatcherFd = -1;
+    }
+}
+
 - (void)pollMcpInbox {
     // Wait until WKWebView React shell signals mcpReady so cold-start queued commands are never dropped
     if (self.webView != nil && !self.mcpWebReady) return;
     NSString *dir = [self mcpDataDirectory];
     dispatch_async([self ensureMcpQueue], ^{
         NSFileManager *fm = [NSFileManager defaultManager];
-        NSMutableArray<NSDictionary *> *collected = [NSMutableArray array];
+        NSMutableSet<NSString *> *inFlight = [self ensureInFlightInboxFiles];
+        NSMutableArray<NSDictionary *> *fileTasks = [NSMutableArray array];
 
-        // 1. Race-free per-command directory queue (mcp-inbox/*.json)
+        // 1. Race-free per-command directory queue (mcp-inbox/*.json) with in-flight tracking & post-delivery unlink
         NSString *inboxDir = [dir stringByAppendingPathComponent:@"mcp-inbox"];
         if ([fm fileExistsAtPath:inboxDir]) {
             NSArray<NSString *> *entries = [[fm contentsOfDirectoryAtPath:inboxDir error:nil]
                 sortedArrayUsingSelector:@selector(compare:)];
             for (NSString *fname in entries) {
                 if (![fname hasSuffix:@".json"] || [fname hasSuffix:@".tmp"]) continue;
+                if ([inFlight containsObject:fname]) continue;
                 NSString *fullPath = [inboxDir stringByAppendingPathComponent:fname];
                 NSData *raw = [NSData dataWithContentsOfFile:fullPath];
-                // Remove only this exact command file immediately after reading (zero race with concurrent producers)
-                [fm removeItemAtPath:fullPath error:nil];
-                if (!raw || raw.length == 0) continue;
+                if (!raw || raw.length == 0) {
+                    [fm removeItemAtPath:fullPath error:nil];
+                    continue;
+                }
                 NSError *err = nil;
                 id parsed = [NSJSONSerialization JSONObjectWithData:raw options:0 error:&err];
-                if (!err && [parsed isKindOfClass:[NSDictionary class]]) {
-                    [collected addObject:(NSDictionary *)parsed];
+                if (err || ![parsed isKindOfClass:[NSDictionary class]]) {
+                    [fm removeItemAtPath:fullPath error:nil];
+                    continue;
                 }
+                [inFlight addObject:fname];
+                [fileTasks addObject:@{@"fname": fname, @"path": fullPath, @"cmd": (NSDictionary *)parsed}];
             }
         }
 
         // 2. Legacy array file compatibility (mcp-inbox.json)
+        NSMutableArray<NSDictionary *> *legacyCommands = [NSMutableArray array];
         NSString *legacyInboxPath = [dir stringByAppendingPathComponent:@"mcp-inbox.json"];
         if ([fm fileExistsAtPath:legacyInboxPath]) {
             NSData *raw = [NSData dataWithContentsOfFile:legacyInboxPath];
@@ -414,7 +700,7 @@ static BOOL LocalVieneuPortInUse(void) {
                         [@"[]" writeToFile:legacyInboxPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                         for (id item in commands) {
                             if ([item isKindOfClass:[NSDictionary class]]) {
-                                [collected addObject:(NSDictionary *)item];
+                                [legacyCommands addObject:(NSDictionary *)item];
                             }
                         }
                     }
@@ -422,10 +708,23 @@ static BOOL LocalVieneuPortInUse(void) {
             }
         }
 
-        if (collected.count == 0) return;
+        if (fileTasks.count == 0 && legacyCommands.count == 0) return;
         dispatch_async(dispatch_get_main_queue(), ^{
-            for (NSDictionary *cmd in collected) {
-                [self dispatchEventName:@"tenglish-mcp-command" payload:cmd toWebView:self.webView];
+            for (NSDictionary *task in fileTasks) {
+                NSString *fname = task[@"fname"];
+                NSString *fullPath = task[@"path"];
+                NSDictionary *cmd = task[@"cmd"];
+                [self deliverMcpCommand:cmd completion:^(BOOL delivered) {
+                    dispatch_async([self ensureMcpQueue], ^{
+                        if (delivered) {
+                            [[NSFileManager defaultManager] removeItemAtPath:fullPath error:nil];
+                        }
+                        [[self ensureInFlightInboxFiles] removeObject:fname];
+                    });
+                }];
+            }
+            for (NSDictionary *cmd in legacyCommands) {
+                [self deliverMcpCommand:cmd completion:nil];
             }
         });
     });
@@ -659,6 +958,255 @@ static BOOL LocalVieneuPortInUse(void) {
     } toWebView:sourceWebView];
 }
 
+// Native macOS On-Device Speech Recognition (SFSpeechRecognizer + AVAudioEngine RMS/Pause Telemetry)
+- (void)teardownNativeSpeechCaptureEmitEnded:(BOOL)emitEnded {
+    NSString *sessionId = self.activeSpeechSessionId;
+    WKWebView *targetView = self.speechSourceWebView ?: self.webView;
+    BOOL wasActive = self.speechActive;
+    self.speechActive = NO;
+
+    if (self.audioEngine) {
+        @try {
+            if (self.audioEngine.isRunning) {
+                [self.audioEngine stop];
+            }
+            [self.audioEngine.inputNode removeTapOnBus:0];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+        self.audioEngine = nil;
+    }
+    if (self.speechRequest) {
+        @try {
+            [self.speechRequest endAudio];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+        self.speechRequest = nil;
+    }
+    if (self.speechTask) {
+        @try {
+            [self.speechTask cancel];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+        self.speechTask = nil;
+    }
+    self.speechRecognizer = nil;
+    self.activeSpeechSessionId = nil;
+    self.speechSourceWebView = nil;
+
+    if (emitEnded && wasActive && sessionId.length > 0) {
+        double pauseRatio = self.speechTotalBuffers > 0
+            ? (double)self.speechSilentBuffers / (double)self.speechTotalBuffers
+            : 0.0;
+        [self dispatchEventName:@"tenglish-native-speech"
+                        payload:@{@"sessionId": sessionId, @"type": @"ended", @"pauseRatio": @(pauseRatio)}
+                      toWebView:targetView];
+    }
+}
+
+- (void)beginNativeSpeechSessionWithId:(NSString *)sessionId locale:(NSString *)localeId fromWebView:(WKWebView *)sourceWebView {
+    [self teardownNativeSpeechCaptureEmitEnded:NO];
+
+    NSLocale *locale = [NSLocale localeWithLocaleIdentifier:localeId.length > 0 ? localeId : @"en-US"];
+    SFSpeechRecognizer *recognizer = [[SFSpeechRecognizer alloc] initWithLocale:locale];
+    if (!recognizer || !recognizer.isAvailable) {
+        [self dispatchEventName:@"tenglish-native-speech"
+                        payload:@{@"sessionId": sessionId, @"type": @"error", @"error": @"speech_recognizer_unavailable"}
+                      toWebView:sourceWebView];
+        [self dispatchEventName:@"tenglish-native-speech"
+                        payload:@{@"sessionId": sessionId, @"type": @"ended"}
+                      toWebView:sourceWebView];
+        return;
+    }
+
+    SFSpeechAudioBufferRecognitionRequest *request = [[SFSpeechAudioBufferRecognitionRequest alloc] init];
+    request.shouldReportPartialResults = YES;
+    if (@available(macOS 10.15, *)) {
+        if (recognizer.supportsOnDeviceRecognition) {
+            request.requiresOnDeviceRecognition = YES;
+        }
+    }
+
+    AVAudioEngine *engine = [[AVAudioEngine alloc] init];
+    AVAudioInputNode *inputNode = engine.inputNode;
+    AVAudioFormat *format = [inputNode outputFormatForBus:0];
+    if (!format || format.sampleRate <= 0 || format.channelCount == 0) {
+        [self dispatchEventName:@"tenglish-native-speech"
+                        payload:@{@"sessionId": sessionId, @"type": @"error", @"error": @"audio_input_unavailable"}
+                      toWebView:sourceWebView];
+        [self dispatchEventName:@"tenglish-native-speech"
+                        payload:@{@"sessionId": sessionId, @"type": @"ended"}
+                      toWebView:sourceWebView];
+        return;
+    }
+
+    self.speechRecognizer = recognizer;
+    self.audioEngine = engine;
+    self.speechRequest = request;
+    self.speechSourceWebView = sourceWebView;
+    self.activeSpeechSessionId = sessionId;
+    self.speechActive = YES;
+    self.speechTotalBuffers = 0;
+    self.speechSilentBuffers = 0;
+    self.lastRmsEmitTime = 0;
+
+    __weak TEnglishAppDelegate *weakSelf = self;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    [inputNode installTapOnBus:0 bufferSize:1024 format:format block:^(AVAudioPCMBuffer * _Nonnull buffer, AVAudioTime * _Nonnull when) {
+#pragma clang diagnostic pop
+        (void)when;
+        TEnglishAppDelegate *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.speechActive || ![strongSelf.activeSpeechSessionId isEqualToString:sessionId]) return;
+        [request appendAudioPCMBuffer:buffer];
+
+        float rms = 0.0f;
+        if (buffer.floatChannelData && buffer.frameLength > 0) {
+            float *samples = buffer.floatChannelData[0];
+            double sumSq = 0.0;
+            for (AVAudioFrameCount i = 0; i < buffer.frameLength; i++) {
+                double s = samples[i];
+                sumSq += s * s;
+            }
+            rms = (float)sqrt(sumSq / (double)buffer.frameLength);
+        }
+        strongSelf.speechTotalBuffers += 1;
+        if (rms < 0.015f) strongSelf.speechSilentBuffers += 1;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (now - strongSelf.lastRmsEmitTime >= 0.1) {
+            strongSelf.lastRmsEmitTime = now;
+            double pauseRatio = strongSelf.speechTotalBuffers > 0
+                ? (double)strongSelf.speechSilentBuffers / (double)strongSelf.speechTotalBuffers
+                : 0.0;
+            [strongSelf dispatchEventName:@"tenglish-native-speech"
+                                  payload:@{
+                                      @"sessionId": sessionId,
+                                      @"type": @"rms",
+                                      @"rmsLevel": @(MIN(1.0, rms * 6.0)),
+                                      @"pauseRatio": @(pauseRatio)
+                                  }
+                                toWebView:sourceWebView];
+        }
+    }];
+
+    NSError *startErr = nil;
+    [engine prepare];
+    if (![engine startAndReturnError:&startErr] || startErr) {
+        [self teardownNativeSpeechCaptureEmitEnded:NO];
+        [self dispatchEventName:@"tenglish-native-speech"
+                        payload:@{@"sessionId": sessionId, @"type": @"error", @"error": startErr.localizedDescription ?: @"audio_engine_start_failed"}
+                      toWebView:sourceWebView];
+        [self dispatchEventName:@"tenglish-native-speech"
+                        payload:@{@"sessionId": sessionId, @"type": @"ended"}
+                      toWebView:sourceWebView];
+        return;
+    }
+
+    self.speechTask = [recognizer recognitionTaskWithRequest:request resultHandler:^(SFSpeechRecognitionResult * _Nullable result, NSError * _Nullable error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            TEnglishAppDelegate *strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.speechActive || ![strongSelf.activeSpeechSessionId isEqualToString:sessionId]) return;
+            double pauseRatio = strongSelf.speechTotalBuffers > 0
+                ? (double)strongSelf.speechSilentBuffers / (double)strongSelf.speechTotalBuffers
+                : 0.0;
+            if (result) {
+                NSString *txt = result.bestTranscription.formattedString ?: @"";
+                [strongSelf dispatchEventName:@"tenglish-native-speech"
+                                      payload:@{
+                                          @"sessionId": sessionId,
+                                          @"type": result.isFinal ? @"final" : @"interim",
+                                          @"text": txt,
+                                          @"pauseRatio": @(pauseRatio)
+                                      }
+                                    toWebView:sourceWebView];
+                if (result.isFinal) {
+                    [strongSelf teardownNativeSpeechCaptureEmitEnded:YES];
+                }
+            } else if (error) {
+                [strongSelf dispatchEventName:@"tenglish-native-speech"
+                                      payload:@{
+                                          @"sessionId": sessionId,
+                                          @"type": @"error",
+                                          @"error": error.localizedDescription ?: @"speech_recognition_error"
+                                      }
+                                    toWebView:sourceWebView];
+                [strongSelf teardownNativeSpeechCaptureEmitEnded:YES];
+            }
+        });
+    }];
+}
+
+- (void)handleStartNativeSpeechCapture:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
+    NSString *sessionId = [dict[@"sessionId"] isKindOfClass:[NSString class]] ? dict[@"sessionId"] : [[NSUUID UUID] UUIDString];
+    NSString *localeId = [dict[@"locale"] isKindOfClass:[NSString class]] ? dict[@"locale"] : @"en-US";
+    __weak TEnglishAppDelegate *weakSelf = self;
+    [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
+        if (status != SFSpeechRecognizerAuthorizationStatusAuthorized) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf dispatchEventName:@"tenglish-native-speech"
+                                    payload:@{@"sessionId": sessionId, @"type": @"error", @"error": @"speech_permission_denied"}
+                                  toWebView:sourceWebView];
+                [weakSelf dispatchEventName:@"tenglish-native-speech"
+                                    payload:@{@"sessionId": sessionId, @"type": @"ended"}
+                                  toWebView:sourceWebView];
+            });
+            return;
+        }
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!granted) {
+                    [weakSelf dispatchEventName:@"tenglish-native-speech"
+                                        payload:@{@"sessionId": sessionId, @"type": @"error", @"error": @"microphone_permission_denied"}
+                                      toWebView:sourceWebView];
+                    [weakSelf dispatchEventName:@"tenglish-native-speech"
+                                        payload:@{@"sessionId": sessionId, @"type": @"ended"}
+                                      toWebView:sourceWebView];
+                    return;
+                }
+                [weakSelf beginNativeSpeechSessionWithId:sessionId locale:localeId fromWebView:sourceWebView];
+            });
+        }];
+    }];
+}
+
+- (void)handleStopNativeSpeechCapture:(NSDictionary *)dict {
+    NSString *sessionId = [dict[@"sessionId"] isKindOfClass:[NSString class]] ? dict[@"sessionId"] : nil;
+    if (sessionId.length > 0 && self.activeSpeechSessionId.length > 0 && ![sessionId isEqualToString:self.activeSpeechSessionId]) {
+        return;
+    }
+    [self teardownNativeSpeechCaptureEmitEnded:YES];
+}
+
+- (void)handleReadClipboard:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
+    NSString *requestId = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
+    NSString *raw = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString] ?: @"";
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length > 2000) {
+        trimmed = [trimmed substringToIndex:2000];
+    }
+    [self dispatchEventName:@"tenglish-clipboard-response"
+                    payload:@{@"requestId": requestId, @"text": trimmed ?: @""}
+                  toWebView:sourceWebView];
+}
+
+- (void)handleOpenExternalUrl:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
+    NSString *requestId = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
+    NSString *urlString = [dict[@"url"] isKindOfClass:[NSString class]] ? dict[@"url"] : @"";
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (!IsAllowedExternalUrl(url)) {
+        [self dispatchEventName:@"tenglish-external-url-response"
+                        payload:@{@"requestId": requestId, @"ok": @NO, @"error": @"External URL is not allowlisted"}
+                      toWebView:sourceWebView];
+        return;
+    }
+    BOOL opened = [[NSWorkspace sharedWorkspace] openURL:url];
+    [self dispatchEventName:@"tenglish-external-url-response"
+                    payload:@{@"requestId": requestId, @"ok": @(opened)}
+                  toWebView:sourceWebView];
+}
+
 // Native macOS Floating Liquid Glass Vocabulary Notification HUD
 - (void)dismissVocabHud {
     [self.vocabHudTimer invalidate];
@@ -699,22 +1247,44 @@ static BOOL LocalVieneuPortInUse(void) {
                   toWebView:self.webView];
 }
 
-- (void)hudRememberedClicked:(id)sender {
+- (void)hudRateWithRating:(NSInteger)rating outcome:(NSString *)outcome {
     NSString *cid = self.activeHudCardId;
     [self dismissVocabHud];
     if (!cid) return;
+    NSMutableDictionary *payload = [@{@"type": @"rate", @"cardId": cid, @"rating": @(rating)} mutableCopy];
+    if (outcome.length > 0) payload[@"outcome"] = outcome;
+    [self dispatchEventName:@"tenglish-vocab-hud-action" payload:payload toWebView:self.webView];
+}
+
+- (void)hudRateButtonClicked:(NSButton *)sender {
+    NSInteger rating = MAX(1, MIN(4, sender.tag));
+    [self hudRateWithRating:rating outcome:(rating == 1 ? @"again" : @"remembered")];
+}
+
+- (void)hudQuizChoiceClicked:(NSButton *)sender {
+    NSInteger idx = sender.tag;
+    if (idx < 0 || idx >= (NSInteger)self.activeHudQuizChoices.count) return;
+    NSDictionary *choice = self.activeHudQuizChoices[(NSUInteger)idx];
+    BOOL isCorrect = [choice[@"isCorrect"] boolValue];
+    self.hudMeaningField.hidden = NO;
+    self.hudExampleField.hidden = NO;
+    [self hudRateWithRating:(isCorrect ? 3 : 1) outcome:(isCorrect ? @"quiz-correct" : @"quiz-wrong")];
+}
+
+- (void)hudNextClicked:(id)sender {
+    NSString *cid = self.activeHudCardId ?: @"";
+    [self dismissVocabHud];
     [self dispatchEventName:@"tenglish-vocab-hud-action"
-                    payload:@{@"type": @"rate", @"cardId": cid, @"rating": @(3)}
+                    payload:@{@"type": @"next", @"cardId": cid}
                   toWebView:self.webView];
 }
 
+- (void)hudRememberedClicked:(id)sender {
+    [self hudRateWithRating:3 outcome:@"remembered"];
+}
+
 - (void)hudAgainClicked:(id)sender {
-    NSString *cid = self.activeHudCardId;
-    [self dismissVocabHud];
-    if (!cid) return;
-    [self dispatchEventName:@"tenglish-vocab-hud-action"
-                    payload:@{@"type": @"rate", @"cardId": cid, @"rating": @(1)}
-                  toWebView:self.webView];
+    [self hudRateWithRating:1 outcome:@"again"];
 }
 
 - (void)hudOpenAppClicked:(id)sender {
@@ -742,14 +1312,25 @@ static BOOL LocalVieneuPortInUse(void) {
     NSString *meaningVi = [dict[@"meaningVi"] isKindOfClass:[NSString class]] ? dict[@"meaningVi"] : @"";
     NSString *example = [dict[@"example"] isKindOfClass:[NSString class]] ? dict[@"example"] : @"";
     NSString *cefr = [dict[@"cefr"] isKindOfClass:[NSString class]] ? dict[@"cefr"] : @"B2";
+    BOOL hideMeaning = [dict[@"hideMeaning"] boolValue];
+    NSArray *rawChoices = [dict[@"quizChoices"] isKindOfClass:[NSArray class]] ? (NSArray *)dict[@"quizChoices"] : nil;
+    NSMutableArray<NSDictionary *> *quizChoices = [NSMutableArray array];
+    for (id item in rawChoices) {
+        if ([item isKindOfClass:[NSDictionary class]] && [item[@"meaningVi"] isKindOfClass:[NSString class]]) {
+            [quizChoices addObject:(NSDictionary *)item];
+            if (quizChoices.count == 4) break;
+        }
+    }
+    BOOL hasQuiz = hideMeaning && quizChoices.count >= 2;
+    self.activeHudQuizChoices = quizChoices;
 
     self.activeHudCardId = cardId;
     [self dismissVocabHud];
 
     NSScreen *screen = [NSScreen mainScreen];
     NSRect visible = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
-    CGFloat w = 368.0;
-    CGFloat h = 210.0;
+    CGFloat w = 384.0;
+    CGFloat h = hasQuiz ? 268.0 : 218.0;
     NSRect frame = NSMakeRect(NSMaxX(visible) - w - 18.0, NSMaxY(visible) - h - 18.0, w, h);
 
     VocabHudPanel *panel = [[VocabHudPanel alloc] initWithContentRect:frame
@@ -803,16 +1384,15 @@ static BOOL LocalVieneuPortInUse(void) {
     ipaField.textColor = [NSColor colorWithSRGBRed:0.22 green:0.74 blue:0.97 alpha:1.0];
     [bg addSubview:ipaField];
 
-    // Meaning VI
+    // Meaning VI + Example
     NSTextField *meaningField = [NSTextField labelWithString:meaningVi];
     meaningField.frame = NSMakeRect(16, h - 102, w - 32, 22);
     meaningField.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
     meaningField.lineBreakMode = NSLineBreakByTruncatingTail;
     [bg addSubview:meaningField];
 
-    // Example
     NSTextField *exField = [NSTextField wrappingLabelWithString:example];
-    exField.frame = NSMakeRect(16, 72, w - 32, 28);
+    exField.frame = NSMakeRect(16, h - 134, w - 32, 28);
     exField.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
     exField.textColor = [NSColor secondaryLabelColor];
     exField.maximumNumberOfLines = 2;
@@ -820,40 +1400,66 @@ static BOOL LocalVieneuPortInUse(void) {
     [bg addSubview:exField];
     self.hudMeaningField = meaningField;
     self.hudExampleField = exField;
-    BOOL hideMeaning = [dict[@"hideMeaning"] boolValue];
     meaningField.hidden = hideMeaning;
     exField.hidden = hideMeaning;
-    NSButton *revealBtn = [NSButton buttonWithTitle:@"Xem nghĩa" target:self action:@selector(hudRevealClicked:)];
-    revealBtn.frame = NSMakeRect(16, h - 106, 108, 28);
-    revealBtn.bezelStyle = NSBezelStyleRounded;
-    revealBtn.hidden = !hideMeaning;
-    [bg addSubview:revealBtn];
-    NSButton *snoozeBtn = [NSButton buttonWithTitle:@"Hoãn 10p" target:self action:@selector(hudSnoozeClicked:)];
-    snoozeBtn.frame = NSMakeRect(16, 41, 100, 28);
-    snoozeBtn.bezelStyle = NSBezelStyleRounded;
-    [bg addSubview:snoozeBtn];
 
-    // Action Buttons
+    NSButton *revealBtn = [NSButton buttonWithTitle:@"Xem nghĩa" target:self action:@selector(hudRevealClicked:)];
+    revealBtn.frame = NSMakeRect(16, h - 110, 108, 26);
+    revealBtn.bezelStyle = NSBezelStyleRounded;
+    revealBtn.hidden = !hideMeaning || hasQuiz;
+    [bg addSubview:revealBtn];
+
+    if (hasQuiz) {
+        CGFloat colW = (w - 40.0) / 2.0;
+        for (NSUInteger i = 0; i < quizChoices.count; i++) {
+            NSString *choiceTitle = quizChoices[i][@"meaningVi"] ?: @"";
+            if (choiceTitle.length > 26) {
+                choiceTitle = [[choiceTitle substringToIndex:25] stringByAppendingString:@"…"];
+            }
+            NSUInteger row = i / 2;
+            NSUInteger col = i % 2;
+            CGFloat cx = 16.0 + col * (colW + 8.0);
+            CGFloat cy = (h - 118.0) - (row * 34.0);
+            NSButton *choiceBtn = [NSButton buttonWithTitle:choiceTitle target:self action:@selector(hudQuizChoiceClicked:)];
+            choiceBtn.tag = (NSInteger)i;
+            choiceBtn.frame = NSMakeRect(cx, cy, colW, 28);
+            choiceBtn.bezelStyle = NSBezelStyleRounded;
+            [bg addSubview:choiceBtn];
+        }
+    }
+
+    // Utility Row (Nghe / Hoãn 10p / Từ tiếp / Mở App)
     NSButton *speakBtn = [NSButton buttonWithTitle:@"Nghe" target:self action:@selector(hudSpeakClicked:)];
-    speakBtn.frame = NSMakeRect(14, 10, 68, 28);
+    speakBtn.frame = NSMakeRect(16, 44, 72, 26);
     speakBtn.bezelStyle = NSBezelStyleRounded;
     [bg addSubview:speakBtn];
 
-    NSButton *againBtn = [NSButton buttonWithTitle:@"Ôn lại" target:self action:@selector(hudAgainClicked:)];
-    againBtn.frame = NSMakeRect(86, 10, 72, 28);
-    againBtn.bezelStyle = NSBezelStyleRounded;
-    [bg addSubview:againBtn];
+    NSButton *snoozeBtn = [NSButton buttonWithTitle:@"Hoãn 10p" target:self action:@selector(hudSnoozeClicked:)];
+    snoozeBtn.frame = NSMakeRect(94, 44, 92, 26);
+    snoozeBtn.bezelStyle = NSBezelStyleRounded;
+    [bg addSubview:snoozeBtn];
 
-    NSButton *goodBtn = [NSButton buttonWithTitle:@"Đã nhớ" target:self action:@selector(hudRememberedClicked:)];
-    goodBtn.frame = NSMakeRect(162, 10, 88, 28);
-    goodBtn.bezelStyle = NSBezelStyleRounded;
-    goodBtn.keyEquivalent = @"\r";
-    [bg addSubview:goodBtn];
+    NSButton *nextBtn = [NSButton buttonWithTitle:@"Từ tiếp" target:self action:@selector(hudNextClicked:)];
+    nextBtn.frame = NSMakeRect(192, 44, 84, 26);
+    nextBtn.bezelStyle = NSBezelStyleRounded;
+    [bg addSubview:nextBtn];
 
     NSButton *openBtn = [NSButton buttonWithTitle:@"Mở App" target:self action:@selector(hudOpenAppClicked:)];
-    openBtn.frame = NSMakeRect(256, 10, 96, 28);
+    openBtn.frame = NSMakeRect(282, 44, 86, 26);
     openBtn.bezelStyle = NSBezelStyleRounded;
     [bg addSubview:openBtn];
+
+    // 4-Button FSRS Rating Row (Quên=1 / Khó=2 / Tốt=3 / Dễ=4)
+    NSArray<NSString *> *rateTitles = @[@"Quên", @"Khó", @"Tốt", @"Dễ"];
+    CGFloat btnW = (w - 32.0 - 18.0) / 4.0;
+    for (NSInteger r = 1; r <= 4; r++) {
+        NSButton *rateBtn = [NSButton buttonWithTitle:rateTitles[(NSUInteger)(r - 1)] target:self action:@selector(hudRateButtonClicked:)];
+        rateBtn.tag = r;
+        rateBtn.frame = NSMakeRect(16.0 + (r - 1) * (btnW + 6.0), 10, btnW, 28);
+        rateBtn.bezelStyle = NSBezelStyleRounded;
+        if (r == 3) rateBtn.keyEquivalent = @"\r";
+        [bg addSubview:rateBtn];
+    }
 
     panel.contentView = bg;
     self.vocabHudPanel = panel;
@@ -925,6 +1531,26 @@ static BOOL LocalVieneuPortInUse(void) {
 
     if ([action isEqualToString:@"getMcpBridgeStatus"]) {
         [self handleGetMcpBridgeStatus:dict fromWebView:message.webView];
+        return;
+    }
+
+    if ([action isEqualToString:@"startNativeSpeechCapture"]) {
+        [self handleStartNativeSpeechCapture:dict fromWebView:message.webView];
+        return;
+    }
+
+    if ([action isEqualToString:@"stopNativeSpeechCapture"]) {
+        [self handleStopNativeSpeechCapture:dict];
+        return;
+    }
+
+    if ([action isEqualToString:@"readClipboard"]) {
+        [self handleReadClipboard:dict fromWebView:message.webView];
+        return;
+    }
+
+    if ([action isEqualToString:@"openExternalUrl"]) {
+        [self handleOpenExternalUrl:dict fromWebView:message.webView];
         return;
     }
 
@@ -1018,6 +1644,7 @@ static BOOL LocalVieneuPortInUse(void) {
     self.window.movableByWindowBackground = YES;
     self.window.minSize = NSMakeSize(940, 640);
     [self.window center];
+    [self.window setFrameAutosaveName:@"TEnglishMainWindow"];
 
     NSView *root = self.window.contentView;
     root.wantsLayer = YES;
@@ -1061,7 +1688,8 @@ static BOOL LocalVieneuPortInUse(void) {
 
     [self setupMainMenu];
     [self applyVibrancyAndAppearance];
-    self.mcpInboxTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
+    [self startMcpInboxWatcher];
+    self.mcpInboxTimer = [NSTimer scheduledTimerWithTimeInterval:5.0
                                                           target:self
                                                         selector:@selector(pollMcpInbox)
                                                         userInfo:nil
@@ -1071,8 +1699,10 @@ static BOOL LocalVieneuPortInUse(void) {
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    [self stopMcpInboxWatcher];
     [self.mcpInboxTimer invalidate];
     self.mcpInboxTimer = nil;
+    [self teardownNativeSpeechCaptureEmitEnded:NO];
     [self dismissVocabHud];
     if (self.localVieneuTask && self.localVieneuTask.isRunning) {
         [self.localVieneuTask terminate];

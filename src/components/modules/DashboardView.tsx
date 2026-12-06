@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
 import type { NavTab } from '../../App';
 import type { FsrsCard, FsrsRating } from '../../core/fsrs/fsrsEngine';
-import { computeRetrievability, forecastWorkload } from '../../core/fsrs/fsrsEngine';
+import { computeRetrievability, forecastWorkload, isCardQueueEligible } from '../../core/fsrs/fsrsEngine';
+import { CURRICULUM_UNITS } from '../../data/curriculumData';
 import { IPA_44_PHONEMES, mapScoreToIeltsBand } from '../../core/phonetics/ipaScorer';
 import {
   getTodayIsoDate,
@@ -61,12 +62,29 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
 
   const metrics = useMemo(() => {
     const now = Date.now();
-    const dueCards = cards.filter((c) => c.state !== 'new' && c.due <= now);
-    const newCards = cards.filter((c) => c.state === 'new');
+    const eligibleCards = cards.filter((c) => isCardQueueEligible(c, now));
+    const dueCards = eligibleCards.filter((c) => c.state !== 'new' && c.due <= now);
+    const newCards = eligibleCards.filter((c) => c.state === 'new');
     const learningCards = cards.filter(
       (c) => c.state === 'learning' || c.state === 'relearning' || (c.state === 'review' && c.stability < 7)
     );
     const masteredCards = cards.filter((c) => c.state === 'review' && c.stability >= 7);
+    const knownWordSet = new Set<string>();
+    Object.entries(stats.wordFamiliarity).forEach(([w, lv]) => {
+      if (lv >= 4) knownWordSet.add(w.toLowerCase());
+    });
+    masteredCards.forEach((c) => knownWordSet.add(c.word.toLowerCase()));
+    const knownWordsCount = knownWordSet.size;
+    const knownWordsMilestone =
+      knownWordsCount < 100
+        ? 100
+        : knownWordsCount < 500
+          ? 500
+          : knownWordsCount < 1000
+            ? 1000
+            : knownWordsCount < 3000
+              ? 3000
+              : 5000;
     const reviewed = cards.filter((c) => c.state !== 'new' && c.stability > 0);
     const avgRet =
       reviewed.length > 0
@@ -106,7 +124,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
             : 'Bắt đầu mốc 5p nhẹ';
 
     const spotlightCard =
-      dueCards[0] ?? newCards[0] ?? cards[0] ?? null;
+      dueCards[0] ?? newCards[0] ?? eligibleCards[0] ?? null;
 
     return {
       dueCount: dueCards.length,
@@ -122,7 +140,8 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
       goalPct,
       goalTier,
       deckTotal: cards.length,
-      knownWordsCount: Object.values(stats.wordFamiliarity).filter((lv) => lv >= 4).length,
+      knownWordsCount,
+      knownWordsMilestone,
       spotlightCard,
     };
   }, [cards, stats, dailyGoalMinutes]);
@@ -147,7 +166,20 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
 
   const skillMatrix = useMemo(() => {
     const typingScore = Math.min(99, Math.max(42, Math.round((stats.typingWpmBest / 75) * 100)));
-    const curriculumScore = Math.min(100, Math.max(30, Math.round((stats.completedUnitIds.length / 6) * 100)));
+    const dictationHistory = stats.dictationScores ?? [];
+    const listenScore =
+      dictationHistory.length > 0
+        ? Math.min(100, Math.max(25, Math.round(dictationHistory.reduce((a, b) => a + b, 0) / dictationHistory.length)))
+        : typingScore;
+    const curriculumScore = Math.min(
+      100,
+      Math.max(30, Math.round((stats.completedUnitIds.length / Math.max(1, CURRICULUM_UNITS.length)) * 100))
+    );
+    const writingHistory = stats.writingBandHistory ?? [];
+    const writeScore =
+      writingHistory.length > 0
+        ? Math.min(100, Math.max(25, Math.round((writingHistory.reduce((a, b) => a + b, 0) / writingHistory.length / 9) * 100)))
+        : curriculumScore;
     const readerKnownRatio =
       Object.keys(stats.wordFamiliarity).length > 0
         ? Math.round(
@@ -163,8 +195,8 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
       { short: 'Speak', name: 'Nói AI', score: cefrBase, tab: 'tutor' as NavTab, color: 'var(--cyan)' },
       { short: 'IPA', name: 'Âm IPA', score: metrics.avgPron, tab: 'shadowing' as NavTab, color: 'var(--indigo)' },
       { short: 'Read', name: 'Đọc', score: readerKnownRatio, tab: 'reader' as NavTab, color: 'var(--cyan)' },
-      { short: 'Write', name: 'Viết', score: curriculumScore, tab: 'writing' as NavTab, color: 'var(--amber)' },
-      { short: 'Listen', name: 'Nghe', score: typingScore, tab: 'qwerty' as NavTab, color: 'var(--green)' },
+      { short: 'Write', name: 'Viết', score: writeScore, tab: 'writing' as NavTab, color: 'var(--amber)' },
+      { short: 'Listen', name: 'Nghe', score: listenScore, tab: 'qwerty' as NavTab, color: 'var(--green)' },
     ];
   }, [stats, metrics]);
 
@@ -242,6 +274,9 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
                 <span className="pill-stat green">
                   <IconZap size={12} />
                   <span>{stats.xpTotal ?? 0} XP</span>
+                </span>
+                <span className="pill-stat cyan mono" title="Tổng số từ đã thuộc (LingQ Known + FSRS Mastered)">
+                  <span>Known Words: {metrics.knownWordsCount}</span>
                 </span>
                 {stats.streakFreezesLeft > 0 && onUseStreakFreeze && (
                   <button
@@ -581,6 +616,22 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
               <div style={{ padding: '8px 10px', borderRadius: 12, background: 'var(--raised)', border: '1px solid var(--line)' }}>
                 <div style={{ fontSize: 11, color: 'var(--indigo)', fontWeight: 620 }}>Từ mới</div>
                 <div style={{ fontSize: 18, fontWeight: 740 }}>{metrics.newCount}</div>
+              </div>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--muted)' }}>
+                <span>Mốc LingQ Known Words</span>
+                <span className="mono">
+                  <b>{metrics.knownWordsCount}</b> / {metrics.knownWordsMilestone} từ
+                </span>
+              </div>
+              <div className="bar" style={{ height: 6 }}>
+                <div
+                  className="b-cyan"
+                  style={{
+                    width: `${Math.min(100, Math.max(4, Math.round((metrics.knownWordsCount / metrics.knownWordsMilestone) * 100)))}%`,
+                  }}
+                />
               </div>
             </div>
           </div>

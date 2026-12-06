@@ -43,6 +43,8 @@ clang++ \
   -O2 \
   -framework Cocoa \
   -framework WebKit \
+  -framework Speech \
+  -framework AVFoundation \
   "$ROOT_DIR/macos-host/TEnglishApp.mm" \
   -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 

@@ -42,6 +42,35 @@ export interface FsrsCard {
   lapses: number;
   lastReview: number | null;
   due: number;
+  suspended?: boolean;
+  buriedUntil?: number;
+}
+
+export interface ReviewLogEntry {
+  id: string;
+  cardId: string;
+  rating: FsrsRating;
+  reviewedAt: number;
+  stabilityBefore: number;
+  stateBefore: CardState;
+}
+
+export interface TrueRetentionReport {
+  windowDays: number;
+  sampleCount: number;
+  youngCount: number;
+  matureCount: number;
+  youngRetentionPct: number | null;
+  matureRetentionPct: number | null;
+  overallRetentionPct: number | null;
+  desiredRetentionPct: number;
+  deltaPct: number | null;
+  hardCount: number;
+  hardRatioPct: number;
+  showHardNotAgainTip: boolean;
+  calibrationAdviceVi: string;
+  leechCount: number;
+  suspendedCount: number;
 }
 
 export interface SchedulingPreview {
@@ -73,6 +102,80 @@ const MS_PER_DAY = 86_400_000;
 
 export function clamp(val: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, val));
+}
+
+export function isCardQueueEligible(card: FsrsCard, now = Date.now()): boolean {
+  if (card.suspended) return false;
+  if (typeof card.buriedUntil === 'number' && card.buriedUntil > now) return false;
+  return true;
+}
+
+export function isLeechCard(card: FsrsCard, threshold = 6): boolean {
+  return (card.lapses ?? 0) >= threshold;
+}
+
+export function computeTrueRetention(
+  history: ReviewLogEntry[],
+  cards: FsrsCard[],
+  desiredRetention = 0.9,
+  windowDays = 30,
+  now = Date.now()
+): TrueRetentionReport {
+  const cutoff = now - Math.max(1, windowDays) * MS_PER_DAY;
+  const recent = history.filter((h) => h.reviewedAt >= cutoff && h.reviewedAt <= now);
+  const reviewEntries = recent.filter((h) => h.stateBefore === 'review');
+  const youngEntries = reviewEntries.filter((h) => h.stabilityBefore < 21);
+  const matureEntries = reviewEntries.filter((h) => h.stabilityBefore >= 21);
+
+  const calcPct = (list: ReviewLogEntry[]): number | null => {
+    if (list.length === 0) return null;
+    const passed = list.filter((e) => e.rating >= 2).length;
+    return Math.round((passed / list.length) * 1000) / 10;
+  };
+
+  const youngRetentionPct = calcPct(youngEntries);
+  const matureRetentionPct = calcPct(matureEntries);
+  const overallRetentionPct = calcPct(reviewEntries);
+  const desiredRetentionPct = Math.round(clamp(desiredRetention, 0.7, 0.99) * 1000) / 10;
+  const deltaPct =
+    overallRetentionPct !== null
+      ? Math.round((overallRetentionPct - desiredRetentionPct) * 10) / 10
+      : null;
+
+  const hardCount = recent.filter((h) => h.rating === 2).length;
+  const hardRatioPct =
+    recent.length > 0 ? Math.round((hardCount / recent.length) * 1000) / 10 : 0;
+  const showHardNotAgainTip = recent.length >= 4 && hardRatioPct >= 25;
+
+  let calibrationAdviceVi: string;
+  if (overallRetentionPct === null) {
+    calibrationAdviceVi =
+      'Chưa đủ lượt ôn thẻ Review trong 30 ngày qua để tính True Retention thực tế — hãy ôn đều để FSRS hiệu chuẩn.';
+  } else if (deltaPct !== null && deltaPct < -5) {
+    calibrationAdviceVi = `Độ nhớ thực tế (${overallRetentionPct}%) đang thấp hơn mục tiêu (${desiredRetentionPct}%). Hãy tăng Desired Retention thêm +2–3% hoặc bổ sung câu ngữ cảnh cho các thẻ hay quên (Leeches).`;
+  } else if (deltaPct !== null && deltaPct > 5) {
+    calibrationAdviceVi = `Độ nhớ thực tế (${overallRetentionPct}%) vượt mục tiêu (${desiredRetentionPct}%). Bạn có thể giảm nhẹ Desired Retention để cắt 20–30% khối lượng ôn mà vẫn nhớ chắc.`;
+  } else {
+    calibrationAdviceVi = `Tuyệt vời! Độ nhớ thực tế (${overallRetentionPct}%) bám sát mục tiêu ${desiredRetentionPct}% của FSRS v5.`;
+  }
+
+  return {
+    windowDays,
+    sampleCount: reviewEntries.length,
+    youngCount: youngEntries.length,
+    matureCount: matureEntries.length,
+    youngRetentionPct,
+    matureRetentionPct,
+    overallRetentionPct,
+    desiredRetentionPct,
+    deltaPct,
+    hardCount,
+    hardRatioPct,
+    showHardNotAgainTip,
+    calibrationAdviceVi,
+    leechCount: cards.filter((c) => isLeechCard(c)).length,
+    suspendedCount: cards.filter((c) => Boolean(c.suspended)).length,
+  };
 }
 
 /**
@@ -288,6 +391,7 @@ export function forecastWorkload(cards: FsrsCard[], days = 30, now = Date.now())
     let rCount = 0;
 
     for (const c of cards) {
+      if (!isCardQueueEligible(c, now)) continue;
       if (c.state === 'new') {
         if (d === 0) dueCount += 1;
         continue;

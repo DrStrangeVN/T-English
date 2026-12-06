@@ -29,6 +29,13 @@ export interface WordPronunciationResult {
   spokenMatch: string | null;
 }
 
+export interface EndingDropIssue {
+  target: string;
+  spoken: string;
+  missingEnding: string;
+  tipVi: string;
+}
+
 export interface SentencePronunciationResult {
   overallScore: number;
   accuracy: number;
@@ -37,6 +44,7 @@ export interface SentencePronunciationResult {
   ieltsBandEstimate: string;
   words: WordPronunciationResult[];
   weakPhonemes: PhonemeScore[];
+  droppedEndings: EndingDropIssue[];
   pitchNative: number[];
   pitchUser: number[];
 }
@@ -169,6 +177,17 @@ const WORD_IPA_LEXICON: Record<string, string> = {
   always: 'ˈɔːl.weɪz',
   learn: 'lɜːrn',
   faster: 'ˈfæs.tər',
+  island: 'ˈaɪ.lənd',
+  queue: 'kjuː',
+  subtle: 'ˈsʌt.əl',
+  debt: 'det',
+  receipt: 'rɪˈsiːt',
+  chaos: 'ˈkeɪ.ɑːs',
+  colonel: 'ˈkɜːr.nəl',
+  genre: 'ˈʒɑːn.rə',
+  gauge: 'ɡeɪdʒ',
+  hierarchy: 'ˈhaɪə.rɑːr.ki',
+  epitome: 'ɪˈpɪt.ə.mi',
 };
 
 const MULTI_CHAR_PHONEMES = [
@@ -257,6 +276,109 @@ export function mapScoreToIeltsBand(score: number): string {
   if (score >= 68) return '6.5';
   if (score >= 60) return '6.0';
   return '5.5';
+}
+
+const ENDING_CONSONANT_TIPS: Record<string, string> = {
+  s: 'Bật nhẹ âm gió /s/ hoặc /z/ ở cuối từ — người Việt rất dễ nuốt âm số nhiều và chia ngôi thứ 3.',
+  z: 'Rung nhẹ cổ họng tạo âm /z/ cuối từ thay vì dừng ngang nguyên âm.',
+  ed: 'Đọc rõ đuôi quá khứ /t/, /d/ hoặc /ɪd/ để tránh mất thì câu.',
+  t: 'Chạm đầu lưỡi sau răng cửa trên bật nhẹ âm /t/ cuối từ.',
+  d: 'Rung nhẹ thanh quản cho âm cuối /d/ rõ ràng.',
+  k: 'Bật hơi nhẹ âm /k/ ở cuống lưỡi cuối từ.',
+  p: 'Mím hai môi nhẹ rồi thả hơi cho âm /p/ cuối từ.',
+};
+
+export function detectDroppedEndings(
+  targetTokens: string[],
+  spokenTokens: string[]
+): EndingDropIssue[] {
+  const issues: EndingDropIssue[] = [];
+  const seen = new Set<string>();
+
+  targetTokens.forEach((rawTarget, idx) => {
+    const t = rawTarget.toLowerCase().replace(/[^a-z']/g, '');
+    if (t.length < 3) return;
+    const endMatch = t.match(/(ed|s|z|t|d|k|p)$/);
+    if (!endMatch) return;
+    const ending = endMatch[1];
+
+    const start = Math.max(0, idx - 2);
+    const end = Math.min(spokenTokens.length - 1, idx + 2);
+    const windowSpoken = spokenTokens.slice(start, end + 1);
+    if (windowSpoken.includes(t)) return;
+
+    const stemCandidates: string[] = [];
+    if (ending === 'ed' && t.length > 4) {
+      stemCandidates.push(t.slice(0, -2), t.slice(0, -1));
+      if (t.endsWith('ied')) stemCandidates.push(`${t.slice(0, -3)}y`);
+    } else if (ending === 's' && t.length > 3) {
+      stemCandidates.push(t.slice(0, -1));
+      if (t.endsWith('es')) stemCandidates.push(t.slice(0, -2));
+      if (t.endsWith('ies')) stemCandidates.push(`${t.slice(0, -3)}y`);
+    } else {
+      stemCandidates.push(t.slice(0, -ending.length));
+    }
+
+    const droppedMatch = windowSpoken.find((sp) => stemCandidates.includes(sp));
+    if (droppedMatch && !seen.has(t)) {
+      seen.add(t);
+      issues.push({
+        target: rawTarget,
+        spoken: droppedMatch,
+        missingEnding: `-${ending}`,
+        tipVi: ENDING_CONSONANT_TIPS[ending] ?? `Chú ý bật rõ âm cuối -${ending} của từ "${rawTarget}".`,
+      });
+    }
+  });
+
+  return issues;
+}
+
+function buildStressAwarePitchContour(targetSentence: string, targetTokens: string[]): number[] {
+  const isQuestion = targetSentence.trim().endsWith('?');
+  const isWhQuestion = isQuestion && /^(what|where|when|why|who|whom|whose|which|how)\b/i.test(targetSentence.trim());
+  const rawProfile: number[] = [];
+
+  if (targetTokens.length === 0) {
+    return Array.from({ length: 24 }, (_, i) => Math.round(52 + Math.sin(i * 0.4) * 8));
+  }
+
+  const functionWords = new Set([
+    'a', 'an', 'the', 'in', 'on', 'at', 'to', 'for', 'of', 'with', 'by', 'and', 'or', 'but', 'is', 'are', 'am', 'was', 'were', 'be',
+  ]);
+
+  targetTokens.forEach((tok) => {
+    const clean = tok.toLowerCase();
+    const ipa = wordToIpa(clean);
+    const syllables = ipa.split('.').filter(Boolean);
+    const isFunc = functionWords.has(clean);
+    if (syllables.length <= 1) {
+      const hasPrimary = ipa.includes('ˈ') || !isFunc;
+      rawProfile.push(hasPrimary ? 68 : 42);
+    } else {
+      syllables.forEach((syl) => {
+        if (syl.includes('ˈ')) rawProfile.push(78);
+        else if (syl.includes('ˌ')) rawProfile.push(60);
+        else rawProfile.push(44);
+      });
+    }
+  });
+
+  return Array.from({ length: 24 }, (_, i) => {
+    const pos = (i / 23) * Math.max(0, rawProfile.length - 1);
+    const lo = Math.floor(pos);
+    const hi = Math.min(rawProfile.length - 1, lo + 1);
+    const frac = pos - lo;
+    const base = rawProfile[lo] * (1 - frac) + rawProfile[hi] * frac;
+    const declination = -((i / 23) * 10);
+    const endingContour =
+      isQuestion && !isWhQuestion && i >= 18
+        ? (i - 17) * 4.2
+        : !isQuestion && i >= 20
+          ? -(i - 19) * 2.8
+          : 0;
+    return Math.round(Math.min(92, Math.max(18, base + declination + endingContour)));
+  });
 }
 
 /**
@@ -380,12 +502,10 @@ export function evaluatePronunciation(
       : 0;
   const fluency = Math.round(accuracy * 0.72 + coverageRatio * 28);
 
-  // Generate 24-point normalized Pitch F0 contours (Hz scaled 0..100 for SVG display)
-  const pitchNative = Array.from({ length: 24 }, (_, i) => {
-    const wave = Math.sin(i * 0.48) * 18 + Math.cos(i * 0.22) * 10;
-    const questionLift = targetSentence.trim().endsWith('?') && i > 18 ? (i - 18) * 4.5 : 0;
-    return Math.round(Math.min(92, Math.max(18, 52 + wave + questionLift)));
-  });
+  const droppedEndings = detectDroppedEndings(targetTokens, spokenTokens);
+
+  // Generate 24-point stress-aware normalized Pitch F0 contours (0..100 for SVG display)
+  const pitchNative = buildStressAwarePitchContour(targetSentence, targetTokens);
 
   const pitchUser = pitchNative.map((val, i) => {
     if (userEnergyProfile && userEnergyProfile[i] !== undefined) {
@@ -409,6 +529,7 @@ export function evaluatePronunciation(
     ieltsBandEstimate: mapScoreToIeltsBand(overallScore),
     words: wordResults,
     weakPhonemes: Array.from(weakCollector.values()).slice(0, 6),
+    droppedEndings,
     pitchNative,
     pitchUser,
   };

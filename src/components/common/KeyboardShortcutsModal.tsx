@@ -14,6 +14,7 @@ const SHORTCUT_GROUPS: Array<{
     title: 'Điều hướng toàn cục',
     items: [
       { keys: ['⌘', 'K'], label: 'Mở Command Palette & Tra từ nhanh' },
+      { keys: ['⌘', '⇧', 'V'], label: 'Đào từ nhanh từ Clipboard vào FSRS v5' },
       { keys: ['⌘', '\\'], label: 'Thu gọn / Mở rộng Sidebar' },
       { keys: ['⌘', '1–9'], label: 'Chuyển nhanh giữa 9 không gian học tập' },
       { keys: ['?'], label: 'Mở bảng phím tắt nhanh này' },
@@ -31,12 +32,13 @@ const SHORTCUT_GROUPS: Array<{
     ],
   },
   {
-    title: 'Shadowing IPA & Engoo Reader',
+    title: 'Shadowing IPA & Engoo Reader v5',
     items: [
-      { keys: ['Space'], label: 'Phát / Dừng câu mẫu Shadowing' },
-      { keys: ['R'], label: 'Bắt đầu / Dừng thu âm chấm IPA' },
-      { keys: ['L'], label: 'Bật / Tắt AB-Loop lặp câu' },
+      { keys: ['Space'], label: 'Shadowing / Reader: Phát & Dừng Karaoke Mode' },
+      { keys: ['R'], label: 'Shadowing: Thu âm · Reader: Lặp lại câu đang chọn' },
+      { keys: ['L'], label: 'Shadowing: Bật / Tắt AB-Loop lặp câu' },
       { keys: ['A', 'S', 'D'], label: 'Reader: Câu trước / Đọc câu / Câu tiếp' },
+      { keys: ['⇧', 'Click'], label: 'Reader: Chọn cụm nhiều từ (Multi-Word Phrase Mining)' },
     ],
   },
 ];

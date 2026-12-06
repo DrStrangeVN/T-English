@@ -25,6 +25,7 @@ interface CommandPaletteProps {
   onToggleTheme: () => void;
   onCycleGlass: () => void;
   onTriggerVocabNotify?: () => void;
+  onClipboardQuickMine?: () => void;
   onOpenShortcuts?: () => void;
   onQuickAddWord?: (payload: {
     word: string;
@@ -43,6 +44,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onToggleTheme,
   onCycleGlass,
   onTriggerVocabNotify,
+  onClipboardQuickMine,
   onOpenShortcuts,
   onQuickAddWord,
 }) => {
@@ -179,6 +181,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           onClose();
         },
       },
+      ...(onClipboardQuickMine
+        ? [
+            {
+              id: 'act-clipboard-mine',
+              kind: 'Action' as const,
+              title: 'Đào từ từ Clipboard vào FSRS v5',
+              subtitle: 'Đọc từ đang copy trong Clipboard, tra Core Lexicon & thêm ngay vào bộ thẻ',
+              badge: '⌘⇧V',
+              run: () => {
+                onClipboardQuickMine();
+                onClose();
+              },
+            },
+          ]
+        : []),
       ...(onTriggerVocabNotify
         ? [
             {
@@ -329,6 +346,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onToggleTheme,
     onCycleGlass,
     onTriggerVocabNotify,
+    onClipboardQuickMine,
     onOpenShortcuts,
     onQuickAddWord,
   ]);

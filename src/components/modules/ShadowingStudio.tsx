@@ -18,11 +18,19 @@ import {
 } from '../../core/phonetics/speechIO';
 import { playErrorSound, playSuccessSound } from '../../core/phonetics/soundEffects';
 import { VocalTractSVG } from '../common/VocalTractSVG';
+import { FreeSpeechAnalyzer } from './FreeSpeechAnalyzer';
 import { IconMic, IconPlay, IconRepeat, IconVolume } from '../icons/Icons';
 
 interface ShadowingStudioProps {
   phonemeMastery?: Record<string, number>;
   onRecordScore: (score: number, weakSymbols: string[]) => void;
+  onSaveWordToFsrs?: (word: string, contextSentence: string) => void;
+  onRecordSpeakingMetrics?: (metrics: {
+    wpm: number;
+    fillerRate: number;
+    overallBand: number;
+    score100: number;
+  }) => void;
   onShowToast: (msg: string) => void;
 }
 
@@ -31,9 +39,11 @@ const SPEED_LADDER = [0.75, 0.9, 1.0, 1.15] as const;
 export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
   phonemeMastery,
   onRecordScore,
+  onSaveWordToFsrs,
+  onRecordSpeakingMetrics,
   onShowToast,
 }) => {
-  const [studioTab, setStudioTab] = useState<'shadowing' | 'minimal'>('shadowing');
+  const [studioTab, setStudioTab] = useState<'shadowing' | 'minimal' | 'analyzer'>('shadowing');
   const [trackIdx, setTrackIdx] = useState(0);
   const [customText, setCustomText] = useState(SHADOWING_TRACKS[0].text);
   const [rate, setRate] = useState(1.0);
@@ -368,7 +378,7 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-        <div className="seg">
+        <div className="seg seg-wrap">
           <button type="button" className={studioTab === 'shadowing' ? 'on' : ''} onClick={() => setStudioTab('shadowing')}>
             Shadowing &amp; Voice Mirror ({SHADOWING_TRACKS.length} bài)
           </button>
@@ -381,6 +391,13 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
             }}
           >
             Minimal Pairs &amp; Ending Sounds ({MINIMAL_PAIRS_DATA.length} cặp)
+          </button>
+          <button
+            type="button"
+            className={studioTab === 'analyzer' ? 'on' : ''}
+            onClick={() => setStudioTab('analyzer')}
+          >
+            Speech Analyzer (Nói Tự Do)
           </button>
         </div>
 
@@ -674,6 +691,20 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
                   <b>Sửa khẩu hình Âm vị yếu</b>
                 </div>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {result.droppedEndings && result.droppedEndings.length > 0 && (
+                    <div
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 10,
+                        border: '1px solid var(--rose)',
+                        background: 'var(--rose-s)',
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <b style={{ color: 'var(--rose)' }}>Phát hiện nuốt âm cuối:</b>{' '}
+                      {result.droppedEndings.map((d) => `${d.spoken} → ${d.target} (${d.missingEnding})`).join(', ')}
+                    </div>
+                  )}
                   {result.weakPhonemes.length > 0 ? (
                     result.weakPhonemes.map((wp) => (
                       <button
@@ -704,6 +735,12 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
             </div>
           </div>
         </>
+      ) : studioTab === 'analyzer' ? (
+        <FreeSpeechAnalyzer
+          onSaveWordToFsrs={onSaveWordToFsrs}
+          onRecordSpeakingMetrics={onRecordSpeakingMetrics}
+          onShowToast={onShowToast}
+        />
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div className="filters" style={{ marginBottom: 0 }}>
