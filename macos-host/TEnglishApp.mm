@@ -9,6 +9,7 @@
 #import <sys/socket.h>
 #import <sys/stat.h>
 #import <unistd.h>
+#include <atomic>
 
 static BOOL IsAllowedNativeURL(NSURL *url) {
     NSString *scheme = url.scheme.lowercaseString;
@@ -323,16 +324,19 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 @property (nonatomic, strong) SFSpeechRecognitionTask *speechTask;
 @property (nonatomic, weak) WKWebView *speechSourceWebView;
 @property (nonatomic, copy) NSString *activeSpeechSessionId;
+@property (nonatomic, copy) NSString *pendingSpeechSessionId;
 @property (nonatomic, assign) BOOL speechActive;
-@property (nonatomic, assign) NSInteger speechTotalBuffers;
-@property (nonatomic, assign) NSInteger speechSilentBuffers;
-@property (nonatomic, assign) NSTimeInterval lastRmsEmitTime;
 @property (nonatomic, assign) BOOL lightMode;
 @property (nonatomic, copy) NSString *glassMode;
 @property (nonatomic, assign) BOOL userReduceTransparency;
 @end
 
-@implementation TEnglishAppDelegate
+@implementation TEnglishAppDelegate {
+    std::atomic<uint64_t> _speechGen;
+    std::atomic<int64_t> _speechTotalBuffers;
+    std::atomic<int64_t> _speechSilentBuffers;
+    std::atomic<double> _lastRmsEmitTime;
+}
 
 // Monochrome template logo matching the stylized "T" + 3-bar "E" emblem for macOS Menu Bar
 - (NSImage *)createTemplateSquircleLogo {
@@ -960,10 +964,12 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 
 // Native macOS On-Device Speech Recognition (SFSpeechRecognizer + AVAudioEngine RMS/Pause Telemetry)
 - (void)teardownNativeSpeechCaptureEmitEnded:(BOOL)emitEnded {
+    _speechGen.fetch_add(1, std::memory_order_acq_rel);
     NSString *sessionId = self.activeSpeechSessionId;
     WKWebView *targetView = self.speechSourceWebView ?: self.webView;
     BOOL wasActive = self.speechActive;
     self.speechActive = NO;
+    self.pendingSpeechSessionId = nil;
 
     if (self.audioEngine) {
         @try {
@@ -997,9 +1003,9 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     self.speechSourceWebView = nil;
 
     if (emitEnded && wasActive && sessionId.length > 0) {
-        double pauseRatio = self.speechTotalBuffers > 0
-            ? (double)self.speechSilentBuffers / (double)self.speechTotalBuffers
-            : 0.0;
+        int64_t totalBuf = _speechTotalBuffers.load(std::memory_order_relaxed);
+        int64_t silentBuf = _speechSilentBuffers.load(std::memory_order_relaxed);
+        double pauseRatio = totalBuf > 0 ? (double)silentBuf / (double)totalBuf : 0.0;
         [self dispatchEventName:@"tenglish-native-speech"
                         payload:@{@"sessionId": sessionId, @"type": @"ended", @"pauseRatio": @(pauseRatio)}
                       toWebView:targetView];
@@ -1047,19 +1053,22 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     self.speechRequest = request;
     self.speechSourceWebView = sourceWebView;
     self.activeSpeechSessionId = sessionId;
+    self.pendingSpeechSessionId = sessionId;
     self.speechActive = YES;
-    self.speechTotalBuffers = 0;
-    self.speechSilentBuffers = 0;
-    self.lastRmsEmitTime = 0;
+    _speechTotalBuffers.store(0, std::memory_order_relaxed);
+    _speechSilentBuffers.store(0, std::memory_order_relaxed);
+    _lastRmsEmitTime.store(0.0, std::memory_order_relaxed);
+    uint64_t activeGen = _speechGen.fetch_add(1, std::memory_order_acq_rel) + 1;
 
     __weak TEnglishAppDelegate *weakSelf = self;
+    NSString *capturedSessionId = [sessionId copy];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     [inputNode installTapOnBus:0 bufferSize:1024 format:format block:^(AVAudioPCMBuffer * _Nonnull buffer, AVAudioTime * _Nonnull when) {
 #pragma clang diagnostic pop
         (void)when;
         TEnglishAppDelegate *strongSelf = weakSelf;
-        if (!strongSelf || !strongSelf.speechActive || ![strongSelf.activeSpeechSessionId isEqualToString:sessionId]) return;
+        if (!strongSelf || strongSelf->_speechGen.load(std::memory_order_acquire) != activeGen) return;
         [request appendAudioPCMBuffer:buffer];
 
         float rms = 0.0f;
@@ -1072,22 +1081,27 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
             }
             rms = (float)sqrt(sumSq / (double)buffer.frameLength);
         }
-        strongSelf.speechTotalBuffers += 1;
-        if (rms < 0.015f) strongSelf.speechSilentBuffers += 1;
-        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-        if (now - strongSelf.lastRmsEmitTime >= 0.1) {
-            strongSelf.lastRmsEmitTime = now;
-            double pauseRatio = strongSelf.speechTotalBuffers > 0
-                ? (double)strongSelf.speechSilentBuffers / (double)strongSelf.speechTotalBuffers
-                : 0.0;
-            [strongSelf dispatchEventName:@"tenglish-native-speech"
-                                  payload:@{
-                                      @"sessionId": sessionId,
-                                      @"type": @"rms",
-                                      @"rmsLevel": @(MIN(1.0, rms * 6.0)),
-                                      @"pauseRatio": @(pauseRatio)
-                                  }
-                                toWebView:sourceWebView];
+        int64_t totalBuf = strongSelf->_speechTotalBuffers.fetch_add(1, std::memory_order_relaxed) + 1;
+        int64_t silentBuf = rms < 0.015f
+            ? (strongSelf->_speechSilentBuffers.fetch_add(1, std::memory_order_relaxed) + 1)
+            : strongSelf->_speechSilentBuffers.load(std::memory_order_relaxed);
+        NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+        double prevEmit = strongSelf->_lastRmsEmitTime.load(std::memory_order_relaxed);
+        if (now - prevEmit >= 0.1 && strongSelf->_lastRmsEmitTime.compare_exchange_weak(prevEmit, now, std::memory_order_relaxed)) {
+            double pauseRatio = totalBuf > 0 ? (double)silentBuf / (double)totalBuf : 0.0;
+            double level = MIN(1.0, (double)rms * 6.0);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                TEnglishAppDelegate *mainSelf = weakSelf;
+                if (!mainSelf || mainSelf->_speechGen.load(std::memory_order_acquire) != activeGen) return;
+                [mainSelf dispatchEventName:@"tenglish-native-speech"
+                                    payload:@{
+                                        @"sessionId": capturedSessionId,
+                                        @"type": @"rms",
+                                        @"rmsLevel": @(level),
+                                        @"pauseRatio": @(pauseRatio)
+                                    }
+                                  toWebView:sourceWebView];
+            });
         }
     }];
 
@@ -1107,15 +1121,15 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     self.speechTask = [recognizer recognitionTaskWithRequest:request resultHandler:^(SFSpeechRecognitionResult * _Nullable result, NSError * _Nullable error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             TEnglishAppDelegate *strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf.speechActive || ![strongSelf.activeSpeechSessionId isEqualToString:sessionId]) return;
-            double pauseRatio = strongSelf.speechTotalBuffers > 0
-                ? (double)strongSelf.speechSilentBuffers / (double)strongSelf.speechTotalBuffers
-                : 0.0;
+            if (!strongSelf || strongSelf->_speechGen.load(std::memory_order_acquire) != activeGen || !strongSelf.speechActive) return;
+            int64_t totalBuf = strongSelf->_speechTotalBuffers.load(std::memory_order_relaxed);
+            int64_t silentBuf = strongSelf->_speechSilentBuffers.load(std::memory_order_relaxed);
+            double pauseRatio = totalBuf > 0 ? (double)silentBuf / (double)totalBuf : 0.0;
             if (result) {
                 NSString *txt = result.bestTranscription.formattedString ?: @"";
                 [strongSelf dispatchEventName:@"tenglish-native-speech"
                                       payload:@{
-                                          @"sessionId": sessionId,
+                                          @"sessionId": capturedSessionId,
                                           @"type": result.isFinal ? @"final" : @"interim",
                                           @"text": txt,
                                           @"pauseRatio": @(pauseRatio)
@@ -1127,7 +1141,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
             } else if (error) {
                 [strongSelf dispatchEventName:@"tenglish-native-speech"
                                       payload:@{
-                                          @"sessionId": sessionId,
+                                          @"sessionId": capturedSessionId,
                                           @"type": @"error",
                                           @"error": error.localizedDescription ?: @"speech_recognition_error"
                                       }
@@ -1141,31 +1155,39 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 - (void)handleStartNativeSpeechCapture:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
     NSString *sessionId = [dict[@"sessionId"] isKindOfClass:[NSString class]] ? dict[@"sessionId"] : [[NSUUID UUID] UUIDString];
     NSString *localeId = [dict[@"locale"] isKindOfClass:[NSString class]] ? dict[@"locale"] : @"en-US";
+    [self teardownNativeSpeechCaptureEmitEnded:NO];
+    self.pendingSpeechSessionId = sessionId;
     __weak TEnglishAppDelegate *weakSelf = self;
     [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus status) {
         if (status != SFSpeechRecognizerAuthorizationStatusAuthorized) {
             dispatch_async(dispatch_get_main_queue(), ^{
-                [weakSelf dispatchEventName:@"tenglish-native-speech"
-                                    payload:@{@"sessionId": sessionId, @"type": @"error", @"error": @"speech_permission_denied"}
-                                  toWebView:sourceWebView];
-                [weakSelf dispatchEventName:@"tenglish-native-speech"
-                                    payload:@{@"sessionId": sessionId, @"type": @"ended"}
-                                  toWebView:sourceWebView];
+                TEnglishAppDelegate *strongSelf = weakSelf;
+                if (!strongSelf || ![strongSelf.pendingSpeechSessionId isEqualToString:sessionId]) return;
+                strongSelf.pendingSpeechSessionId = nil;
+                [strongSelf dispatchEventName:@"tenglish-native-speech"
+                                      payload:@{@"sessionId": sessionId, @"type": @"error", @"error": @"speech_permission_denied"}
+                                    toWebView:sourceWebView];
+                [strongSelf dispatchEventName:@"tenglish-native-speech"
+                                      payload:@{@"sessionId": sessionId, @"type": @"ended"}
+                                    toWebView:sourceWebView];
             });
             return;
         }
         [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                TEnglishAppDelegate *strongSelf = weakSelf;
+                if (!strongSelf || ![strongSelf.pendingSpeechSessionId isEqualToString:sessionId]) return;
                 if (!granted) {
-                    [weakSelf dispatchEventName:@"tenglish-native-speech"
-                                        payload:@{@"sessionId": sessionId, @"type": @"error", @"error": @"microphone_permission_denied"}
-                                      toWebView:sourceWebView];
-                    [weakSelf dispatchEventName:@"tenglish-native-speech"
-                                        payload:@{@"sessionId": sessionId, @"type": @"ended"}
-                                      toWebView:sourceWebView];
+                    strongSelf.pendingSpeechSessionId = nil;
+                    [strongSelf dispatchEventName:@"tenglish-native-speech"
+                                          payload:@{@"sessionId": sessionId, @"type": @"error", @"error": @"microphone_permission_denied"}
+                                        toWebView:sourceWebView];
+                    [strongSelf dispatchEventName:@"tenglish-native-speech"
+                                          payload:@{@"sessionId": sessionId, @"type": @"ended"}
+                                        toWebView:sourceWebView];
                     return;
                 }
-                [weakSelf beginNativeSpeechSessionWithId:sessionId locale:localeId fromWebView:sourceWebView];
+                [strongSelf beginNativeSpeechSessionWithId:sessionId locale:localeId fromWebView:sourceWebView];
             });
         }];
     }];
@@ -1173,6 +1195,9 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 
 - (void)handleStopNativeSpeechCapture:(NSDictionary *)dict {
     NSString *sessionId = [dict[@"sessionId"] isKindOfClass:[NSString class]] ? dict[@"sessionId"] : nil;
+    if (sessionId.length > 0 && self.pendingSpeechSessionId.length > 0 && [sessionId isEqualToString:self.pendingSpeechSessionId]) {
+        self.pendingSpeechSessionId = nil;
+    }
     if (sessionId.length > 0 && self.activeSpeechSessionId.length > 0 && ![sessionId isEqualToString:self.activeSpeechSessionId]) {
         return;
     }

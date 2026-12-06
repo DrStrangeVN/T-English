@@ -70,6 +70,11 @@ interface FSRSDeckViewProps {
     deck: string;
     translationVi?: string;
     sourceTitle?: string;
+    pos?: string;
+    meaningEn?: string;
+    collocations?: string[];
+    mnemonic?: string;
+    cefr?: FsrsCard['cefr'];
   }) => void;
   onAddCardsBatch?: (
     inputs: Array<{
@@ -80,6 +85,11 @@ interface FSRSDeckViewProps {
       deck: string;
       translationVi?: string;
       sourceTitle?: string;
+      pos?: string;
+      meaningEn?: string;
+      collocations?: string[];
+      mnemonic?: string;
+      cefr?: FsrsCard['cefr'];
     }>
   ) => void;
   onBatchDelete: (ids: string[]) => void;
@@ -189,7 +199,8 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
   }, [mode, currentCard?.id, currentCard?.meaningVi, nextDueCard?.id, nextDueCard?.meaningVi]);
 
   const quizPool = useMemo(() => {
-    const base = dueQueue.length >= 6 ? dueQueue : cards;
+    const eligible = cards.filter((c) => isCardQueueEligible(c));
+    const base = dueQueue.length >= 6 ? dueQueue : eligible;
     return base.slice(0, 10);
   }, [dueQueue, cards]);
 

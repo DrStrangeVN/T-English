@@ -454,17 +454,25 @@ describe('T-English v5.0 UI Flows: P0 Fixes, Prosody Lab, Drills, Rescue, LingQ 
     fireEvent.click(screen.getByRole('button', { name: /^Bury$/i }));
     expect(onBury).toHaveBeenCalledWith(leechCard.id, true);
 
-    // Import Anki CSV via hidden file input
+    // Import 10-column T-English Anki CSV and verify full metadata (CEFR, POS, mnemonic, collocations) is preserved
     const csvInput = screen.getByLabelText(/Chọn file Anki CSV hoặc TSV để nhập/i) as HTMLInputElement;
     const csvFile = {
       name: 'anki-export.csv',
-      text: async () => 'Word,Meaning_VI\nephemTest,tạm thời\ncandidTest,thẳng thắn',
+      text: async () =>
+        'Word,IPA,POS,Meaning_VI,Meaning_EN,Cloze,Collocations,Mnemonic,Deck,CEFR\nephemTest,/ɪˈfem.ər.əl/,adj,tạm thời,short-lived,Trends are {{ephemTest}}.,ephemeral beauty;ephemeral fame,Nhớ E-fem,C1 Academic,C1\ncandidTest,/ˈkæn.dɪd/,adj,thẳng thắn,frank,Give {{candidTest}} feedback.,candid talk,Nhớ can-did,Business,C2',
     } as unknown as File;
     await act(async () => {
       fireEvent.change(csvInput, { target: { files: [csvFile] } });
     });
     expect(onAddCardsBatch).toHaveBeenCalledTimes(1);
     expect(onAddCardsBatch.mock.calls[0][0]).toHaveLength(2);
+    expect(onAddCardsBatch.mock.calls[0][0][0]).toMatchObject({
+      word: 'ephemTest',
+      pos: 'adj',
+      cefr: 'C1',
+      meaningEn: 'short-lived',
+      mnemonic: 'Nhớ E-fem',
+    });
 
     // Switch to Match Board & enable 5-Min Sprint
     fireEvent.click(screen.getByRole('button', { name: /Ghép cặp tốc độ/i }));
@@ -472,7 +480,7 @@ describe('T-English v5.0 UI Flows: P0 Fixes, Prosody Lab, Drills, Rescue, LingQ 
     expect(screen.getByText(/5-Minute Countdown Sprint/i)).toBeTruthy();
   });
 
-  it('resolves Memory Ledger mistakes in Curriculum Smart Review and mines from MenuBarPopover Lexicon/Clipboard', () => {
+  it('resolves Memory Ledger mistakes in Curriculum Smart Review and enforces MenuBarPopover eligibility & real clipboard feedback', async () => {
     const onResolve = vi.fn();
     render(
       <CurriculumView
@@ -501,13 +509,14 @@ describe('T-English v5.0 UI Flows: P0 Fixes, Prosody Lab, Drills, Rescue, LingQ 
     fireEvent.click(screen.getByRole('button', { name: /Kiểm tra & Đánh dấu Đã sửa/i }));
     expect(onResolve).toHaveBeenCalledWith('err-1');
 
-    // MenuBarPopover CORE_LEXICON search + 1-click + FSRS + Clipboard Quick-Mine
+    // MenuBarPopover must NOT show suspended cards when all cards are suspended, and must surface real clipboard error feedback
     const state = createDefaultState();
+    const allSuspended = state.cards.slice(0, 2).map((c) => ({ ...c, suspended: true }));
     const onQuickAdd = vi.fn();
-    const onClipboardMine = vi.fn();
+    const onClipboardMine = vi.fn(async () => ({ ok: false, message: 'Clipboard đang trống.' }));
     render(
       <MenuBarPopover
-        cards={state.cards}
+        cards={allSuspended}
         streakDays={5}
         dailyMinutesDone={12}
         dailyGoalMinutes={25}
@@ -517,8 +526,14 @@ describe('T-English v5.0 UI Flows: P0 Fixes, Prosody Lab, Drills, Rescue, LingQ 
       />
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /Clipboard/i }));
+    expect(screen.getByText(/Không có thẻ khả dụng trong hàng đợi/i)).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Clipboard/i }));
+    });
     expect(onClipboardMine).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Clipboard đang trống.')).toBeTruthy();
+    expect(screen.queryByText(/Đã đào từ từ Clipboard vào FSRS!/i)).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: /Tra từ nhanh/i }));
     fireEvent.change(screen.getByLabelText(/Tra từ tiếng Anh hoặc nghĩa tiếng Việt/i), {

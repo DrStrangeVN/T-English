@@ -769,6 +769,11 @@ int main() {
     check([d.events.lastObject[@"payload"][@"outcome"] isEqualToString:@"quiz-wrong"], "Quiz wrong outcome mismatch");
     check([d.events.lastObject[@"payload"][@"rating"] integerValue] == 1, "Quiz wrong rating != 1");
 
+    // 7. Native speech pending-session cancellation guard (stop before permission finishes)
+    d.pendingSpeechSessionId = @"sess-early-stop";
+    [d handleStopNativeSpeechCapture:@{@"sessionId": @"sess-early-stop"}];
+    check(d.pendingSpeechSessionId == nil, "pendingSpeechSessionId was not cleared on early stop");
+
     puts("v5 native host harness passed");
   }
   return 0;
@@ -810,4 +815,27 @@ int main() {
     },
     45_000
   );
+
+  it('handles hostile MCP CSV multiline quoted cells, 3-column named headers, and zero-word transcripts safely', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'teng-v5-hostile-'));
+    try {
+      const multilineCsv =
+        'word,meaning_vi,cloze\n"ubiquitous","có mặt\nkhắp nơi","Smartphones are ubiquitous today."';
+      const batch = executeTool('batch_add_flashcards', { csvText: multilineCsv }, { dataDir: dir });
+      expect(batch.addedCount).toBe(1);
+      expect(batch.cards[0].word).toBe('ubiquitous');
+      expect(batch.cards[0].ipa).not.toContain('có mặt');
+
+      const punctOnly = executeTool(
+        'analyze_speaking_transcript',
+        { transcript: '!!! ... ???' },
+        { dataDir: dir }
+      );
+      expect(punctOnly.wordCount).toBe(0);
+      expect(punctOnly.pauseRatioPct).toBe(100);
+      expect(punctOnly.ieltsSpeaking.overall).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

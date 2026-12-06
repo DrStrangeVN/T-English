@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import type { FsrsCard, FsrsRating } from '../../../core/fsrs/fsrsEngine';
+import { isCardQueueEligible, type FsrsCard, type FsrsRating } from '../../../core/fsrs/fsrsEngine';
 import { speakEnglish } from '../../../core/phonetics/speechIO';
 import { playErrorSound, playSuccessSound } from '../../../core/phonetics/soundEffects';
 import { IconCheck, IconClock } from '../../icons/Icons';
@@ -72,9 +72,10 @@ export const FSRSMatchBoard: React.FC<FSRSMatchBoardProps> = ({
       const resolved = matchBoardIds.map((id) => byId.get(id)).filter((c): c is FsrsCard => Boolean(c));
       if (resolved.length > 0) return resolved;
     }
-    if (cards.length === 0) return [];
-    const offset = (matchRound * 6) % cards.length;
-    const rotated = [...cards.slice(offset), ...cards.slice(0, offset)];
+    const eligible = cards.filter((c) => isCardQueueEligible(c));
+    if (eligible.length === 0) return [];
+    const offset = (matchRound * 6) % eligible.length;
+    const rotated = [...eligible.slice(offset), ...eligible.slice(0, offset)];
     return rotated.slice(0, Math.min(6, rotated.length));
   }, [cards, matchBoardIds, matchRound]);
 
@@ -99,9 +100,11 @@ export const FSRSMatchBoard: React.FC<FSRSMatchBoardProps> = ({
     [matchBoardCards, matchedIds]
   );
 
+  const sprintExpired = sprint5Min && sprintRemaining <= 0;
+
   useEffect(() => {
     if (matchBoardCards.length > 0 && activeMatchedCount >= matchBoardCards.length) return;
-    if (sprint5Min && sprintRemaining <= 0) return;
+    if (sprintExpired) return;
     const id = window.setInterval(() => {
       setMatchSeconds((s) => s + 1);
       if (sprint5Min) {
@@ -109,7 +112,7 @@ export const FSRSMatchBoard: React.FC<FSRSMatchBoardProps> = ({
       }
     }, 1000);
     return () => window.clearInterval(id);
-  }, [activeMatchedCount, matchBoardCards.length, sprint5Min, sprintRemaining]);
+  }, [activeMatchedCount, matchBoardCards.length, sprint5Min, sprintExpired]);
 
   if (matchBoardCards.length === 0) {
     return (

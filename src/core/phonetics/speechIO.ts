@@ -852,8 +852,13 @@ function pickBestSystemVoice(
 }
 
 let activeWordBoundaryTimer: number | null = null;
+let activeWordBoundaryDelayTimer: number | null = null;
 
 function clearWordBoundaryTimer(): void {
+  if (activeWordBoundaryDelayTimer !== null && typeof globalThis.clearTimeout === 'function') {
+    globalThis.clearTimeout(activeWordBoundaryDelayTimer);
+    activeWordBoundaryDelayTimer = null;
+  }
   if (activeWordBoundaryTimer !== null && typeof globalThis.clearInterval === 'function') {
     globalThis.clearInterval(activeWordBoundaryTimer);
     activeWordBoundaryTimer = null;
@@ -921,9 +926,11 @@ function speakWithSystemSpeech(
     const preferred = pickBestSystemVoice(voices, targetLang);
     if (preferred) utter.voice = preferred;
 
+    const mySeq = speechRequestSeq;
     let nativeBoundaryFired = false;
     if (onWordBoundary) {
       utter.onboundary = (ev) => {
+        if (mySeq !== speechRequestSeq) return;
         if (ev.name === 'word' || ev.name === undefined) {
           nativeBoundaryFired = true;
           clearWordBoundaryTimer();
@@ -933,20 +940,25 @@ function speakWithSystemSpeech(
         }
       };
       // Proportional fallback for WebKit/environments where onboundary never fires
-      globalThis.setTimeout(() => {
-        if (!nativeBoundaryFired && runtimeState.status === 'playing' && runtimeState.text === text) {
-          startProportionalWordBoundary(text, effectiveRate, onWordBoundary);
-        }
-      }, 280);
+      activeWordBoundaryDelayTimer = Number(
+        globalThis.setTimeout(() => {
+          activeWordBoundaryDelayTimer = null;
+          if (mySeq === speechRequestSeq && !nativeBoundaryFired && runtimeState.status === 'playing') {
+            startProportionalWordBoundary(text, effectiveRate, onWordBoundary);
+          }
+        }, 280)
+      );
     }
 
     emitSpeechState({ status: 'playing', text, lang: targetLang, engineUsed: 'system' });
     utter.onend = () => {
+      if (mySeq !== speechRequestSeq) return;
       clearWordBoundaryTimer();
       emitSpeechState({ status: 'idle' });
       onEnd?.();
     };
     utter.onerror = () => {
+      if (mySeq !== speechRequestSeq) return;
       clearWordBoundaryTimer();
       emitSpeechState({ status: 'idle' });
       onEnd?.();

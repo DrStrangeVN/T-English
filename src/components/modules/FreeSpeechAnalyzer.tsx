@@ -16,7 +16,7 @@ interface FreeSpeechPrompt {
   category: 'IELTS Part 2' | 'Tech Leadership' | 'Business Pitch';
   title: string;
   promptEn: string;
-  suggestedSec: 30 | 60 | 120;
+  suggestedSec: 30 | 60 | 90 | 120;
   targetPhrases: string[];
 }
 
@@ -36,7 +36,7 @@ const FREE_SPEECH_PROMPTS: FreeSpeechPrompt[] = [
     title: 'Explain a challenging architectural tradeoff',
     promptEn:
       'Walk a principal engineer through a latency bottleneck you diagnosed recently. Explain the root cause, what safeguards you put in place, and how you measured the improvement.',
-    suggestedSec: 90 as 60,
+    suggestedSec: 90,
     targetPhrases: ['latency bottleneck', 'tradeoff', 'mitigate risk', 'from an architectural standpoint'],
   },
   {
@@ -78,7 +78,7 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
   onShowToast,
 }) => {
   const [promptIdx, setPromptIdx] = useState(0);
-  const [targetSec, setTargetSec] = useState<30 | 60 | 120>(60);
+  const [targetSec, setTargetSec] = useState<30 | 60 | 90 | 120>(60);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [isRecording, setIsRecording] = useState(false);
   const [transcript, setTranscript] = useState('');
@@ -181,17 +181,24 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
     const session = startSpeechCapture({
       locale: 'en-US',
       onInterim: (txt) => {
-        if (mountedRef.current) setTranscript(txt);
+        if (!mountedRef.current) return;
+        transcriptRef.current = txt;
+        setTranscript(txt);
       },
       onRms: (rms, pause) => {
         if (!mountedRef.current) return;
         setRmsLevel(rms);
+        pauseRatioRef.current = pause;
         setLivePauseRatio(pause);
       },
       onFinal: (txt, meta) => {
         if (!mountedRef.current) return;
+        transcriptRef.current = txt;
         setTranscript(txt);
-        if (meta?.pauseRatio !== undefined) setLivePauseRatio(meta.pauseRatio);
+        if (meta?.pauseRatio !== undefined) {
+          pauseRatioRef.current = meta.pauseRatio;
+          setLivePauseRatio(meta.pauseRatio);
+        }
       },
       onError: (err) => {
         if (mountedRef.current) {
@@ -199,6 +206,11 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
         }
       },
       onEnd: () => {
+        if (timerRef.current) {
+          window.clearInterval(timerRef.current);
+          timerRef.current = null;
+        }
+        sessionRef.current = null;
         if (mountedRef.current) {
           setIsRecording(false);
           setRmsLevel(0);
@@ -251,7 +263,7 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
               className={`fp ${idx === promptIdx ? 'on' : ''}`}
               onClick={() => {
                 setPromptIdx(idx);
-                setTargetSec(p.suggestedSec === 30 || p.suggestedSec === 120 ? p.suggestedSec : 60);
+                setTargetSec(p.suggestedSec);
                 setReport(null);
               }}
             >
@@ -260,7 +272,7 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
           ))}
         </div>
         <div className="seg">
-          {([30, 60, 120] as const).map((sec) => (
+          {([30, 60, 90, 120] as const).map((sec) => (
             <button
               key={sec}
               type="button"
@@ -413,7 +425,7 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
                     Overall {report.ieltsBreakdown.overall.toFixed(1)}
                   </span>
                 </div>
-                <div className="u-box" style={{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))' }}>
+                <div className="u-box" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))' }}>
                   <div className="u-col">
                     <div style={{ fontSize: 10.5, color: 'var(--muted)' }}>Fluency</div>
                     <div className="kpi-val mono" style={{ fontSize: 18 }}>

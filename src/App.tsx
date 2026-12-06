@@ -248,20 +248,29 @@ interface LastRatingUndoSnapshot {
 }
 
 function buildStructuralMcpDigest(s: TEnglishState): string {
+  const famEntries = Object.entries(s.stats.wordFamiliarity);
+  const famSum = famEntries.reduce((acc, [, lv]) => acc + lv, 0);
   return JSON.stringify({
     cards: s.cards.length,
-    reps: s.cards.reduce((a, c) => a + c.reps + (c.suspended ? 1000 : 0) + (c.buriedUntil ? 1 : 0), 0),
+    cardSig: s.cards
+      .map((c) => `${c.id}:${c.word}:${c.deck}:${c.reps}:${c.suspended ? 1 : 0}:${c.buriedUntil ?? 0}`)
+      .join('|'),
     xp: s.stats.xpTotal,
     mins: s.stats.dailyMinutesDone,
     streak: s.stats.streakDays,
     cefr: s.stats.cefrLevel,
-    known: Object.keys(s.stats.wordFamiliarity).length,
+    known: famEntries.length,
+    famSum,
+    dict: s.stats.dictationScores?.length ?? 0,
+    wbh: s.stats.writingBandHistory?.length ?? 0,
+    smh: s.stats.speakingMetricsHistory?.length ?? 0,
     ledger: s.memoryLedger.map((m) => `${m.id}:${m.resolved}`).join(','),
     articles: s.customArticles.length,
     reviews: s.reviewHistory.length,
     wh: Object.keys(s.writingHistory).reduce((a, k) => a + (s.writingHistory[k]?.length ?? 0), 0),
     notifs: s.notificationHistory.length,
     ret: s.settings.desiredRetention,
+    goal: s.settings.dailyGoalMinutes,
   });
 }
 
@@ -516,11 +525,20 @@ export const App: React.FC = () => {
     const snap = lastRatedSnapshot;
     setState((prev) => {
       const nextLog = { ...prev.stats.dailyActivityLog };
-      if (snap.prevDailyActivityCount <= 0) {
+      const currentDayCount = nextLog[snap.dateKey] ?? 0;
+      const decremented = Math.max(0, currentDayCount - 1);
+      if (decremented <= 0) {
         delete nextLog[snap.dateKey];
       } else {
-        nextLog[snap.dateKey] = snap.prevDailyActivityCount;
+        nextLog[snap.dateKey] = decremented;
       }
+      const noOtherTodayActivity = currentDayCount <= snap.prevDailyActivityCount + 1;
+      const nextStreak = noOtherTodayActivity
+        ? snap.prevStreakDays
+        : computeRealStreakDays(nextLog);
+      const nextLastActiveDate = noOtherTodayActivity
+        ? snap.prevLastActiveDate
+        : prev.stats.lastActiveDate;
       const nextNotifHistory =
         snap.prevNotificationId && snap.prevNotificationOutcome
           ? prev.notificationHistory.map((item) =>
@@ -539,8 +557,8 @@ export const App: React.FC = () => {
           dailyMinutesDone: Math.max(0, prev.stats.dailyMinutesDone - snap.minutesDelta),
           immersionMinutes: Math.max(0, prev.stats.immersionMinutes - snap.minutesDelta),
           dailyActivityLog: nextLog,
-          streakDays: snap.prevStreakDays,
-          lastActiveDate: snap.prevLastActiveDate,
+          streakDays: nextStreak,
+          lastActiveDate: nextLastActiveDate,
         },
         reviewHistory: prev.reviewHistory.filter((r) => r.id !== snap.reviewLogId),
         notificationHistory: nextNotifHistory,
@@ -812,16 +830,22 @@ export const App: React.FC = () => {
         const targetId = payload.cardId;
         const action = String(payload.action ?? '');
         const buriedUntil = typeof payload.buriedUntil === 'number' ? payload.buriedUntil : undefined;
-        setState((prev) => ({
-          ...prev,
-          cards: prev.cards.map((c) => {
+        const applyCardStatus = (cardsList: FsrsCard[]): FsrsCard[] =>
+          cardsList.map((c) => {
             if (c.id !== targetId) return c;
             if (action === 'suspend') return { ...c, suspended: true };
             if (action === 'unsuspend') return { ...c, suspended: false };
             if (action === 'bury') return { ...c, buriedUntil: buriedUntil ?? Date.now() + 86_400_000 };
             if (action === 'unbury') return { ...c, buriedUntil: undefined };
             return c;
-          }),
+          });
+        stateRef.current = {
+          ...stateRef.current,
+          cards: applyCardStatus(stateRef.current.cards),
+        };
+        setState((prev) => ({
+          ...prev,
+          cards: applyCardStatus(prev.cards),
         }));
         showToast(`MCP đã cập nhật trạng thái thẻ (${action})`);
       }
@@ -911,26 +935,35 @@ export const App: React.FC = () => {
     deck: string;
     translationVi?: string;
     sourceTitle?: string;
+    pos?: string;
+    meaningEn?: string;
+    collocations?: string[];
+    mnemonic?: string;
+    cefr?: FsrsCard['cefr'];
   }): FsrsCard => {
     const cleanWord = input.word.trim();
     const ipaFormatted = input.ipa.trim() || `/${wordToIpa(cleanWord)}/`;
     const cloze = ensureClozeSentence(cleanWord, input.clozeSentence);
+    const cefr = input.cefr && ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'].includes(input.cefr) ? input.cefr : 'B2';
     return {
       id: nextUniqueCardId('card'),
       word: cleanWord,
       ipa: ipaFormatted,
-      pos: 'vocab',
+      pos: input.pos?.trim() || 'vocab',
       meaningVi: input.meaningVi.trim(),
-      meaningEn: 'Captured from active immersion study',
+      meaningEn: input.meaningEn?.trim() || 'Captured from active immersion study',
       clozeSentence: cloze,
       clozeAnswer: cleanWord,
       translationVi: input.translationVi ?? input.meaningVi.trim(),
       wordFamily: [cleanWord],
-      collocations: [`${cleanWord} in context`],
+      collocations:
+        Array.isArray(input.collocations) && input.collocations.length > 0
+          ? input.collocations
+          : [`${cleanWord} in context`],
       nuance: 'Thẻ được trích xuất trực tiếp từ quá trình luyện tập thực tế.',
-      mnemonic: `Gắn với ngữ cảnh: ${cloze.replace(/\{\{|\}\}/g, '')}`,
+      mnemonic: input.mnemonic?.trim() || `Gắn với ngữ cảnh: ${cloze.replace(/\{\{|\}\}/g, '')}`,
       deck: input.deck.trim() || 'Custom Mined Deck',
-      cefr: 'B2',
+      cefr,
       sourceTitle: input.sourceTitle,
       youglishContexts: [
         {
@@ -972,15 +1005,20 @@ export const App: React.FC = () => {
     deck: string;
     translationVi?: string;
     sourceTitle?: string;
-  }) => {
+    pos?: string;
+    meaningEn?: string;
+    collocations?: string[];
+    mnemonic?: string;
+    cefr?: FsrsCard['cefr'];
+  }): boolean => {
     const cleanWord = input.word.trim();
-    if (!cleanWord) return;
+    if (!cleanWord) return false;
     const exists = stateRef.current.cards.some(
       (c) => c.word.toLowerCase() === cleanWord.toLowerCase()
     );
     if (exists) {
       showToast(`Từ "${cleanWord}" đã có sẵn trong FSRS Deck`);
-      return;
+      return false;
     }
 
     const newCard = buildCardFromInput(input);
@@ -990,6 +1028,7 @@ export const App: React.FC = () => {
       return { ...prev, cards: [newCard, ...prev.cards] };
     });
     showToast(`Đã thêm "${cleanWord}" vào FSRS Deck`);
+    return true;
   };
 
   const handleAddCardsBatch = (
@@ -1001,6 +1040,11 @@ export const App: React.FC = () => {
       deck: string;
       translationVi?: string;
       sourceTitle?: string;
+      pos?: string;
+      meaningEn?: string;
+      collocations?: string[];
+      mnemonic?: string;
+      cefr?: FsrsCard['cefr'];
     }>
   ) => {
     const existingWords = new Set(stateRef.current.cards.map((c) => c.word.toLowerCase()));
@@ -1036,11 +1080,12 @@ export const App: React.FC = () => {
     );
   };
 
-  const handleClipboardQuickMine = useCallback(async () => {
+  const handleClipboardQuickMine = useCallback(async (): Promise<{ ok: boolean; message: string }> => {
     const raw = (await readClipboardText()).trim();
     if (!raw) {
-      showToast('Clipboard đang trống — hãy copy một từ hoặc cụm tiếng Anh trước khi bấm ⌘⇧V.');
-      return;
+      const msg = 'Clipboard đang trống — hãy copy một từ hoặc cụm tiếng Anh trước khi bấm ⌘⇧V.';
+      showToast(msg);
+      return { ok: false, message: msg };
     }
     const candidate = raw
       .split(/[\r\n.!?]+/)[0]
@@ -1048,11 +1093,12 @@ export const App: React.FC = () => {
       .replace(/^[^a-zA-Z]+|[^a-zA-Z'-]+$/g, '')
       .slice(0, 48);
     if (!candidate || !/[a-zA-Z]{2,}/.test(candidate)) {
-      showToast('Clipboard không chứa từ tiếng Anh hợp lệ để đào sang FSRS.');
-      return;
+      const msg = 'Clipboard không chứa từ tiếng Anh hợp lệ để đào sang FSRS.';
+      showToast(msg);
+      return { ok: false, message: msg };
     }
     const lex = lookupCoreLexicon(candidate.toLowerCase());
-    handleAddCard({
+    const added = handleAddCard({
       word: candidate,
       ipa: lex?.ipa ?? `/${wordToIpa(candidate)}/`,
       meaningVi: lex?.meaningVi ?? `Đào nhanh từ Clipboard (${candidate})`,
@@ -1063,6 +1109,9 @@ export const App: React.FC = () => {
           : `Let us practice {{${candidate}}} naturally in context.`,
       deck: 'Clipboard Mined Deck',
     });
+    return added
+      ? { ok: true, message: `Đã đào "${candidate}" từ Clipboard vào FSRS v5!` }
+      : { ok: false, message: `Từ "${candidate}" đã có sẵn trong FSRS Deck.` };
   }, [showToast]);
 
   const handleClipboardQuickMineRef = useRef(handleClipboardQuickMine);
@@ -1203,7 +1252,7 @@ export const App: React.FC = () => {
           nativeEmbed={isMenuBarUrlMode}
           onRateCard={handleRateCard}
           onQuickAddCard={handleAddCard}
-          onClipboardQuickMine={() => void handleClipboardQuickMine()}
+          onClipboardQuickMine={handleClipboardQuickMine}
           onOpenFullApp={isMenuBarUrlMode ? undefined : () => setPreview('auto')}
         />
         {!isMenuBarUrlMode && (
@@ -1413,6 +1462,7 @@ export const App: React.FC = () => {
                           dailyMinutesDone: prev.stats.dailyMinutesDone + 5,
                           immersionMinutes: prev.stats.immersionMinutes + 5,
                           xpTotal: (prev.stats.xpTotal ?? 0) + 50,
+                          lastActiveDate: getTodayIsoDate(now),
                           dailyActivityLog: nextLog,
                           streakDays: computeRealStreakDays(nextLog, now),
                         },
@@ -1547,10 +1597,7 @@ export const App: React.FC = () => {
                       word,
                       ipa: '',
                       meaningVi: `Từ luyện trong AI Tutor (${word})`,
-                      clozeSentence: contextSentence.replace(
-                        new RegExp(`\\b${word}\\b`, 'i'),
-                        `{{${word}}}`
-                      ),
+                      clozeSentence: contextSentence,
                       deck: 'AI Tutor Mined',
                     })
                   }
@@ -1892,7 +1939,7 @@ export const App: React.FC = () => {
               showToast(`Cường độ kính: ${next}`);
             }}
             onTriggerVocabNotify={() => triggerVocabNotification(true)}
-            onClipboardQuickMine={() => void handleClipboardQuickMine()}
+            onClipboardQuickMine={handleClipboardQuickMine}
             onOpenShortcuts={() => {
               setPaletteOpen(false);
               setShortcutsOpen(true);

@@ -20,7 +20,7 @@ interface MenuBarPopoverProps {
     clozeSentence: string;
     deck: string;
   }) => void;
-  onClipboardQuickMine?: () => void;
+  onClipboardQuickMine?: () => Promise<{ ok: boolean; message: string } | void> | void;
   onOpenFullApp?: () => void;
 }
 
@@ -38,14 +38,14 @@ export const MenuBarPopover: React.FC<MenuBarPopoverProps> = ({
   const [tab, setTab] = useState<'flash' | 'lookup'>('flash');
   const [query, setQuery] = useState('');
   const [revealed, setRevealed] = useState(false);
-  const [clipNotice, setClipNotice] = useState('');
+  const [clipNotice, setClipNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const dueCards = useMemo(() => {
     const now = Date.now();
     return cards.filter((c) => isCardQueueEligible(c, now) && (c.state === 'new' || c.due <= now));
   }, [cards]);
   const eligibleFallback = useMemo(() => cards.find((c) => isCardQueueEligible(c)), [cards]);
-  const currentCard = dueCards[0] ?? eligibleFallback ?? cards[0];
+  const currentCard = dueCards[0] ?? eligibleFallback ?? null;
   const options = useMemo(
     () => (currentCard ? getSchedulingOptions(currentCard) : []),
     [currentCard]
@@ -88,18 +88,22 @@ export const MenuBarPopover: React.FC<MenuBarPopoverProps> = ({
 
   const handleMineClipboard = async () => {
     if (onClipboardQuickMine) {
-      onClipboardQuickMine();
-      setClipNotice('Đã đào từ từ Clipboard vào FSRS!');
+      const res = await onClipboardQuickMine();
+      if (res && typeof res === 'object' && 'message' in res) {
+        setClipNotice({ ok: res.ok, text: res.message });
+      } else {
+        setClipNotice({ ok: true, text: 'Đã xử lý đào từ từ Clipboard!' });
+      }
       return;
     }
     const text = (await readClipboardText()).trim();
     if (!text) {
-      setClipNotice('Clipboard đang trống.');
+      setClipNotice({ ok: false, text: 'Clipboard đang trống.' });
       return;
     }
     const word = text.split(/[\r\n.!?]+/)[0].trim().replace(/^[^a-zA-Z]+|[^a-zA-Z'-]+$/g, '').slice(0, 42);
     if (!word) {
-      setClipNotice('Clipboard không có từ tiếng Anh hợp lệ.');
+      setClipNotice({ ok: false, text: 'Clipboard không có từ tiếng Anh hợp lệ.' });
       return;
     }
     const lex = lookupCoreLexicon(word.toLowerCase());
@@ -112,7 +116,7 @@ export const MenuBarPopover: React.FC<MenuBarPopoverProps> = ({
     });
     setQuery(word);
     setTab('lookup');
-    setClipNotice(`Đã thêm "${word}" vào FSRS v5!`);
+    setClipNotice({ ok: true, text: `Đã thêm "${word}" vào FSRS v5!` });
   };
 
   const pct = Math.min(100, Math.round((dailyMinutesDone / Math.max(1, dailyGoalMinutes)) * 100));
@@ -153,7 +157,9 @@ export const MenuBarPopover: React.FC<MenuBarPopoverProps> = ({
       </div>
 
       {clipNotice && (
-        <div style={{ fontSize: 11, color: 'var(--green)' }}>{clipNotice}</div>
+        <div style={{ fontSize: 11, color: clipNotice.ok ? 'var(--green)' : 'var(--amber)' }}>
+          {clipNotice.text}
+        </div>
       )}
 
       <div className="bar" style={{ marginTop: 0 }}>
@@ -181,7 +187,8 @@ export const MenuBarPopover: React.FC<MenuBarPopoverProps> = ({
         </button>
       </div>
 
-      {tab === 'flash' && currentCard ? (
+      {tab === 'flash' ? (
+        currentCard ? (
         <div
           style={{
             borderRadius: 12,
@@ -249,6 +256,21 @@ export const MenuBarPopover: React.FC<MenuBarPopoverProps> = ({
             </button>
           )}
         </div>
+        ) : (
+          <div
+            style={{
+              borderRadius: 12,
+              border: '1px solid var(--line)',
+              background: 'var(--raised)',
+              padding: 14,
+              fontSize: 12,
+              color: 'var(--muted)',
+              textAlign: 'center',
+            }}
+          >
+            Không có thẻ khả dụng trong hàng đợi (tất cả đang tạm ẩn / hoãn 24h).
+          </div>
+        )
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <input
@@ -306,7 +328,7 @@ export const MenuBarPopover: React.FC<MenuBarPopoverProps> = ({
                           clozeSentence: `We naturally use {{${lex.word}}} in "${lex.collocation}".`,
                           deck: 'MenuBar Quick Lookup',
                         });
-                        setClipNotice(`Đã thêm "${lex.word}" vào FSRS v5!`);
+                        setClipNotice({ ok: true, text: `Đã thêm "${lex.word}" vào FSRS v5!` });
                       }}
                     >
                       + FSRS

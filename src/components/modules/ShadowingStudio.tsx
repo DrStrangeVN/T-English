@@ -325,7 +325,8 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
     if (studioTab !== 'shadowing') return;
     const onKey = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       if (e.code === 'Space') {
         e.preventDefault();
         playActionRef.current();

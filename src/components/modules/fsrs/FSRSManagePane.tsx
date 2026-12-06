@@ -37,6 +37,11 @@ interface FSRSManagePaneProps {
       deck: string;
       translationVi?: string;
       sourceTitle?: string;
+      pos?: string;
+      meaningEn?: string;
+      collocations?: string[];
+      mnemonic?: string;
+      cefr?: FsrsCard['cefr'];
     }>
   ) => void;
   onAddCard: (input: {
@@ -47,6 +52,11 @@ interface FSRSManagePaneProps {
     deck: string;
     translationVi?: string;
     sourceTitle?: string;
+    pos?: string;
+    meaningEn?: string;
+    collocations?: string[];
+    mnemonic?: string;
+    cefr?: FsrsCard['cefr'];
   }) => void;
   onBatchDelete: (ids: string[]) => void;
   onBatchMoveDeck: (ids: string[], deck: string) => void;
@@ -119,10 +129,15 @@ export const FSRSManagePane: React.FC<FSRSManagePaneProps> = ({
       const batch = parsed.cards.map((c) => ({
         word: c.word,
         ipa: c.ipa,
+        pos: c.pos,
         meaningVi: c.meaningVi,
+        meaningEn: c.meaningEn,
         clozeSentence: c.clozeSentence,
         translationVi: c.translationVi,
+        collocations: c.collocations,
+        mnemonic: c.mnemonic,
         deck: c.deck,
+        cefr: c.cefr,
       }));
       if (onAddCardsBatch) {
         onAddCardsBatch(batch);

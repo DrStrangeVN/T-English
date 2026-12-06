@@ -95,6 +95,8 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
   // Shift+Click Multi-Word Phrase Mining + AI Nuance state
   const [phraseAnchor, setPhraseAnchor] = useState<{ sentenceIdx: number; tokenIdx: number } | null>(null);
   const [aiNuanceLoading, setAiNuanceLoading] = useState(false);
+  const mountedRef = useRef(true);
+  const nuanceSeqRef = useRef(0);
   const [aiNuanceResult, setAiNuanceResult] = useState<{
     phrase: string;
     nuanceVi: string;
@@ -102,6 +104,14 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
     nativeExample: string;
     source: 'live' | 'local';
   } | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      nuanceSeqRef.current += 1;
+    };
+  }, []);
 
   const visibleArticles = useMemo(() => {
     if (cefrFilter === 'All') return articles;
@@ -404,6 +414,11 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
               type="button"
               className={`fp ${a.id === article.id ? 'on' : ''}`}
               onClick={() => {
+                stopKaraoke();
+                nuanceSeqRef.current += 1;
+                setAiNuanceLoading(false);
+                setAiNuanceResult(null);
+                setPhraseAnchor(null);
                 setActiveId(a.id);
                 setActiveSentenceIdx(0);
                 setInspectedWord(null);
@@ -745,15 +760,16 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
                                   .slice(lo, hi + 1)
                                   .join('')
                                   .trim();
-                                const wordCountInSlice = sliceText.split(/\s+/).filter(Boolean).length;
+                                const cleanedPhrase = sliceText.replace(/^[^a-zA-Z]+|[^a-zA-Z]+$/g, '');
+                                const wordCountInSlice = cleanedPhrase.split(/\s+/).filter((w) => /[a-zA-Z]/.test(w)).length;
                                 if (wordCountInSlice >= 2 && wordCountInSlice <= 6) {
                                   setInspectedWord({
-                                    word: sliceText,
+                                    word: cleanedPhrase,
                                     sentenceEn: sent.en,
                                     sentenceVi: sent.vi,
                                     isPhrase: true,
                                   });
-                                  speakEnglish(sliceText);
+                                  speakEnglish(cleanedPhrase);
                                   setPhraseAnchor(null);
                                   return;
                                 }
@@ -886,16 +902,22 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
                     style={{ width: '100%', justifyContent: 'center' }}
                     disabled={aiNuanceLoading}
                     onClick={async () => {
+                      const seq = ++nuanceSeqRef.current;
+                      const targetKey = inspectedGloss.key;
                       setAiNuanceLoading(true);
                       try {
                         const res = await explainWordNuanceWithAI(
-                          inspectedGloss.key,
+                          targetKey,
                           inspectedWord.sentenceEn,
                           aiConfig
                         );
-                        setAiNuanceResult({ phrase: inspectedGloss.key, ...res });
+                        if (mountedRef.current && seq === nuanceSeqRef.current) {
+                          setAiNuanceResult({ phrase: targetKey, ...res });
+                        }
                       } finally {
-                        setAiNuanceLoading(false);
+                        if (mountedRef.current && seq === nuanceSeqRef.current) {
+                          setAiNuanceLoading(false);
+                        }
                       }
                     }}
                   >

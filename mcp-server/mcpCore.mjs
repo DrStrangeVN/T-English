@@ -554,70 +554,147 @@ function buildMcpFlashcardObject(raw, now, defaultDeck = 'MCP Mined Deck') {
   };
 }
 
+function stripHtmlSafelyMcp(raw) {
+  return String(raw || '')
+    .replace(/<\s*br\s*\/?>/gi, ' ')
+    .replace(/<\/?(?:div|p|li|tr)[^>]*>/gi, ' ')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&#x27;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 function parseSimpleCsvOrTsvForMcp(rawText, defaultDeck = 'MCP Anki Import') {
-  const cleanText = String(rawText || '').replace(/^\uFEFF/, '');
-  const lines = cleanText
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l && !l.startsWith('#'));
-  if (lines.length === 0) return [];
-  const delim = lines[0].includes('\t') ? '\t' : ',';
-  const parseLine = (line) => {
-    const out = [];
-    let field = '';
-    let inQ = false;
-    for (let i = 0; i < line.length; i += 1) {
-      const ch = line[i];
-      if (inQ) {
-        if (ch === '"' && line[i + 1] === '"') {
+  const withoutBom = String(rawText || '').replace(/^\uFEFF/, '');
+  let explicitSep = null;
+  const bodyLines = [];
+  for (const line of withoutBom.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('#')) {
+      const m = trimmed.match(/^#separator\s*:\s*(.+)$/i);
+      if (m) explicitSep = m[1].trim().toLowerCase();
+      continue;
+    }
+    bodyLines.push(line);
+  }
+  const text = bodyLines.join('\n').trim();
+  if (!text) return [];
+
+  const firstSample = bodyLines.filter((l) => l.trim()).slice(0, 5).join('\n');
+  let delim = '\t';
+  if (explicitSep === 'comma' || explicitSep === ',') delim = ',';
+  else if (explicitSep === 'tab' || explicitSep === '\t') delim = '\t';
+  else if (explicitSep === 'semicolon' || explicitSep === ';') delim = ';';
+  else {
+    const tabScore = (firstSample.match(/\t/g) || []).length;
+    const commaScore = (firstSample.match(/,/g) || []).length;
+    const semiScore = (firstSample.match(/;/g) || []).length;
+    if (tabScore >= commaScore && tabScore > 0) delim = '\t';
+    else if (commaScore >= semiScore && commaScore > 0) delim = ',';
+    else if (semiScore > 0) delim = ';';
+  }
+
+  // RFC-4180 full-text state machine supporting multiline quoted cells
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQ = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inQ) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
           field += '"';
           i += 1;
-        } else if (ch === '"') {
-          inQ = false;
         } else {
-          field += ch;
+          inQ = false;
         }
-      } else if (ch === '"') {
-        inQ = true;
-      } else if (ch === delim) {
-        out.push(field.replace(/<[^>]+>/g, '').trim());
-        field = '';
       } else {
         field += ch;
       }
+    } else if (ch === '"') {
+      inQ = true;
+    } else if (ch === delim) {
+      row.push(stripHtmlSafelyMcp(field));
+      field = '';
+    } else if (ch === '\r') {
+      if (text[i + 1] === '\n') i += 1;
+      row.push(stripHtmlSafelyMcp(field));
+      if (row.some((c) => c.length > 0)) rows.push(row);
+      row = [];
+      field = '';
+    } else if (ch === '\n') {
+      row.push(stripHtmlSafelyMcp(field));
+      if (row.some((c) => c.length > 0)) rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
     }
-    out.push(field.replace(/<[^>]+>/g, '').trim());
-    return out;
-  };
-  const rows = lines.map(parseLine);
-  const firstLower = rows[0].map((c) => c.toLowerCase());
-  const hasHeader = ['word', 'front', 'term'].includes(firstLower[0]);
-  const isTEnglish = hasHeader && firstLower.includes('meaning_vi');
-  const dataRows = hasHeader ? rows.slice(1) : rows;
-  return dataRows
-    .filter((cols) => cols[0])
-    .slice(0, 50)
-    .map((cols) =>
-      isTEnglish
-        ? {
-            word: cols[0],
-            ipa: cols[1] || '',
-            pos: cols[2] || 'vocab',
-            meaningVi: cols[3] || `Từ nhập MCP (${cols[0]})`,
-            meaningEn: cols[4] || '',
-            clozeSentence: cols[5] || '',
-            mnemonic: cols[7] || '',
-            deck: cols[8] || defaultDeck,
-            cefr: cols[9] || 'B2',
-          }
-        : {
-            word: cols[0],
-            meaningVi: cols[1] || `Từ nhập MCP (${cols[0]})`,
-            clozeSentence: cols[2] || '',
-            deck: defaultDeck,
-            cefr: 'B2',
-          }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(stripHtmlSafelyMcp(field));
+    if (row.some((c) => c.length > 0)) rows.push(row);
+  }
+  if (rows.length === 0) return [];
+
+  const headerLower = rows[0].map((c) => c.toLowerCase());
+  const isNamedHeader =
+    ['word', 'front', 'term', 'english', 'expression'].includes(headerLower[0]) &&
+    headerLower.length >= 2 &&
+    ['meaning', 'meaning_vi', 'back', 'definition', 'ipa', 'cloze', 'translation'].some((k) =>
+      headerLower.slice(1).some((h) => h.includes(k))
     );
+  const dataRows = isNamedHeader ? rows.slice(1) : rows;
+  const colIndex = (...names) => {
+    if (!isNamedHeader) return -1;
+    for (const n of names) {
+      const idx = headerLower.indexOf(n);
+      if (idx >= 0) return idx;
+    }
+    return -1;
+  };
+  const iWord = Math.max(0, colIndex('word', 'front', 'term', 'english', 'expression'));
+  const iIpa = colIndex('ipa');
+  const iPos = colIndex('pos');
+  const iMeaningVi = colIndex('meaning_vi', 'meaning', 'back', 'vietnamese', 'translation');
+  const iMeaningEn = colIndex('meaning_en', 'definition');
+  const iCloze = colIndex('cloze', 'clozesentence', 'example', 'sentence');
+  const iMnemonic = colIndex('mnemonic', 'note');
+  const iDeck = colIndex('deck');
+  const iCefr = colIndex('cefr', 'level');
+
+  return dataRows
+    .filter((cols) => cols[iWord] && cols[iWord].length <= 100)
+    .slice(0, 50)
+    .map((cols) => {
+      const word = cols[iWord];
+      if (isNamedHeader) {
+        return {
+          word,
+          ipa: iIpa >= 0 ? cols[iIpa] || '' : '',
+          pos: iPos >= 0 ? cols[iPos] || 'vocab' : 'vocab',
+          meaningVi: (iMeaningVi >= 0 ? cols[iMeaningVi] : cols[1]) || `Từ nhập MCP (${word})`,
+          meaningEn: iMeaningEn >= 0 ? cols[iMeaningEn] || '' : '',
+          clozeSentence: (iCloze >= 0 ? cols[iCloze] : '') || '',
+          mnemonic: iMnemonic >= 0 ? cols[iMnemonic] || '' : '',
+          deck: (iDeck >= 0 ? cols[iDeck] : '') || defaultDeck,
+          cefr: (iCefr >= 0 ? cols[iCefr] : '') || 'B2',
+        };
+      }
+      return {
+        word,
+        meaningVi: cols[1] || `Từ nhập MCP (${word})`,
+        clozeSentence: cols[2] || '',
+        deck: defaultDeck,
+        cefr: 'B2',
+      };
+    });
 }
 
 export const MCP_TOOLS = [
@@ -1329,6 +1406,22 @@ export function executeTool(name, args = {}, options = {}) {
       if (!transcript) throw new Error('transcript is required.');
       const words = transcript.split(/\s+/).map((w) => w.replace(/[^a-zA-Z'-]/g, '')).filter(Boolean);
       const durationSec = safeFiniteNumber(args.durationSec, Math.max(5, Math.round(words.length / 2.2)), 1, 3600);
+      if (words.length === 0) {
+        return {
+          wordCount: 0,
+          durationSec,
+          wpm: 0,
+          paceBand: 'slow',
+          fillers: [],
+          fillerCount: 0,
+          fillerRatePerMin: 0,
+          pauseRatioPct: 100,
+          droppedEndings: [],
+          naturalnessHits: [],
+          grammarIssues: [],
+          ieltsSpeaking: { fluency: 0, pronunciation: 0, lexical: 0, grammar: 0, overall: 0 },
+        };
+      }
       const wpm = Math.round((words.length / durationSec) * 60);
       const paceBand = wpm < 110 ? 'slow' : wpm <= 165 ? 'optimal' : 'fast';
 
@@ -1379,7 +1472,8 @@ export function executeTool(name, args = {}, options = {}) {
 
       const grammar = executeTool('analyze_english_text', { text: transcript }, options);
       const lower = transcript.toLowerCase();
-      const naturalnessHits = COLLOCATION_KB.filter((c) => lower.includes(c.preferred.split(' ')[0].toLowerCase()) && lower.includes(c.preferred.toLowerCase())).map((c) => c.preferred);
+      const naturalnessHits = COLLOCATION_KB.map((c) => c.preferred.replace(/\[.*?\]/g, '').trim())
+        .filter((pref) => pref.length >= 6 && lower.includes(pref.toLowerCase()));
       const roundHalf = (v) => Math.round(clamp(v, 4.0, 9.0) * 2) / 2;
       const fluency = roundHalf(5.4 + (paceBand === 'optimal' ? 1.5 : 0.6) - Math.min(1.5, fillerRatePerMin * 0.18));
       const pronunciation = roundHalf(6.5 - droppedEndings.length * 0.55);
