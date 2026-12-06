@@ -135,6 +135,7 @@ export function parseAnkiCsvOrTsv(
   const rawLines = withoutBom.split(/\r?\n/);
 
   let explicitSeparator: string | undefined;
+  let inHeaderComments = true;
   const bodyLines: string[] = [];
   for (const line of rawLines) {
     const trimmed = line.trim();
@@ -142,18 +143,19 @@ export function parseAnkiCsvOrTsv(
       if (bodyLines.length > 0) bodyLines.push('');
       continue;
     }
-    if (trimmed.startsWith('#')) {
+    if (inHeaderComments && trimmed.startsWith('#')) {
       const sepMatch = trimmed.match(/^#separator\s*:\s*(.+)$/i);
       if (sepMatch) explicitSeparator = sepMatch[1].trim();
       continue;
     }
+    inHeaderComments = false;
     bodyLines.push(line);
   }
 
-  const cleanedText = bodyLines.join('\n').trim();
-  if (!cleanedText) {
+  if (bodyLines.length === 0) {
     return { cards: [], skippedRows: 0, format: 'generic-csv' };
   }
+  const cleanedText = bodyLines.join('\n');
 
   const delimiter = detectDelimiter(bodyLines, explicitSeparator);
   const rows = parseDelimitedRfc4180(cleanedText, delimiter).filter((r) =>

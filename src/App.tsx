@@ -861,11 +861,17 @@ export const App: React.FC = () => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const targetTag = target?.tagName;
+      const editableHost =
+        typeof target?.closest === 'function' ? target.closest('[contenteditable]') : null;
+      const attrContentEditable =
+        editableHost != null &&
+        (editableHost.getAttribute('contenteditable') ?? '').toLowerCase() !== 'false';
       const inInput =
         targetTag === 'INPUT' ||
         targetTag === 'TEXTAREA' ||
         targetTag === 'SELECT' ||
-        Boolean(target?.isContentEditable);
+        Boolean(target?.isContentEditable) ||
+        attrContentEditable;
       const isQuestionShortcut = e.key === '?' || (e.shiftKey && e.code === 'Slash');
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -879,7 +885,7 @@ export const App: React.FC = () => {
       } else if (e.key === 'Escape') {
         setPaletteOpen(false);
         setShortcutsOpen(false);
-      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'v') {
+      } else if (!inInput && !e.altKey && (e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'v') {
         e.preventDefault();
         void handleClipboardQuickMineRef.current();
       } else if ((e.metaKey || e.ctrlKey) && e.key === '\\') {

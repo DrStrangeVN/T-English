@@ -208,6 +208,34 @@ describe('T-English v5.0 Core Engines (Prosody, Anki FSRS, LingQ Familiarity, Su
     expect(parsed.cards[1].ipa).toBe('/ˈaɪ.lənd/');
     expect(stripHtmlSafely('<script>x</script><div>Hello &amp; <b>world</b></div>')).toBe('x Hello & world');
     expect(parseAnkiCsvOrTsv('').cards).toHaveLength(0);
+
+    // Only strip `#` comment lines at the top of the file; preserve `#`-prefixed lines inside quoted multiline card content
+    const hashInsideMultiline = [
+      '#separator:comma',
+      '#html:true',
+      'word,ipa,meaning_vi,cloze',
+      '"meticulous","/məˈtɪk.jə.ləs/","tỉ mỉ\n#2 detail\n#separator:tab","She is meticulous about\n#1 quality checks."',
+      '"pragmatic","/præɡˈmæt.ɪk/","thực tế","A pragmatic solution."',
+    ].join('\n');
+    const parsedHash = parseAnkiCsvOrTsv(hashInsideMultiline, 'Hash Deck');
+    expect(parsedHash.format).toBe('t-english-csv');
+    expect(parsedHash.cards).toHaveLength(2);
+    expect(parsedHash.cards[0].word).toBe('meticulous');
+    expect(parsedHash.cards[0].meaningVi).toContain('#2 detail');
+    expect(parsedHash.cards[0].meaningVi).toContain('#separator:tab');
+    expect(parsedHash.cards[0].clozeSentence).toContain('#1 quality checks.');
+    expect(parsedHash.cards[1].word).toBe('pragmatic');
+    // Headerless TSV with quoted multiline `#` line right on row 1
+    const headerlessHashTsv = 'resilient\t"Line 1\n#2 detail"';
+    const parsedHeaderless = parseAnkiCsvOrTsv(headerlessHashTsv);
+    expect(parsedHeaderless.cards).toHaveLength(1);
+    expect(parsedHeaderless.cards[0].meaningVi).toBe('Line 1 #2 detail');
+    // Leading delimiter (empty first column) on row 1 must be skipped, not trimmed into a bogus word
+    const leadingTabRow = parseAnkiCsvOrTsv('\tignored-empty-word\nresilient\tkiên cường');
+    expect(leadingTabRow.cards).toHaveLength(1);
+    expect(leadingTabRow.cards[0].word).toBe('resilient');
+    expect(leadingTabRow.skippedRows).toBe(1);
+    expect(parseAnkiCsvOrTsv('#separator:comma\n#html:true\n').cards).toHaveLength(0);
   });
 
   it('resolves unified LingQ word familiarity, article comprehension %, and real SRT/WebVTT subtitles', () => {
@@ -651,6 +679,7 @@ int main() {
     // 4. Verify handleSyncMcpState anti-clobber (newer disk updatedAt top-level & nested data.updatedAt, plus pending inbox)
     [NSApplication sharedApplication];
     V5Delegate *d = [V5Delegate new];
+    check(d.inboxWatcherFd == -1, "inboxWatcherFd was not initialized to -1");
     NSString *statePath = [lockDir stringByAppendingPathComponent:@"mcp-state.json"];
     NSString *inboxDir = [lockDir stringByAppendingPathComponent:@"mcp-inbox"];
     [fm createDirectoryAtPath:inboxDir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -678,13 +707,28 @@ int main() {
     check([afterInboxCheck containsString:@"nested-newer"], "Pending inbox file did not guard mcp-state.json against overwrite");
     [fm removeItemAtPath:pendingFile error:nil];
 
-    // Newer valid incoming sync succeeds when inbox is clear
-    [d handleSyncMcpState:@{@"content": @"{\\"updatedAt\\":999999,\\"cards\\":[{\\"word\\":\\"fresh-sync\\"}]}"}];
-    pumpUntil(^BOOL{
-        NSString *cur = [NSString stringWithContentsOfFile:statePath encoding:NSUTF8StringEncoding error:nil];
-        return [cur containsString:@"fresh-sync"];
+    // Newer valid incoming sync succeeds when inbox is clear, and rapid consecutive syncs coalesce atomically to latest.
+    // Pause mcpQueue so call #1 (higher updatedAt) is guaranteed queued when call #2 supersedes it:
+    // if coalescing failed, call #1 would write updatedAt=9999999 and anti-clobber would reject call #2.
+    dispatch_semaphore_t holdQueue = dispatch_semaphore_create(0);
+    dispatch_semaphore_t queueEntered = dispatch_semaphore_create(0);
+    dispatch_async([d ensureMcpQueue], ^{
+        dispatch_semaphore_signal(queueEntered);
+        dispatch_semaphore_wait(holdQueue, DISPATCH_TIME_FOREVER);
     });
-    check([[NSString stringWithContentsOfFile:statePath encoding:NSUTF8StringEncoding error:nil] containsString:@"fresh-sync"], "Valid newer sync did not write");
+    dispatch_semaphore_wait(queueEntered, DISPATCH_TIME_FOREVER);
+    [d handleSyncMcpState:@{@"content": @"{\\"updatedAt\\":9999999,\\"cards\\":[{\\"word\\":\\"superseded-sync\\"}]}"}];
+    [d handleSyncMcpState:@{@"content": @"{\\"updatedAt\\":999999,\\"cards\\":[{\\"word\\":\\"fresh-sync\\"}]}"}];
+    dispatch_semaphore_signal(holdQueue);
+    dispatch_sync([d ensureMcpQueue], ^{});
+    NSString *coalesced = [NSString stringWithContentsOfFile:statePath encoding:NSUTF8StringEncoding error:nil];
+    check([coalesced containsString:@"fresh-sync"] && ![coalesced containsString:@"superseded-sync"], "Atomic _mcpSyncSeq coalescing did not skip superseded sync");
+
+    // Verify startMcpInboxWatcher / stopMcpInboxWatcher fd lifecycle (-1 -> >=0 -> -1)
+    [d startMcpInboxWatcher];
+    check(d.inboxWatcherFd >= 0, "startMcpInboxWatcher did not store open fd");
+    [d stopMcpInboxWatcher];
+    check(d.inboxWatcherFd == -1, "stopMcpInboxWatcher did not reset inboxWatcherFd to -1");
 
     // 5. Verify pollMcpInbox retains file on evaluateJavaScript error and unlinks only on success
     TEnglishAppDelegate *realDel = [TEnglishAppDelegate new];
@@ -825,6 +869,32 @@ int main() {
       expect(batch.addedCount).toBe(1);
       expect(batch.cards[0].word).toBe('ubiquitous');
       expect(batch.cards[0].ipa).not.toContain('có mặt');
+
+      // Top-only `#` header stripping parity in MCP CSV/TSV importer (must not drop `#` lines inside quoted multiline cells)
+      const hashMultilineCsv = [
+        '#separator:comma',
+        '#html:true',
+        'word,ipa,meaning_vi,cloze',
+        '"meticulous","/məˈtɪk.jə.ləs/","tỉ mỉ\n#2 detail\n#separator:tab","She is meticulous about\n#1 quality checks."',
+        '"pragmatic","/præɡˈmæt.ɪk/","thực tế","A pragmatic approach."',
+      ].join('\n');
+      const hashBatch = executeTool('batch_add_flashcards', { csvText: hashMultilineCsv }, { dataDir: dir });
+      expect(hashBatch.addedCount).toBe(2);
+      expect(hashBatch.cards.map((c: { word: string }) => c.word)).toEqual(['meticulous', 'pragmatic']);
+      const savedMcpState = readMcpState(dir);
+      const metCard = savedMcpState.cards.find((c: { word: string }) => c.word === 'meticulous');
+      expect(metCard?.meaningVi).toContain('#2 detail');
+      expect(metCard?.meaningVi).toContain('#separator:tab');
+      expect(metCard?.clozeSentence).toContain('#1 quality checks.');
+
+      // Leading empty-word tab row must be skipped in MCP TSV importer too
+      const leadingTabBatch = executeTool(
+        'batch_add_flashcards',
+        { csvText: '\tignored-empty-word\ncogent\tthuyết phục' },
+        { dataDir: dir }
+      );
+      expect(leadingTabBatch.addedCount).toBe(1);
+      expect(leadingTabBatch.cards[0].word).toBe('cogent');
 
       const punctOnly = executeTool(
         'analyze_speaking_transcript',

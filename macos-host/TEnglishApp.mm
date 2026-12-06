@@ -309,7 +309,6 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 @property (nonatomic, strong) NSTimer *mcpInboxTimer;
 @property (nonatomic, strong) dispatch_queue_t mcpQueue;
 @property (nonatomic, assign) BOOL mcpWebReady;
-@property (nonatomic, assign) uint64_t mcpSyncSeq;
 @property (nonatomic, strong) NSMutableSet<NSString *> *inFlightInboxFiles;
 @property (nonatomic, strong) dispatch_source_t inboxWatcher;
 @property (nonatomic, assign) int inboxWatcherFd;
@@ -332,10 +331,24 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 @end
 
 @implementation TEnglishAppDelegate {
+    std::atomic<uint64_t> _mcpSyncSeq;
     std::atomic<uint64_t> _speechGen;
     std::atomic<int64_t> _speechTotalBuffers;
     std::atomic<int64_t> _speechSilentBuffers;
     std::atomic<double> _lastRmsEmitTime;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _mcpSyncSeq.store(0, std::memory_order_relaxed);
+        _speechGen.store(0, std::memory_order_relaxed);
+        _speechTotalBuffers.store(0, std::memory_order_relaxed);
+        _speechSilentBuffers.store(0, std::memory_order_relaxed);
+        _lastRmsEmitTime.store(0.0, std::memory_order_relaxed);
+        _inboxWatcherFd = -1;
+    }
+    return self;
 }
 
 // Monochrome template logo matching the stylized "T" + 3-bar "E" emblem for macOS Menu Bar
@@ -514,10 +527,10 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     if (!data || data.length == 0 || data.length > 8 * 1024 * 1024) return;
 
     NSString *dir = [self mcpDataDirectory];
-    uint64_t seq = ++self.mcpSyncSeq;
+    uint64_t seq = _mcpSyncSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
     dispatch_async([self ensureMcpQueue], ^{
         // Coalesce superseded rapid sync requests
-        if (seq != self.mcpSyncSeq) return;
+        if (seq != self->_mcpSyncSeq.load(std::memory_order_acquire)) return;
 
         NSFileManager *fm = [NSFileManager defaultManager];
         if (![fm fileExistsAtPath:dir]) {
@@ -628,13 +641,18 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     }
     int fd = open(inboxDir.fileSystemRepresentation, O_EVTONLY);
     if (fd < 0) return;
-    self.inboxWatcherFd = fd;
     dispatch_source_t source = dispatch_source_create(
         DISPATCH_SOURCE_TYPE_VNODE,
         (uintptr_t)fd,
         DISPATCH_VNODE_WRITE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_EXTEND,
         [self ensureMcpQueue]
     );
+    if (!source) {
+        close(fd);
+        self.inboxWatcherFd = -1;
+        return;
+    }
+    self.inboxWatcherFd = fd;
     __weak TEnglishAppDelegate *weakSelf = self;
     dispatch_source_set_event_handler(source, ^{
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1638,6 +1656,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    self.inboxWatcherFd = -1;
     self.lightMode = NO;
     self.glassMode = @"balanced";
     self.userReduceTransparency = NO;

@@ -544,4 +544,121 @@ describe('T-English v5.0 UI Flows: P0 Fixes, Prosody Lab, Drills, Rescue, LingQ 
     expect(onQuickAdd).toHaveBeenCalledTimes(1);
     expect(onQuickAdd.mock.calls[0][0].word).toBe('island');
   });
+
+  it('does not hijack Cmd+Shift+V inside inputs/textareas while keeping clipboard quick-mine outside inputs', async () => {
+    const readText = vi.fn(async () => 'perspicacious');
+    const origClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { readText },
+    });
+
+    try {
+      await act(async () => {
+        render(<App />);
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 420));
+      });
+
+      // 1. Inside Writing Studio <textarea>: Cmd+Shift+V & Ctrl+Shift+V must NOT invoke clipboard quick-mine
+      fireEvent.click(screen.getAllByRole('button', { name: /Writing Studio/i })[0]);
+      const textarea = await screen.findByLabelText(/Soạn thảo bài viết/i);
+      const textareaEv = new KeyboardEvent('keydown', {
+        key: 'v',
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      textarea.dispatchEvent(textareaEv);
+      expect(textareaEv.defaultPrevented).toBe(false);
+
+      const textareaCtrlEv = new KeyboardEvent('keydown', {
+        key: 'V',
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      textarea.dispatchEvent(textareaCtrlEv);
+      expect(textareaCtrlEv.defaultPrevented).toBe(false);
+      expect(readText).not.toHaveBeenCalled();
+
+      // 2. Inside AI Roleplay <input>: Cmd+Shift+V must NOT invoke clipboard quick-mine
+      fireEvent.click(screen.getAllByRole('button', { name: /AI Roleplay/i })[0]);
+      const chatInput = await screen.findByLabelText(/Nhập câu trả lời tiếng Anh cho AI Tutor/i);
+      const inputEv = new KeyboardEvent('keydown', {
+        key: 'v',
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      chatInput.dispatchEvent(inputEv);
+      expect(inputEv.defaultPrevented).toBe(false);
+      expect(readText).not.toHaveBeenCalled();
+
+      // 2b. Inside <select>, <div contenteditable="true"> (and nested span), and Cmd+Opt+Shift+V: must NOT invoke clipboard quick-mine
+      const tempSelect = document.createElement('select');
+      const tempEditable = document.createElement('div');
+      tempEditable.setAttribute('contenteditable', 'true');
+      const editableChild = document.createElement('span');
+      tempEditable.appendChild(editableChild);
+      document.body.appendChild(tempSelect);
+      document.body.appendChild(tempEditable);
+      try {
+        for (const el of [tempSelect, tempEditable, editableChild]) {
+          const ev = new KeyboardEvent('keydown', {
+            key: 'v',
+            metaKey: true,
+            shiftKey: true,
+            bubbles: true,
+            cancelable: true,
+          });
+          el.dispatchEvent(ev);
+          expect(ev.defaultPrevented).toBe(false);
+        }
+        const optChordEv = new KeyboardEvent('keydown', {
+          key: 'v',
+          metaKey: true,
+          altKey: true,
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        });
+        document.body.dispatchEvent(optChordEv);
+        expect(optChordEv.defaultPrevented).toBe(false);
+        expect(readText).not.toHaveBeenCalled();
+      } finally {
+        tempSelect.remove();
+        tempEditable.remove();
+      }
+
+      // 3. Outside inputs (document.body): Cmd+Shift+V DOES invoke clipboard quick-mine
+      const bodyEv = new KeyboardEvent('keydown', {
+        key: 'v',
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      await act(async () => {
+        document.body.dispatchEvent(bodyEv);
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 420));
+      });
+      expect(bodyEv.defaultPrevented).toBe(true);
+      expect(readText).toHaveBeenCalledTimes(1);
+      expect(loadState().cards.some((c) => c.word === 'perspicacious')).toBe(true);
+    } finally {
+      if (origClipboard) {
+        Object.defineProperty(navigator, 'clipboard', origClipboard);
+      } else {
+        delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+      }
+    }
+  });
 });

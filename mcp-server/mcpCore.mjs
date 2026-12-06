@@ -572,18 +572,24 @@ function stripHtmlSafelyMcp(raw) {
 function parseSimpleCsvOrTsvForMcp(rawText, defaultDeck = 'MCP Anki Import') {
   const withoutBom = String(rawText || '').replace(/^\uFEFF/, '');
   let explicitSep = null;
+  let inHeaderComments = true;
   const bodyLines = [];
   for (const line of withoutBom.split(/\r?\n/)) {
     const trimmed = line.trim();
-    if (trimmed.startsWith('#')) {
+    if (!trimmed) {
+      if (bodyLines.length > 0) bodyLines.push('');
+      continue;
+    }
+    if (inHeaderComments && trimmed.startsWith('#')) {
       const m = trimmed.match(/^#separator\s*:\s*(.+)$/i);
       if (m) explicitSep = m[1].trim().toLowerCase();
       continue;
     }
+    inHeaderComments = false;
     bodyLines.push(line);
   }
-  const text = bodyLines.join('\n').trim();
-  if (!text) return [];
+  if (bodyLines.length === 0) return [];
+  const text = bodyLines.join('\n');
 
   const firstSample = bodyLines.filter((l) => l.trim()).slice(0, 5).join('\n');
   let delim = '\t';
