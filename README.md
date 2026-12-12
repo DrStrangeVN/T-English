@@ -1,8 +1,15 @@
-# T-English v5.0 — AI & MCP English Learning Super App (macOS & iPhone)
+# T-English v5.1 — AI & MCP English Learning Super App (macOS & iPhone)
 
 Ứng dụng học tiếng Anh đa nền tảng chạy song song trên **macOS (AppKit + NSVisualEffectView + WKWebView + Native Desktop HUD)** và **iPhone (iOS Capacitor + PWA)**, tuân thủ thiết kế **Minimal Specular Liquid Glass (macOS Tahoe 26)** — nền phẳng trung tính (`#0C0E14` / `#F4F5F8`), không dùng CSS gradient, tích hợp giọng đọc **Hybrid EN + VieNeu-TTS 48kHz** và **Local MCP Server v5 hai chiều**.
 
-## Nổi Bật Hệ Sinh Thái Tính Năng (v5.0)
+## Bản 5.1
+
+- Quiz Sprint theo bộ thẻ, tối đa 10 câu. Ôn theo lịch chỉ chấm thẻ mới hoặc đến hạn. Sai 7 ngày, Hay quên và luyện lại câu sai giữ nguyên XP và lịch FSRS.
+- Đồng bộ theo thời điểm lưu giữa cửa sổ chính và menu bar. Có cảnh báo nếu cả hai kho lưu trữ đều lỗi, xem trước bản sao trước khi thay hồ sơ và giữ cấu hình AI, giọng đọc của máy khi nhập.
+- Lịch ôn tự làm mới lúc thẻ đến hạn và qua nửa đêm. Lệnh hoãn nhắc từ 10 phút được lưu qua lần mở app tiếp theo, vẫn áp dụng giờ im lặng và hạn mức ngày.
+- Bản dựng macOS được kiểm tra chữ ký trước khi thay app. Nếu bước thay thế gặp lỗi, trình cài đặt khôi phục bản cũ.
+
+## Nổi Bật Hệ Sinh Thái Tính Năng
 1. **Command Center Dashboard**: Hero Bento bất đối xứng, vòng tiến độ ngày, thẻ **Từ vựng khoảnh khắc**, **Known Words**, **Khiên bảo vệ chuỗi học (Streak Shield)**, bản đồ Radar 6 kỹ năng CEFR, dự báo FSRS 14 ngày, Heatmap 365 ngày & Ma trận 44 âm vị IPA (lazy-computed để giữ tốc độ render tức thì).
 2. **CEFR Curriculum (10 Units A1–C2), Smart Review & Phrasal Verbs Vault**: Bài kiểm tra xếp lớp 12 câu (`A1 → C2`), **10 Unit Ngữ pháp–Giao tiếp**, **Smart Review (Ôn Lỗi Yếu từ Memory Ledger)**, chống cộng trùng XP & **Kho 24 Phrasal Verbs / Business & Tech Idioms bản xứ** hỗ trợ đọc song ngữ và lưu 1 chạm sang FSRS.
 3. **Shadowing IPA, 5-Pillar Prosody Analyzer & Speed Ladder**: **Free-Speech 5-Pillar Prosody Analyzer** (nhịp nói WPM, mật độ từ đệm, tỷ lệ ngắt nghỉ, phát hiện rớt âm cuối `-s/-ed`, collocation tự nhiên & chấm **4-Band IELTS Speaking**), sơ đồ khoang miệng SVG động (`VocalTractSVG`), **15+ cặp Minimal Pairs**, Voice Mirror A/B, **Luyện 3 âm yếu nhất tự động**, **Speed Ladder (`0.75x → 0.9x → 1.0x → 1.15x`)** & stress-aware Pitch Contour $F_0$.
@@ -35,7 +42,7 @@ npm install
 # Chạy dev server
 npm run dev
 
-# Chạy toàn bộ 105 unit/integration/native tests
+# Chạy toàn bộ unit/integration/native tests
 npm test
 
 # Chạy MCP Server qua stdio

@@ -3,6 +3,8 @@ import React, { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 
+import { SettingsView } from '../src/components/layout/SettingsView';
+import { STORAGE_KEY, exportStateBackup } from '../src/core/storage/db';
 import { App } from '../src/App';
 import { ShadowingStudio } from '../src/components/modules/ShadowingStudio';
 import { AITutorView } from '../src/components/modules/AITutorView';
@@ -660,5 +662,143 @@ describe('T-English v5.0 UI Flows: P0 Fixes, Prosody Lab, Drills, Rescue, LingQ 
         delete (navigator as unknown as { clipboard?: unknown }).clipboard;
       }
     }
+  });
+});
+
+describe('5.1 · focused practice and profile safety', () => {
+  afterEach(() => vi.useRealTimers());
+  const state = createDefaultState();
+  const props = { desiredRetention: 0.9, onRateCard: vi.fn(), onAddCard: vi.fn(), onBatchDelete: vi.fn(),
+    onBatchMoveDeck: vi.fn(), onLaunchTutorWithWords: vi.fn(), onShowToast: vi.fn() };
+  const cards = state.cards.slice(0, 8).map((c, i) => ({ ...c, due: i, state: 'new' as const }));
+
+  it('keeps feedback on the graded card even when FSRS changes its due date', () => {
+    const view = render(<FSRSDeckView {...props} cards={cards} />);
+    expect(screen.getByRole('button', { name: /Lật thẻ/ }).getAttribute('aria-keyshortcuts')).toBe('Space');
+    fireEvent.click(screen.getByText('Quiz Sprint'));
+    fireEvent.click(screen.getByText(cards[0].meaningVi));
+    view.rerender(<FSRSDeckView {...props} cards={[{ ...cards[0], state: 'review', due: Date.now() + 60000 }, ...cards.slice(1)]} />);
+    expect(screen.queryByText(cards[0].word)).toBeTruthy();
+    fireEvent.click(screen.getByText(/Câu tiếp theo/));
+    expect(screen.queryByText(cards[1].word)).toBeTruthy();
+  });
+
+  it('practises only eligible mistakes and retries without changing the FSRS schedule', () => {
+    const onRateCard = vi.fn();
+    const history = cards.slice(0, 3).map((c, i) => ({ cardId: c.id, id: String(i), rating: 1 as const,
+      reviewedAt: Date.now() - (i === 2 ? 9 * 86400000 : 0), stabilityBefore: 1, stateBefore: c.state }));
+    const view = render(<FSRSDeckView {...props} cards={cards.map((c,i) => ({ ...c, suspended: i === 1 }))}
+      reviewHistory={history} onRateCard={onRateCard} />);
+    fireEvent.click(screen.getByText('Quiz Sprint'));
+    fireEvent.click(screen.getByRole('button', { name: /Sai 7 ngày/ }));
+    expect(screen.getByText(/Câu 1\/1/)).toBeTruthy();
+    const wrong = Array.from(view.container.querySelectorAll('button.vocab-choice-btn')).find(b => b.textContent !== cards[0].meaningVi)!;
+    fireEvent.click(wrong);
+    fireEvent.click(screen.getByText('Xem kết quả'));
+    fireEvent.click(screen.getByRole('button', { name: /Luyện lại 1 câu sai/ }));
+    fireEvent.click(screen.getByText(cards[0].meaningVi));
+    fireEvent.click(screen.getByText('Xem kết quả'));
+    expect(screen.getByText(/Đúng 1\/1/)).toBeTruthy();
+    expect(onRateCard).not.toHaveBeenCalled();
+  });
+
+  it('does not bring suspended cards back to Speed Match when the pool is empty', () => {
+    render(<FSRSDeckView {...props} cards={cards.map(c => ({ ...c, suspended: true }))} />);
+    fireEvent.click(screen.getAllByText('Ghép cặp tốc độ')[0]);
+    expect(screen.queryByText(cards[0].word)).toBeNull();
+  });
+
+  it('previews imports, preserves local AI settings and lets learners cancel a reset', async () => {
+    const onImportBackup = vi.fn(), onResetAll = vi.fn();
+    const backup = { ...state, updatedAt: 1, cards: cards.slice(0, 2) };
+    const settings = { ...state.settings, aiConfig: { ...state.settings.aiConfig, apiKey: 'device-only' } };
+    render(<SettingsView settings={settings} cards={cards} fullState={{ ...state, settings }}
+      onResetAll={onResetAll} onImportBackup={onImportBackup} onShowToast={vi.fn()} onUpdateSettings={vi.fn()} />);
+    fireEvent.click(screen.getByText('Khôi phục dữ liệu mẫu mặc định'));
+    expect(onResetAll).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText('Hủy thay đổi'));
+    await act(async () => { fireEvent.change(screen.getByLabelText('Chọn file sao lưu JSON để khôi phục'),
+      { target: { files: [{ text: async () => exportStateBackup(backup) }] } }); });
+    expect(onImportBackup).not.toHaveBeenCalled();
+    expect(screen.getByText(/2 thẻ · 0 lượt ôn/)).toBeTruthy();
+    fireEvent.click(screen.getByText('Xác nhận thay hồ sơ'));
+    expect(onImportBackup.mock.calls[0][0].settings.aiConfig.apiKey).toBe('device-only');
+  });
+
+  it('stops a microphone granted after the learner already stopped recording', async () => {
+    let grant!: (value: MediaStream) => void;
+    const stop = vi.fn();
+    const original = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: {
+      getUserMedia: () => new Promise<MediaStream>((resolve) => { grant = resolve; }),
+    } });
+    try {
+      render(<ShadowingStudio onRecordScore={vi.fn()} onShowToast={vi.fn()} />);
+      fireEvent.click(screen.getByText('Thu âm Shadowing'));
+      fireEvent.click(screen.getByText('Dừng & Chấm IPA'));
+      await act(async () => { grant({ getTracks: () => [{ stop }] } as unknown as MediaStream); });
+      expect(stop).toHaveBeenCalledTimes(1);
+    } finally {
+      if (original) Object.defineProperty(navigator, 'mediaDevices', original);
+      else Reflect.deleteProperty(navigator, 'mediaDevices');
+    }
+  });
+
+  it('keeps scheduled quizzes within due cards and weak practice within its selected deck', () => {
+    const future = cards.map((c,i) => ({ ...c, state: 'review' as const, deck: i ? 'B' : 'A',
+      due: Date.now() + 60_000, lapses: i < 2 ? 2 : 0 }));
+    render(<FSRSDeckView {...props} cards={future} />);
+    fireEvent.click(screen.getAllByText('Quiz Sprint')[0]);
+    expect(screen.queryByText(/Quiz Sprint · Câu/)).toBeNull();
+    fireEvent.click(screen.getByText('Hay quên'));
+    fireEvent.change(screen.getByLabelText('Bộ thẻ Quiz Sprint'), { target: { value: 'B' } });
+    expect(screen.getByText(/Câu 1\/1/)).toBeTruthy();
+    expect(screen.getByText(cards[1].word)).toBeTruthy();
+  });
+
+  it('warns if both stores fail and clears the warning after a successful retry', async () => {
+    vi.useFakeTimers();
+    const setter = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('full'); });
+    await act(async () => { render(<App />); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    setter.mockRestore();
+    fireEvent.click(screen.getByText('Thử lưu lại'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(screen.queryByText('Thử lưu lại')).toBeNull();
+    expect(localStorage.getItem(STORAGE_KEY)).toBeTruthy();
+  });
+
+  it('refreshes due cards and resets daily progress at local midnight while open', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 10, 7, 23, 59, 58));
+    const initial = createDefaultState();
+    initial.stats.dailyMinutesDone = 22;
+    initial.cards = [{ ...cards[0], state: 'review', due: Date.now() + 1000 }];
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...initial, updatedAt: 1 }));
+    await act(async () => { render(<App />); });
+    expect(document.body.textContent).toContain('0 đến hạn');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1100); });
+    expect(document.body.textContent).toContain('1 đến hạn');
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).stats.dailyMinutesDone).toBe(0);
+  });
+
+  it('restores a pending snooze on restart and respects the daily cap', async () => {
+    vi.useFakeTimers();
+    const initial = createDefaultState();
+    initial.settings.vocabNotifications = { ...initial.settings.vocabNotifications, quietStartHour: 0, quietEndHour: 0, dailyCap: 1 };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...initial, updatedAt: 100, snooze: { cardId: cards[2].id, until: Date.now()+1000 } }));
+    const view = render(<App />);
+    await act(async () => {});
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(screen.queryByRole('dialog')?.getAttribute('aria-label')).toContain(cards[2].word);
+    fireEvent.click(screen.getByText('Nhắc lại sau 10 phút'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+    expect(JSON.parse(localStorage.getItem(STORAGE_KEY)!).snooze.cardId).toBe(cards[2].id);
+    view.unmount();
+    await act(async () => { render(<App />); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(601000); });
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 });

@@ -85,6 +85,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   useEffect(() => () => launchAbortRef.current?.abort(), []);
+  const [pendingProfile, setPendingProfile] = useState<'clean' | 'reset' | TEnglishState | null>(null);
+  const importSeq = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [vieneuStatus, setVieneuStatus] = useState<{
     state: 'idle' | 'checking' | 'ok' | 'error';
@@ -324,11 +326,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    const seq = ++importSeq.current;
+    setPendingProfile(null);
     try {
+      if (file.size > 50 * 1024 * 1024) throw new Error('Bản sao vượt quá 50 MB.');
       const text = await file.text();
+      if (seq !== importSeq.current) return;
       const imported = importStateBackup(text);
-      onImportBackup?.(imported);
-      onShowToast('Đã khôi phục toàn bộ tiến độ học tập từ Backup JSON.');
+      setPendingProfile(imported);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'File backup không hợp lệ';
       onShowToast(`Không thể nhập Backup: ${msg}`);
@@ -418,7 +423,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div>
             <b style={{ fontSize: 15 }}>Giọng đọc Song ngữ Hybrid &amp; VieNeu 48kHz trên máy</b>
             <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-              Khuyên dùng <b>Hybrid</b>: Giọng Anh/Mỹ bản xứ chuẩn IPA cho tiếng Anh + <b>VieNeu v3 Turbo (108 giọng 48kHz)</b> cho tiếng Việt
+              Khuyên dùng <b>Hybrid</b>: Giọng Anh/Mỹ bản xứ chuẩn IPA cho tiếng Anh + <b>VieNeu v3 Turbo (48 kHz)</b> cho tiếng Việt
             </div>
           </div>
           <div className="seg">
@@ -547,7 +552,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Khởi chạy VieNeu Direct 48kHz ngay trong macOS App (Không cần Tailscale)
               </div>
               <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
-                Tự chạy ONNX int8 từ ~/Developer/chua-vieneu-runtime kèm 108 giọng đọc cá nhân, khởi động ~3 giây
+                Chạy ONNX int8 từ ~/Developer/chua-vieneu-runtime và tự nạp danh sách giọng khi máy chủ sẵn sàng
               </div>
             </div>
             <div style={{ display: 'flex', gap: 6 }}>
@@ -629,7 +634,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             disabled={vieneuStatus.state === 'checking'}
             onClick={() => void handleCheckVieneu()}
           >
-            {vieneuStatus.state === 'checking' ? 'Đang kiểm tra...' : 'Kiểm tra kết nối & Nạp 108 giọng VieNeu'}
+            {vieneuStatus.state === 'checking' ? 'Đang kiểm tra...' : 'Kiểm tra kết nối & nạp giọng VieNeu'}
           </button>
           <button
             type="button"
@@ -1140,14 +1145,37 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </>
         )}
         {onCleanStart && (
-          <button type="button" className="gb" style={{ color: 'var(--cyan)' }} onClick={onCleanStart}>
+          <button type="button" className="gb" style={{ color: 'var(--cyan)' }} onClick={() => { importSeq.current++; setPendingProfile('clean'); }}>
             Bắt đầu Hồ sơ Mới (0 giờ · 0 Streak)
           </button>
         )}
-        <button type="button" className="gb" style={{ color: 'var(--rose)' }} onClick={onResetAll}>
+        <button type="button" className="gb" style={{ color: 'var(--rose)' }} onClick={() => { importSeq.current++; setPendingProfile('reset'); }}>
           Khôi phục dữ liệu mẫu mặc định
         </button>
       </div>
+      {pendingProfile && (
+        <section className="bento-card" aria-label="Xác nhận thay hồ sơ">
+          <b>{pendingProfile === 'clean' ? 'Bắt đầu hồ sơ mới' : pendingProfile === 'reset' ? 'Dùng dữ liệu mẫu' : 'Khôi phục bản sao'}</b>
+          {typeof pendingProfile === 'object' && (
+            <span>{pendingProfile.cards.length} thẻ · {pendingProfile.reviewHistory.length} lượt ôn · {Object.keys(pendingProfile.writingDrafts).length} bản nháp</span>
+          )}
+          <span>Thao tác này thay thế tiến độ hiện tại. Hãy xuất bản sao nếu muốn giữ lại dữ liệu cũ.</span>
+          {typeof pendingProfile === 'object' && <span>Giữ cấu hình AI và giọng đọc trên máy này.</span>}
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            <button type="button" className="gb" onClick={() => setPendingProfile(null)}>Hủy thay đổi</button>
+            <button type="button" className="pb" onClick={() => {
+              if (pendingProfile === 'clean') onCleanStart?.();
+              else if (pendingProfile === 'reset') onResetAll();
+              else {
+                onImportBackup?.({ ...pendingProfile, settings: { ...pendingProfile.settings,
+                  aiConfig: settings.aiConfig, ttsConfig: settings.ttsConfig } });
+                onShowToast('Đã khôi phục tiến độ từ bản sao.');
+              }
+              setPendingProfile(null);
+            }}>Xác nhận thay hồ sơ</button>
+          </div>
+        </section>
+      )}
     </div>
   );
 };

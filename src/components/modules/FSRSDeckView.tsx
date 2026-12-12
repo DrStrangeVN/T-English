@@ -146,7 +146,13 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
   const [editIpa, setEditIpa] = useState('');
   const [editCloze, setEditCloze] = useState('');
 
-  // Quiz Sprint & Speed Match Board shared counters
+  type QuizMode = 'scheduled' | 'mistakes' | 'weak' | 'retry';
+  const [quizMode, setQuizMode] = useState<QuizMode>('scheduled');
+  const [quizDeck, setQuizDeck] = useState('All');
+  const [roundIds, setRoundIds] = useState<string[]>([]);
+  const [missedIds, setMissedIds] = useState<string[]>([]);
+  const [matchScore, setMatchScore] = useState(0);
+  const [matchStreak, setMatchStreak] = useState(0);
   const [quizIdx, setQuizIdx] = useState(0);
   const [quizPicked, setQuizPicked] = useState<string | null>(null);
   const [quizScore, setQuizScore] = useState(0);
@@ -198,18 +204,50 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
     if (nextDueCard?.meaningVi) prefetchVieneuAudio(nextDueCard.meaningVi, 'vi-VN');
   }, [mode, currentCard?.id, currentCard?.meaningVi, nextDueCard?.id, nextDueCard?.meaningVi]);
 
-  const quizPool = useMemo(() => {
-    const eligible = cards.filter((c) => isCardQueueEligible(c));
-    const base = dueQueue.length >= 6 ? dueQueue : eligible;
-    return base.slice(0, 10);
-  }, [dueQueue, cards]);
+  const eligibleById = useMemo(() => new Map(cards.filter((c) => isCardQueueEligible(c)).map((c) => [c.id, c])), [cards]);
+  const startQuiz = (kind: QuizMode, deck = quizDeck) => {
+    const inDeck = (card: FsrsCard) => deck === 'All' || card.deck === deck;
+    const pool = [...eligibleById.values()].filter(inDeck);
+    let ids: string[];
+    if (kind === 'retry') {
+      ids = missedIds.filter((id) => eligibleById.has(id));
+    } else if (kind === 'mistakes') {
+      const now = Date.now();
+      const recent = reviewHistory.filter((r) => r.rating === 1 && r.reviewedAt <= now && r.reviewedAt >= now - 7 * 86_400_000);
+      const allowed = new Set(pool.map((c) => c.id));
+      ids = [...new Set(recent.sort((a, b) => b.reviewedAt - a.reviewedAt).map((r) => r.cardId).filter((id) => allowed.has(id)))];
+    } else if (kind === 'weak') {
+      ids = pool.filter((c) => c.lapses > 0 || c.state === 'relearning')
+        .sort((a, b) => b.lapses - a.lapses || a.due - b.due).map((c) => c.id);
+    } else {
+      ids = dueQueue.filter(inDeck).map((c) => c.id);
+    }
+    setMode('quiz');
+    setQuizMode(kind);
+    setQuizDeck(deck);
+    setRoundIds(ids.slice(0, 10));
+    setQuizIdx(0);
+    setQuizPicked(null);
+    setQuizScore(0);
+    setQuizStreak(0);
+    setMissedIds([]);
+  };
+
+  // Keep answered positions fixed even if a review reorders the due queue.
+  const quizPool = useMemo(() => roundIds.slice(quizIdx).map((id) => eligibleById.get(id))
+    .filter((c): c is FsrsCard => Boolean(c)), [roundIds, quizIdx, eligibleById]);
+  const quizTotal = quizIdx + quizPool.length;
+  const activeQuizCard = quizPool[0] ?? null;
+  const questionId = activeQuizCard?.id;
+  useEffect(() => { setQuizPicked(null); }, [questionId]);
+  useEffect(() => { setRevealed(false); setRecallInput(''); }, [currentCard?.id]);
 
   // Snapshot a stable 6-card slice per round so live FSRS card updates or external adds never shift active board tiles
   const startMatchRound = useCallback(
     (roundNum: number) => {
       setMatchRoundCompleted(false);
       const pool = cards.filter((c) => isCardQueueEligible(c));
-      const activePool = pool.length > 0 ? pool : cards;
+      const activePool = pool;
       if (activePool.length === 0) {
         setMatchBoardIds([]);
         return;
@@ -221,7 +259,6 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
     [cards]
   );
 
-  const activeQuizCard = quizPool[quizIdx % Math.max(1, quizPool.length)] ?? null;
   const quizChoices = useMemo(
     () => (activeQuizCard ? buildVocabQuizChoices(activeQuizCard, cards) : []),
     [activeQuizCard, cards]
@@ -449,7 +486,7 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
           <button type="button" className={mode === 'review' ? 'on' : ''} onClick={() => setMode('review')}>
             Ôn thẻ FSRS ({dueQueue.length})
           </button>
-          <button type="button" className={mode === 'quiz' ? 'on' : ''} onClick={() => setMode('quiz')}>
+          <button type="button" className={mode === 'quiz' ? 'on' : ''} onClick={() => startQuiz('scheduled')}>
             <IconZap size={12} />
             <span>Quiz Sprint</span>
           </button>
@@ -814,14 +851,15 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
             {!revealed ? (
               <button
                 type="button"
-                className="pb"
+                className="pb flip-card"
+                aria-keyshortcuts="Space"
                 style={{ height: 40, width: '100%' }}
                 onClick={() => {
                   setRevealed(true);
                   speakEnglish(currentCard.word);
                 }}
               >
-                Lật thẻ (<kbd style={{ color: '#fff', borderColor: 'rgba(255,255,255,0.35)' }}>Space</kbd>) xem Nghĩa, YouGlish &amp; Mẹo nhớ
+                Lật thẻ xem nghĩa <kbd aria-hidden="true">Space</kbd>
               </button>
             ) : (
               <>
@@ -990,7 +1028,7 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
               Chuyển sang <b>Quiz Sprint</b> để rèn phản xạ 4 đáp án, hoặc bật <b>Thông báo từ vựng</b> để ôn rải đều trong ngày.
             </div>
             <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap', justifyContent: 'center' }}>
-              <button type="button" className="pb" onClick={() => setMode('quiz')}>Chơi Quiz Sprint</button>
+              <button type="button" className="pb" onClick={() => startQuiz('scheduled')}>Chơi Quiz Sprint</button>
               <button
                 type="button"
                 className="gb"
@@ -1006,11 +1044,26 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
           </div>
         )
       ) : mode === 'quiz' ? (
-        /* MODE 2: ACTIVE VOCAB QUIZ SPRINT (4-Choice) */
-        activeQuizCard ? (
+        <section className="quiz-session" aria-label="Luyện từ theo phiên">
+          <div className="quiz-controls">
+            <div className="seg seg-wrap">
+              {([['scheduled', 'Ôn theo lịch'], ['mistakes', 'Sai 7 ngày'], ['weak', 'Hay quên']] as const).map(([kind, label]) => (
+                <button type="button" key={kind} aria-pressed={quizMode === kind}
+                  className={quizMode === kind ? 'on' : ''} onClick={() => startQuiz(kind)}>{label}</button>
+              ))}
+            </div>
+            <select className="input-field" aria-label="Bộ thẻ Quiz Sprint" value={quizDeck}
+              onChange={(e) => startQuiz(quizMode === 'retry' ? 'scheduled' : quizMode, e.target.value)}>
+              {decks.map((deck) => <option key={deck} value={deck}>{deck === 'All' ? 'Tất cả bộ thẻ' : deck}</option>)}
+            </select>
+          </div>
+          <span className="quiz-caption">{quizMode === 'scheduled'
+            ? 'Tối đa 10 câu. Mỗi đáp án cập nhật lịch ôn FSRS.'
+            : 'Luyện riêng · Giữ nguyên lịch ôn và XP.'}</span>
+          {activeQuizCard ? (
           <div className="bento-card-hero" style={{ maxWidth: 780, width: '100%', margin: '0 auto', gap: 16 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-              <span className="pill-stat cyan">Quiz Sprint · Câu {(quizIdx % quizPool.length) + 1}/{quizPool.length}</span>
+              <span className="pill-stat cyan">Quiz Sprint · Câu {quizIdx + 1}/{quizTotal}</span>
               <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
                 <span className="pill-stat green">Đúng: {quizScore}</span>
                 <span className="pill-stat amber">Combo: {quizStreak}x</span>
@@ -1059,11 +1112,12 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
                         playSuccessSound();
                         setQuizScore((s) => s + 1);
                         setQuizStreak((s) => s + 1);
-                        onRateCard(activeQuizCard.id, 3);
+                        if (quizMode === 'scheduled') onRateCard(activeQuizCard.id, 3);
                       } else {
                         playErrorSound();
                         setQuizStreak(0);
-                        onRateCard(activeQuizCard.id, 1);
+                        setMissedIds((ids) => [...ids, activeQuizCard.id]);
+                        if (quizMode === 'scheduled') onRateCard(activeQuizCard.id, 1);
                       }
                     }}
                   >
@@ -1084,22 +1138,37 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
                   className="pb sm"
                   onClick={() => {
                     setQuizPicked(null);
+                    const nextCard = quizPool[1];
+                    setRoundIds((ids) => [...ids.slice(0, quizIdx), ...quizPool.map((card) => card.id)]);
                     setQuizIdx((i) => i + 1);
-                    const nextCard = quizPool[(quizIdx + 1) % quizPool.length];
                     if (nextCard) speakEnglish(nextCard.word);
                   }}
                 >
-                  Câu tiếp theo →
+                  {quizPool.length > 1 ? 'Câu tiếp theo →' : 'Xem kết quả'}
                 </button>
               </div>
             )}
           </div>
         ) : (
-          <div className="bento-card" style={{ padding: 28, textAlign: 'center', alignItems: 'center' }}>
-            <div style={{ fontSize: 15, fontWeight: 680 }}>Kho thẻ đang trống</div>
-            <div style={{ fontSize: 13, color: 'var(--muted)' }}>Thêm ít nhất 1 thẻ FSRS để bắt đầu Quiz Sprint.</div>
+          <div className="bento-card quiz-result" role="status">
+            {quizIdx > 0 ? (
+              <>
+                <b>Đúng {quizScore}/{quizIdx}</b>
+                {missedIds.map((id) => {
+                  const card = eligibleById.get(id);
+                  return card && <div key={id}><strong>{card.word}</strong> · {card.meaningVi}</div>;
+                })}
+                {missedIds.some((id) => eligibleById.has(id)) && (
+                  <button type="button" className="pb" onClick={() => startQuiz('retry')}>
+                    Luyện lại {missedIds.filter((id) => eligibleById.has(id)).length} câu sai
+                  </button>
+                )}
+              </>
+            ) : <b>{quizMode === 'mistakes' ? 'Chưa có thẻ chấm Again trong 7 ngày qua.' : 'Không có thẻ phù hợp trong bộ này.'}</b>}
+            <button type="button" className="gb" onClick={() => startQuiz('scheduled')}>Bắt đầu lượt mới</button>
           </div>
-        )
+        )}
+        </section>
       ) : mode === 'match' ? (
         /* MODE 3: SPEED MATCH BOARD (Decomposed + Persisted Record + 5-Min Sprint) */
         <FSRSMatchBoard
@@ -1107,13 +1176,13 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
           matchRound={matchRound}
           matchBoardIds={matchBoardIds}
           persistedBestSec={matchBestSec}
-          quizScore={quizScore}
-          quizStreak={quizStreak}
+          quizScore={matchScore}
+          quizStreak={matchStreak}
           onScoreIncrement={() => {
-            setQuizScore((s) => s + 1);
-            setQuizStreak((s) => s + 1);
+            setMatchScore((s) => s + 1);
+            setMatchStreak((s) => s + 1);
           }}
-          onStreakReset={() => setQuizStreak(0)}
+          onStreakReset={() => setMatchStreak(0)}
           onRateCard={onRateCard}
           onStartRound={(nextRound) => {
             setMatchRound(nextRound);

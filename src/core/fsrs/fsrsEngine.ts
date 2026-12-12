@@ -384,8 +384,9 @@ export function getSchedulingOptions(
 export function forecastWorkload(cards: FsrsCard[], days = 30, now = Date.now()): ForecastPoint[] {
   const points: ForecastPoint[] = [];
   for (let d = 0; d < days; d++) {
-    const dayStart = now + d * MS_PER_DAY;
-    const dayEnd = dayStart + MS_PER_DAY;
+    const boundary = new Date(now);
+    const dayStart = boundary.setHours(d * 24, 0, 0, 0);
+    const dayEnd = boundary.setDate(boundary.getDate() + 1);
     let dueCount = 0;
     let rSum = 0;
     let rCount = 0;
@@ -396,12 +397,10 @@ export function forecastWorkload(cards: FsrsCard[], days = 30, now = Date.now())
         if (d === 0) dueCount += 1;
         continue;
       }
-      if (d === 0 && c.due <= dayEnd) {
-        dueCount += 1;
-      } else if (d > 0 && c.due >= dayStart && c.due < dayEnd) {
+      if ((d === 0 || c.due >= dayStart) && c.due < dayEnd) {
         dueCount += 1;
       }
-      const elapsed = Math.max(0, (dayStart - (c.lastReview ?? now)) / MS_PER_DAY);
+      const elapsed = Math.max(0, (Math.max(now, dayStart) - (c.lastReview ?? now)) / MS_PER_DAY);
       rSum += computeRetrievability(elapsed, c.stability);
       rCount += 1;
     }

@@ -69,8 +69,8 @@ export const FSRSMatchBoard: React.FC<FSRSMatchBoardProps> = ({
   const matchBoardCards = useMemo(() => {
     if (matchBoardIds.length > 0) {
       const byId = new Map(cards.map((c) => [c.id, c]));
-      const resolved = matchBoardIds.map((id) => byId.get(id)).filter((c): c is FsrsCard => Boolean(c));
-      if (resolved.length > 0) return resolved;
+      const resolved = matchBoardIds.map((id) => byId.get(id)).filter((c): c is FsrsCard => !!c && isCardQueueEligible(c));
+      return resolved;
     }
     const eligible = cards.filter((c) => isCardQueueEligible(c));
     if (eligible.length === 0) return [];
@@ -103,7 +103,7 @@ export const FSRSMatchBoard: React.FC<FSRSMatchBoardProps> = ({
   const sprintExpired = sprint5Min && sprintRemaining <= 0;
 
   useEffect(() => {
-    if (matchBoardCards.length > 0 && activeMatchedCount >= matchBoardCards.length) return;
+    if (activeMatchedCount >= matchBoardCards.length) return;
     if (sprintExpired) return;
     const id = window.setInterval(() => {
       setMatchSeconds((s) => s + 1);

@@ -48,34 +48,34 @@ clang++ \
   "$ROOT_DIR/macos-host/TEnglishApp.mm" \
   -o "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
-
+codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
 echo "Built macOS app bundle at: $APP_BUNDLE"
 
+install_bundle() (
+  source="$1" destination="$2/T-English.app"
+  stage="$(mktemp -d "$2/.tenglish-install.XXXXXXXX")"
+  # Keep the old bundle on the same volume until the verified copy is in place.
+  trap 'if [[ -d "$stage/previous.app" && ! -e "$destination" ]]; then
+          mv "$stage/previous.app" "$destination" || exit 1
+        fi
+        rm -rf "$stage"' EXIT
+  ditto "$source" "$stage/new.app"
+  codesign --verify --deep --strict "$stage/new.app"
+  if [[ -e "$destination" ]]; then
+    mv "$destination" "$stage/previous.app"
+  fi
+  mv "$stage/new.app" "$destination"
+)
+
+INSTALL_DIR="/Applications"
+if [ ! -w "$INSTALL_DIR" ]; then
+  INSTALL_DIR="$HOME/Applications"
+  mkdir -p "$INSTALL_DIR"
+fi
+install_bundle "$APP_BUNDLE" "$INSTALL_DIR"
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 if [ -x "$LSREGISTER" ]; then
-  "$LSREGISTER" -f -r "$APP_BUNDLE" >/dev/null 2>&1 || true
+  "$LSREGISTER" -f -r "$INSTALL_DIR/$APP_NAME.app" >/dev/null 2>&1 || true
 fi
-
-if [ -w "/Applications" ]; then
-  rm -rf "/Applications/$APP_NAME.app"
-  cp -R "$APP_BUNDLE" "/Applications/$APP_NAME.app"
-  touch "/Applications/$APP_NAME.app"
-  if [ -x "$LSREGISTER" ]; then
-    "$LSREGISTER" -f -r "/Applications/$APP_NAME.app" >/dev/null 2>&1 || true
-  fi
-  qlmanage -r cache >/dev/null 2>&1 || true
-  killall Dock >/dev/null 2>&1 || true
-  echo "Installed to: /Applications/$APP_NAME.app"
-else
-  mkdir -p "$HOME/Applications"
-  rm -rf "$HOME/Applications/$APP_NAME.app"
-  cp -R "$APP_BUNDLE" "$HOME/Applications/$APP_NAME.app"
-  touch "$HOME/Applications/$APP_NAME.app"
-  if [ -x "$LSREGISTER" ]; then
-    "$LSREGISTER" -f -r "$HOME/Applications/$APP_NAME.app" >/dev/null 2>&1 || true
-  fi
-  qlmanage -r cache >/dev/null 2>&1 || true
-  killall Dock >/dev/null 2>&1 || true
-  echo "Installed to: $HOME/Applications/$APP_NAME.app"
-fi
+echo "Installed to: $INSTALL_DIR/$APP_NAME.app"

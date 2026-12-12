@@ -52,7 +52,8 @@ export function pickNextNotificationCard(
     config.deckFilter && config.deckFilter !== 'All'
       ? eligibleCards.filter((c) => c.deck === config.deckFilter)
       : eligibleCards;
-  const basePool = deckPool.length > 0 ? deckPool : eligibleCards;
+  if (!deckPool.length) return null;
+  const basePool = deckPool;
 
   let candidates: FsrsCard[] = [];
   if (config.source === 'due') {
@@ -107,7 +108,7 @@ export function buildVocabQuizChoices(
 
   // Prefer same CEFR or same deck distractors for higher pedagogical quality
   const rankedPool = [...allCards]
-    .filter((c) => c.id !== target.id)
+    .filter((c) => c.id !== target.id && isCardQueueEligible(c))
     .sort((a, b) => {
       const scoreA = (a.deck === target.deck ? 2 : 0) + (a.cefr === target.cefr ? 1 : 0);
       const scoreB = (b.deck === target.deck ? 2 : 0) + (b.cefr === target.cefr ? 1 : 0);
@@ -134,8 +135,9 @@ export function buildVocabQuizChoices(
     'Khả năng thích ứng linh hoạt với hoàn cảnh mới',
     'Mối liên hệ mật thiết giữa các yếu tố cốt lõi',
   ];
-  while (distractors.length < 3) {
-    const fb = fallbackMeanings[distractors.length] ?? 'Nghĩa tham khảo khác';
+  for (const fb of [...fallbackMeanings, 'Một thói quen trong sinh hoạt hằng ngày']) {
+    if (distractors.length === 3) break;
+    if (usedMeanings.has(fb.toLowerCase())) continue;
     distractors.push({
       ...target,
       id: `fallback-${distractors.length}`,

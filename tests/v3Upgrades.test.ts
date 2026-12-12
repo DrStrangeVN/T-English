@@ -298,7 +298,10 @@ describe('Snapshot ordering and persistent IndexedDB connection', () => {
           objectStore: () => ({
             get: () => {
               const req = { result: record, onsuccess: () => {}, onerror: () => {} };
-              queueMicrotask(() => req.onsuccess());
+              queueMicrotask(() => {
+                req.onsuccess();
+                queueMicrotask(() => tx.oncomplete());
+              });
               return req;
             },
             put: (value: unknown) => {
@@ -318,6 +321,8 @@ describe('Snapshot ordering and persistent IndexedDB connection', () => {
     vi.stubGlobal('indexedDB', { open });
     expect(await Promise.all([loadStateFromIdb(), loadStateFromIdb()])).toEqual([{ updatedAt: 42 }, { updatedAt: 42 }]);
     expect(await saveStateToIdb({ updatedAt: 99 })).toBe(true);
+    expect(await loadStateFromIdb()).toEqual({ updatedAt: 99 });
+    await saveStateToIdb({ updatedAt: 55 });
     expect(await loadStateFromIdb()).toEqual({ updatedAt: 99 });
     expect(open).toHaveBeenCalledTimes(1);
     expect(close).not.toHaveBeenCalled();
@@ -378,7 +383,14 @@ describe('macOS native host regression harness', () => {
 #define main TEnglishProductionMain
 #import "${hostPath}"
 #undef main
+@interface TestFrame : NSObject
+@property (nonatomic) BOOL isMainFrame;
+@property (nonatomic, strong) NSURLRequest *request;
+@end
+@implementation TestFrame
+@end
 @interface TestMessage : NSObject
+@property (nonatomic, strong) TestFrame *frameInfo;
 @property (nonatomic, strong) NSDictionary *payload;
 @end
 @implementation TestMessage
@@ -442,6 +454,17 @@ int main() {
 
     delegate.glassMode = @"balanced";
     TestMessage *message = [TestMessage new];
+    message.frameInfo = [TestFrame new];
+    message.payload = @{@"theme": @"light"};
+    message.frameInfo.isMainFrame = YES;
+    message.frameInfo.request = [NSURLRequest requestWithURL:[NSURL URLWithString:@"https://example.org/"]];
+    [delegate userContentController:nil didReceiveScriptMessage:(WKScriptMessage *)message];
+    check(delegate.appearanceCalls == 0, "foreign page changed appearance");
+    message.frameInfo.isMainFrame = NO;
+    message.frameInfo.request = [NSURLRequest requestWithURL:[NSURL URLWithString:@"tenglish://app/index.html"]];
+    [delegate userContentController:nil didReceiveScriptMessage:(WKScriptMessage *)message];
+    check(delegate.appearanceCalls == 0, "iframe changed appearance");
+    message.frameInfo.isMainFrame = YES;
     message.payload = @{@"theme": @"dark", @"glass": @"balanced", @"reduceTransparency": @NO, @"statusSummary": @"one"};
     [delegate userContentController:nil didReceiveScriptMessage:(WKScriptMessage *)message];
     message.payload = @{@"statusSummary": @"two"};

@@ -1,6 +1,6 @@
 {
   "name": "t-english",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "private": true,
   "type": "module",
   "description": "T-English — Next-gen AI English Learning Super App for macOS and iPhone with Minimal Specular Liquid Glass UI",
@@ -13,6 +13,9 @@
     "mcp": "node mcp-server/t-english-mcp.mjs",
     "build:macos": "npm run build && bash macos-host/build-macos.sh",
     "sync:ios": "npm run build && npx cap sync ios"
+  },
+  "overrides": {
+    "@capacitor/cli": { "tar": "^8.1.7" }
   },
   "dependencies": {
     "react": "^19.0.0",

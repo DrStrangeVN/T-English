@@ -73,7 +73,8 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
 
   const recSessionRef = useRef<SpeechRecognitionSession | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const recordedChunksRef = useRef<Blob[]>([]);
+  const captureId = useRef(0);
+  const captureActive = useRef(false);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const pitchSamplesRef = useRef<number[]>([]);
@@ -168,6 +169,7 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      captureActive.current = false;
       stopSpeaking();
       if (loopTimerRef.current) window.clearTimeout(loopTimerRef.current);
       if (pitchTimerRef.current) window.clearInterval(pitchTimerRef.current);
@@ -185,6 +187,7 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
   }, []);
 
   const stopRecordingAndScore = (finalTranscript: string) => {
+    captureActive.current = false;
     recSessionRef.current?.stop();
     recSessionRef.current = null;
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
@@ -243,29 +246,33 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
     setRecordingNote('');
     setSpokenText('');
     pitchSamplesRef.current = [];
+    const id = ++captureId.current;
+    captureActive.current = true;
+    const active = () => mountedRef.current && captureActive.current && captureId.current === id;
     setIsRecording(true);
 
     try {
       if (navigator.mediaDevices?.getUserMedia) {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        if (!mountedRef.current) {
+        if (!active()) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
         streamRef.current = stream;
         if (typeof MediaRecorder !== 'undefined') {
           try {
-            recordedChunksRef.current = [];
+            const chunks: Blob[] = [];
             const mimeType = ['audio/mp4', 'audio/webm;codecs=opus'].find(
               (type) => MediaRecorder.isTypeSupported?.(type)
             );
             const mr = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
             mr.ondataavailable = (ev) => {
-              if (ev.data && ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+              if (ev.data && ev.data.size > 0) chunks.push(ev.data);
             };
             mr.onstop = () => {
-              if (recordedChunksRef.current.length > 0 && typeof URL !== 'undefined') {
-                const blob = new Blob(recordedChunksRef.current, { type: mr.mimeType || recordedChunksRef.current[0]?.type || '' });
+              if (!mountedRef.current || captureId.current !== id) return;
+              if (chunks.length > 0 && typeof URL !== 'undefined') {
+                const blob = new Blob(chunks, { type: mr.mimeType || chunks[0]?.type || '' });
                 const nextUrl = URL.createObjectURL(blob);
                 if (!mountedRef.current) { URL.revokeObjectURL(nextUrl); return; }
                 if (recordedUrlRef.current) URL.revokeObjectURL(recordedUrlRef.current);
@@ -301,18 +308,19 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
         }, 80);
       }
     } catch {
-      setMicNote('Không truy cập được micro vật lý — hãy nhập câu đọc thử vào ô bên dưới để kiểm tra.');
+      if (!active()) return;
+      if (!streamRef.current) setMicNote('Không truy cập được micro vật lý — hãy nhập câu đọc thử vào ô bên dưới để kiểm tra.');
     }
 
     const session = startSpeechCapture({
-      onInterim: (txt) => { if (mountedRef.current) setSpokenText(txt); },
+      onInterim: (txt) => { if (active()) setSpokenText(txt); },
       onFinal: (txt) => {
-        if (!mountedRef.current) return;
+        if (!active()) return;
         setSpokenText(txt);
         stopRecordingAndScore(txt);
       },
       onError: (err) => {
-        if (mountedRef.current) setMicNote(`Nhận diện lời nói: ${err}`);
+        if (active()) setMicNote(`Nhận diện lời nói: ${err}`);
       },
     });
     recSessionRef.current = session;

@@ -120,7 +120,7 @@ const TAB_META: Record<
     label: 'Dashboard',
     title: 'Learning Studio',
     subtitle: 'Phiên học hôm nay · 6 kỹ năng · Known Words · MCP v5',
-    badge: 'v5.0',
+    badge: 'v5.1',
   },
   curriculum: {
     label: 'Lộ trình CEFR',
@@ -309,8 +309,9 @@ export const App: React.FC = () => {
   const mcpSyncTimerRef = useRef<number | null>(null);
   const lastMcpStructuralDigestRef = useRef<string>('');
   const lastNotifyAtRef = useRef<number>(state.notificationHistory[0]?.notifiedAt ?? Date.now());
-  const snoozeUntilRef = useRef(0);
-  const snoozedCardIdRef = useRef<string | null>(null);
+  const [saveFailed, setSaveFailed] = useState(false);
+  const [queueEpoch, setQueueEpoch] = useState(0);
+  const queueCards = useMemo(() => queueEpoch ? state.cards.slice() : state.cards, [state.cards, queueEpoch]);
   const stateRef = useRef(state);
   stateRef.current = state;
 
@@ -349,13 +350,47 @@ export const App: React.FC = () => {
     return () => { mounted = false; hydratedRef.current = false; };
   }, []);
 
+  // Wake at the next due date, unbury time or local midnight, including after Mac sleep.
+  useEffect(() => {
+    if (!hydrated) return;
+    const now = Date.now();
+    const midnight = new Date(now);
+    midnight.setHours(24, 0, 0, 0);
+    let wakeAt = midnight.getTime();
+    for (const card of state.cards) {
+      if (card.suspended) continue;
+      if (card.buriedUntil && card.buriedUntil > now) wakeAt = Math.min(wakeAt, card.buriedUntil);
+      if (card.state !== 'new' && card.due > now) wakeAt = Math.min(wakeAt, card.due);
+    }
+    const refresh = () => {
+      if (Date.now() < wakeAt && stateRef.current.stats.lastActiveDate === getTodayIsoDate()) return;
+      setQueueEpoch((v) => v + 1);
+      if (stateRef.current.stats.lastActiveDate !== getTodayIsoDate()) {
+        setState((prev) => ({ ...prev, stats: {
+          ...prev.stats, lastActiveDate: getTodayIsoDate(), dailyMinutesDone: 0, completedDailySteps: [],
+          streakDays: computeRealStreakDays(prev.stats.dailyActivityLog),
+        } }));
+        setLastRatedSnapshot(null);
+      }
+    };
+    const timer = window.setTimeout(refresh, wakeAt - now);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [hydrated, state.cards, queueEpoch, setState]);
+
   // Split persistence: localStorage + IDB + Popover sync at 350ms
   useEffect(() => {
     if (!hydrated) return;
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
-      saveState(state);
-      notifyMacStateSync();
+      void saveState(state).then((saved) => {
+        if (!hydratedRef.current || stateRef.current !== state) return;
+        setSaveFailed(!saved);
+        if (saved) notifyMacStateSync();
+      });
     }, 350);
     return () => {
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
@@ -382,17 +417,25 @@ export const App: React.FC = () => {
   useEffect(() => {
     const flush = () => { if (hydratedRef.current) saveState(stateRef.current); };
     window.addEventListener('beforeunload', flush);
-    return () => window.removeEventListener('beforeunload', flush);
+    window.addEventListener('pagehide', flush);
+    return () => {
+      window.removeEventListener('beforeunload', flush);
+      window.removeEventListener('pagehide', flush);
+    };
   }, []);
 
   useEffect(() => {
-    const handleExternalSync = () => {
-      const incoming = loadState();
-      setSnapshot((cur) => {
-        if (incoming.updatedAt <= cur.updatedAt) return cur;
-        lastNotifyAtRef.current = incoming.notificationHistory[0]?.notifiedAt ?? lastNotifyAtRef.current;
-        return incoming;
-      });
+    let mounted = true;
+    const handleExternalSync = async () => {
+      const local = loadState();
+      const durable = await loadStateFromIdb<TEnglishState>();
+      if (!mounted) return;
+      const incoming = durable && Array.isArray(durable.cards) && durable.updatedAt > local.updatedAt
+        ? hydrateState(durable) : local;
+      if (incoming.updatedAt <= stateRef.current.updatedAt) return;
+      lastNotifyAtRef.current = incoming.notificationHistory[0]?.notifiedAt ?? Date.now();
+      setLastRatedSnapshot(null);
+      setSnapshot((cur) => incoming.updatedAt > cur.updatedAt ? incoming : cur);
     };
     const onStorage = (e: StorageEvent) => {
       if (e.key === null || e.key === STORAGE_KEY) {
@@ -402,6 +445,7 @@ export const App: React.FC = () => {
     window.addEventListener('storage', onStorage);
     window.addEventListener('tenglish-sync', handleExternalSync);
     return () => {
+      mounted = false;
       window.removeEventListener('storage', onStorage);
       window.removeEventListener('tenglish-sync', handleExternalSync);
     };
@@ -431,7 +475,7 @@ export const App: React.FC = () => {
     body.classList.toggle('native-macos', isNativeMac);
 
     const now = Date.now();
-    const dueCount = state.cards.filter(
+    const dueCount = queueCards.filter(
       (c) => isCardQueueEligible(c, now) && (c.state === 'new' || c.due <= now)
     ).length;
     const statusSummary = `${state.stats.streakDays}d streak · ${dueCount} due · CEFR ${state.stats.cefrLevel}`;
@@ -445,7 +489,7 @@ export const App: React.FC = () => {
         statusSummary,
       });
     }
-  }, [state.settings, state.cards, state.stats.streakDays, state.stats.cefrLevel, sidebarCollapsed, mobileDrawerOpen]);
+  }, [state.settings, queueCards, state.stats.streakDays, state.stats.cefrLevel, sidebarCollapsed, mobileDrawerOpen]);
 
   const handleRateCard = useCallback(
     (
@@ -616,6 +660,7 @@ export const App: React.FC = () => {
       }
       setState((prev) => ({
         ...prev,
+        snooze: prev.snooze?.cardId === card.id ? undefined : prev.snooze,
         notificationHistory: [
           {
             id: `vn-${now}-${Math.random().toString(36).slice(2, 5)}`,
@@ -627,7 +672,7 @@ export const App: React.FC = () => {
             outcome: 'pending' as const,
           },
           ...prev.notificationHistory,
-        ].slice(0, 80),
+        ].slice(0, 500),
       }));
 
       if (cfg.useNativeHud) {
@@ -651,34 +696,36 @@ export const App: React.FC = () => {
   );
 
   const snoozeCard = useCallback((cardId: string) => {
-    snoozedCardIdRef.current = cardId;
-    snoozeUntilRef.current = Date.now() + 10 * 60_000;
+    const until = Date.now() + 10 * 60_000;
+    setState((prev) => ({ ...prev, snooze: { cardId, until } }));
     setActiveNotifCard(null);
     showToast('Sẽ nhắc lại từ vựng sau 10 phút');
-  }, [showToast]);
+  }, [showToast, setState]);
 
-  // The snooze deadline takes precedence over the regular notification interval.
   useEffect(() => {
     if (isMenuBarUrlMode || !hydrated) return;
-    const id = window.setInterval(() => {
-      if (snoozedCardIdRef.current) {
-        if (Date.now() >= snoozeUntilRef.current) {
-          const cardId = snoozedCardIdRef.current;
-          snoozedCardIdRef.current = null;
-          snoozeUntilRef.current = 0;
-          triggerVocabNotification(true, cardId);
-        }
+    const cfg = state.settings.vocabNotifications;
+    if (!cfg.enabled) return;
+    let timer: number;
+    const check = () => {
+      const cur = stateRef.current;
+      const now = Date.now();
+      const next = cur.snooze?.until ?? (lastNotifyAtRef.current + Math.max(1, cfg.intervalMinutes) * 60_000);
+      if (now < next) {
+        timer = window.setTimeout(check, Math.min(next - now, 2_147_483_647));
         return;
       }
-      const cfg = stateRef.current.settings.vocabNotifications;
-      if (!cfg.enabled) return;
-      const intervalMs = Math.max(1, cfg.intervalMinutes) * 60_000;
-      if (Date.now() - lastNotifyAtRef.current >= intervalMs) {
-        triggerVocabNotification(false);
+      if (cur.snooze && !cur.cards.some((c) => c.id === cur.snooze?.cardId && isCardQueueEligible(c, now))) {
+        setState((prev) => ({ ...prev, snooze: undefined }));
+        return;
       }
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [isMenuBarUrlMode, hydrated, triggerVocabNotification]);
+      triggerVocabNotification(false, cur.snooze?.cardId);
+      // Retry blocked reminders at the next minute boundary while quiet hours or the cap apply.
+      timer = window.setTimeout(check, 60_000 - now % 60_000);
+    };
+    timer = window.setTimeout(check, Math.max(0, Math.min(1000, (state.snooze?.until ?? Infinity) - Date.now())));
+    return () => window.clearTimeout(timer);
+  }, [isMenuBarUrlMode, hydrated, triggerVocabNotification, state.snooze, state.settings.vocabNotifications, state.notificationHistory, setState]);
 
   // Listen for actions clicked inside the Native macOS Floating Glass Vocab HUD (full 1..4 ratings, quiz outcomes & next chaining)
   useEffect(() => {
@@ -916,15 +963,23 @@ export const App: React.FC = () => {
 
   const dueCount = useMemo(() => {
     const now = Date.now();
-    return state.cards.filter(
+    return queueCards.filter(
       (c) => isCardQueueEligible(c, now) && (c.state === 'new' || c.due <= now)
     ).length;
-  }, [state.cards]);
+  }, [queueCards]);
 
   const notificationsToday = useMemo(
     () => countNotificationsToday(state.notificationHistory),
-    [state.notificationHistory]
+    [state.notificationHistory, queueEpoch]
   );
+
+  const replaceProfile = (next: TEnglishState) => {
+    stopSpeaking();
+    setLastRatedSnapshot(null);
+    setActiveNotifCard(null);
+    lastNotifyAtRef.current = next.notificationHistory[0]?.notifiedAt ?? Date.now();
+    setState(next);
+  };
 
   const handleUpdateSettings = (patch: Partial<AppSettings>) => {
     setState((prev) => ({
@@ -1251,7 +1306,7 @@ export const App: React.FC = () => {
         }
       >
         <MenuBarPopover
-          cards={state.cards}
+          cards={queueCards}
           dailyMinutesDone={state.stats.dailyMinutesDone}
           dailyGoalMinutes={state.settings.dailyGoalMinutes}
           streakDays={state.stats.streakDays}
@@ -1276,6 +1331,13 @@ export const App: React.FC = () => {
 
   const appShell = (
     <div className="shell">
+      {saveFailed && (
+        <div className="save-warning" role="alert">
+          Chưa lưu được tiến độ. Hãy xuất bản sao trước khi đóng ứng dụng.
+          <button type="button" className="gb sm" onClick={() => navigateTo('settings')}>Mở cài đặt</button>
+          <button type="button" className="gb sm" onClick={() => setState((prev) => prev)}>Thử lưu lại</button>
+        </div>
+      )}
       <div className="drawer-scrim" onClick={() => setMobileDrawerOpen(false)} aria-hidden="true" />
 
       <aside className="side" aria-label="Điều hướng chính">
@@ -1284,7 +1346,7 @@ export const App: React.FC = () => {
             <IconLogo size={28} />
           </div>
           <b>T-English</b>
-          <span className="ver-pill">v5.0</span>
+          <span className="ver-pill">v5.1</span>
           <button
             type="button"
             className="sb-collapse"
@@ -1402,7 +1464,7 @@ export const App: React.FC = () => {
             >
               {activeTab === 'dashboard' && (
                 <DashboardView
-                  cards={state.cards}
+                  cards={queueCards}
                   stats={state.stats}
                   dailyGoalMinutes={state.settings.dailyGoalMinutes}
                   vocabNotifications={state.settings.vocabNotifications}
@@ -1655,7 +1717,7 @@ export const App: React.FC = () => {
 
               {activeTab === 'fsrs' && (
                 <FSRSDeckView
-                  cards={state.cards}
+                  cards={queueCards}
                   reviewHistory={state.reviewHistory}
                   desiredRetention={state.settings.desiredRetention}
                   matchBestSec={state.stats.matchBestSec ?? null}
@@ -1818,16 +1880,16 @@ export const App: React.FC = () => {
                   cards={state.cards}
                   fullState={state}
                   onUpdateSettings={handleUpdateSettings}
-                  onImportBackup={(imported) => setState(imported)}
+                  onImportBackup={replaceProfile}
                   onShowToast={showToast}
                   onTriggerVocabNotifyNow={() => triggerVocabNotification(true)}
                   onCleanStart={() => {
-                    setState(createCleanStartState());
+                    replaceProfile(createCleanStartState());
                     showToast('Đã tạo hồ sơ học tập mới (0 giờ, 0 streak) sẵn sàng từ đầu!');
                   }}
                   onResetAll={() => {
-                    setState(createDefaultState());
-                    showToast('Đã khôi phục toàn bộ dữ liệu mẫu T-English v5.0');
+                    replaceProfile(createDefaultState());
+                    showToast('Đã khôi phục toàn bộ dữ liệu mẫu T-English v5.1');
                   }}
                 />
               )}
@@ -1885,7 +1947,7 @@ export const App: React.FC = () => {
 
       {preview === 'auto' && (
         <FloatingMiniDock
-          cards={state.cards}
+          cards={queueCards}
           onAddStudyMinutes={addStudyMinutes}
           onShowToast={showToast}
         />

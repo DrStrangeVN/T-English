@@ -121,6 +121,7 @@ export interface StudyStats {
 
 export interface TEnglishState {
   updatedAt: number;
+  snooze?: { cardId: string; until: number };
   cards: FsrsCard[];
   settings: AppSettings;
   stats: StudyStats;
@@ -430,6 +431,8 @@ export function hydrateState(parsed: Partial<TEnglishState>): TEnglishState {
 
   return {
     updatedAt: Number.isFinite(parsed.updatedAt) ? Math.max(0, parsed.updatedAt!) : 0,
+    snooze: parsed.snooze && Number.isFinite(parsed.snooze.until) &&
+      mergedCards.some((c) => c.id === parsed.snooze?.cardId) ? parsed.snooze : undefined,
     cards: mergedCards,
     settings: {
       ...fallback.settings,
@@ -493,36 +496,36 @@ export function hydrateState(parsed: Partial<TEnglishState>): TEnglishState {
     customArticles: Array.isArray(parsed.customArticles) ? parsed.customArticles.slice(0, 30) : [],
     customScenarios: Array.isArray(parsed.customScenarios) ? parsed.customScenarios.slice(0, 20) : [],
     tutorSessions: parsed.tutorSessions && typeof parsed.tutorSessions === 'object' ? parsed.tutorSessions : {},
-    notificationHistory: Array.isArray(parsed.notificationHistory) ? parsed.notificationHistory.slice(0, 100) : [],
+    notificationHistory: Array.isArray(parsed.notificationHistory) ? parsed.notificationHistory.slice(0, 500) : [],
     reviewHistory: Array.isArray(parsed.reviewHistory) ? parsed.reviewHistory.slice(-1000) : [],
   };
 }
 
 export function loadState(): TEnglishState {
-  const fallback = createDefaultState();
-  if (typeof window === 'undefined' || !window.localStorage) {
-    return fallback;
-  }
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw) as Partial<TEnglishState>;
-    return hydrateState(parsed);
+    const raw = typeof window !== 'undefined' && window.localStorage?.getItem(STORAGE_KEY);
+    if (raw) return hydrateState(JSON.parse(raw));
   } catch {
-    return fallback;
+    // Storage can be disabled by the WebView. Hydration still checks IndexedDB.
   }
+  return createDefaultState();
 }
 
-export function saveState(state: TEnglishState): void {
-  const snapshot = { ...state, updatedAt: state.updatedAt || Date.now() };
-  if (typeof window !== 'undefined' && window.localStorage) {
-    try {
+export async function saveState(state: TEnglishState): Promise<boolean> {
+  const snapshot = state.updatedAt ? state : { ...state, updatedAt: Date.now() };
+  let localSaved = false;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw && JSON.parse(raw).updatedAt > snapshot.updatedAt) return true;
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
-    } catch {
-      // If localStorage hits 5MB quota, IndexedDB below still stores the full state safely
+      localSaved = true;
     }
+  } catch {
+    // IndexedDB can still store the full snapshot when localStorage is full.
   }
-  void saveStateToIdb(snapshot);
+  const durableSaved = await saveStateToIdb(snapshot);
+  return localSaved || durableSaved;
 }
 
 export function exportStateBackup(state: TEnglishState, includeSecrets = false): string {
@@ -552,6 +555,41 @@ export function importStateBackup(rawJson: string): TEnglishState {
 
   if (!candidate || typeof candidate !== 'object' || !Array.isArray(candidate.cards)) {
     throw new Error('Tệp backup JSON không hợp lệ hoặc thiếu danh sách thẻ FSRS.');
+  }
+  const stats = candidate.stats;
+  const notifications = candidate.settings?.vocabNotifications;
+  const invalidNumbers = (values: unknown[]) => values.some((n) => n !== undefined && !Number.isFinite(n));
+  if (invalidNumbers([stats?.immersionMinutes, stats?.dailyMinutesDone, stats?.typingWpmBest, stats?.xpTotal,
+      candidate.settings?.desiredRetention, candidate.settings?.dailyGoalMinutes, notifications?.intervalMinutes,
+      notifications?.dailyCap, notifications?.quietStartHour, notifications?.quietEndHour]) ||
+      [stats?.completedDailySteps, stats?.completedUnitIds].some((list) =>
+        list !== undefined && (!Array.isArray(list) || list.some((id) => typeof id !== 'string'))) ||
+      [stats?.pronunciationScores, stats?.dictationScores, stats?.writingBandHistory].some((list) =>
+        list !== undefined && (!Array.isArray(list) || invalidNumbers(list))) ||
+      [stats?.dailyActivityLog, stats?.phonemeMastery, stats?.wordFamiliarity].some((map) =>
+        map !== undefined && (!map || typeof map !== 'object' || Array.isArray(map) || invalidNumbers(Object.values(map))))) {
+    throw new Error('Tiến độ hoặc cài đặt học không hợp lệ.');
+  }
+  const ids = new Set<string>();
+  for (const [index, card] of candidate.cards.entries()) {
+    if (!card || typeof card.id !== 'string' || !card.id.trim() || ids.has(card.id) ||
+      ![card.word, card.ipa, card.pos, card.deck, card.meaningVi, card.meaningEn, card.clozeSentence,
+        card.clozeAnswer, card.translationVi, card.mnemonic, card.nuance, card.cefr].every((x) => typeof x === 'string') ||
+      !card.word.trim() || !['new', 'learning', 'review', 'relearning'].includes(card.state) ||
+      ![card.stability, card.difficulty, card.elapsedDays, card.scheduledDays, card.reps, card.lapses, card.due].every(Number.isFinite) ||
+      (card.lastReview !== null && !Number.isFinite(card.lastReview)) ||
+      ![card.collocations, card.wordFamily].every((v) => Array.isArray(v) && v.every((w) => typeof w === 'string'))) {
+      throw new Error(`Thẻ số ${index + 1} thiếu dữ liệu, sai định dạng hoặc trùng ID.`);
+    }
+    ids.add(card.id);
+  }
+  if (candidate.reviewHistory?.some((r) => !r || !Number.isFinite(r.reviewedAt) || ![1,2,3,4].includes(r.rating)) ||
+      candidate.notificationHistory?.some((n) => !n || !Number.isFinite(n.notifiedAt)) ||
+      candidate.customArticles?.some((a) => !a || !Array.isArray(a.sentences) || !Array.isArray(a.vocabPreview)) ||
+      candidate.customScenarios?.some((s) => !s || !Array.isArray(s.missions) || !Array.isArray(s.targetVocab)) ||
+      Object.values(candidate.tutorSessions ?? {}).some((s) => !s || !Array.isArray(s.turns) || !Array.isArray(s.completedMissions)) ||
+      Object.values(candidate.writingDrafts ?? {}).some((d) => typeof d !== 'string')) {
+    throw new Error('Lịch sử học hoặc nội dung tùy chỉnh không hợp lệ.');
   }
   return hydrateState(candidate);
 }

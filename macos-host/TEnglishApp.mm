@@ -866,7 +866,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     [session finishTasksAndInvalidate];
 }
 
-// 1-Click Local Direct VieNeu-TTS v3 Turbo Engine Launcher (port 8766, 48kHz ONNX int8, 108 voices)
+// 1-Click Local Direct VieNeu-TTS v3 Turbo Engine Launcher (port 8766, 48kHz ONNX int8)
 - (void)handleStartLocalVieneu:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
     NSString *requestId = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
     NSInteger port = 8766;
@@ -1518,9 +1518,14 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
+    WKFrameInfo *frame = message.frameInfo;
+    NSURL *page = frame.request.URL;
+    if (!frame.isMainFrame || ![page.scheme isEqualToString:@"tenglish"] ||
+        ![page.host isEqualToString:@"app"] || ![page.path isEqualToString:@"/index.html"]) return;
     if (![message.body isKindOfClass:[NSDictionary class]]) return;
     NSDictionary *dict = (NSDictionary *)message.body;
     NSString *action = dict[@"action"];
+    if (action && ![action isKindOfClass:[NSString class]]) return;
 
     if ([action isEqualToString:@"vieneuRequest"]) {
         [self handleNativeHttpRequest:dict eventName:@"tenglish-vieneu-response" fromWebView:message.webView];

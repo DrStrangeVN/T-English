@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -35,6 +35,9 @@ import {
   DEFAULT_VOCAB_NOTIFICATION_CONFIG,
   createDefaultState,
   exportStateBackup,
+  importStateBackup,
+  loadState,
+  saveState,
   hydrateState,
 } from '../src/core/storage/db';
 import { WRITING_PROMPTS } from '../src/data/writingPrompts';
@@ -907,5 +910,88 @@ int main() {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('5.1 · durable progress', () => {
+  it.skipIf(process.platform !== 'darwin')('preserves the installed bundle if verification or replacement fails', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tenglish-install-'));
+    const installer = readFileSync(resolve('macos-host/build-macos.sh'), 'utf8');
+    const fn = installer.match(/install_bundle\(\) \([\s\S]*?\n\)/)?.[0];
+    expect(fn).toBeTruthy();
+    try {
+      const run = (failure: string) => spawnSync('bash', ['-c', `
+        set -euo pipefail
+        ${fn}
+        mkdir -p new.app T-English.app
+        echo old > T-English.app/version
+        echo new > new.app/version
+        codesign() { [[ "$1" == "--verify" && "$FAILURE" != "verify" ]]; }
+        mv() {
+          if [[ "$1" == */new.app && "$FAILURE" == "move" ]]; then return 1; fi
+          command mv "$@"
+        }
+        install_bundle new.app "$PWD"
+      `], { cwd: dir, env: { ...process.env, FAILURE: failure } });
+      const installed = () => readFileSync(join(dir, 'T-English.app/version'), 'utf8').trim();
+      for (const failure of ['verify', 'move']) {
+        expect(run(failure).status).not.toBe(0);
+        expect(installed()).toBe('old');
+      }
+      expect(run('none').status).toBe(0);
+      expect(installed()).toBe('new');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects broken or duplicate cards before replacing the profile', () => {
+    const s = createDefaultState();
+    for (const cards of [[{}], [null], [s.cards[0], s.cards[0]], [{ ...s.cards[0], stability: 'bad' }]]) {
+      expect(() => importStateBackup(JSON.stringify({ ...s, updatedAt: 1, cards }))).toThrow();
+    }
+  });
+
+  it('counts a card due at local midnight only in the next calendar day', () => {
+    const now = new Date(2026, 10, 7, 19).getTime();
+    const due = new Date(2026, 10, 8).getTime();
+    const card = { ...createDefaultState().cards[0], state: 'review' as const, due };
+    expect(forecastWorkload([card], 2, now).map((d) => d.dueCount)).toEqual([0, 1]);
+  });
+
+  it('rejects invalid progress collections and notification settings before import', () => {
+    const s = createDefaultState();
+    for (const patch of [{ stats: { pronunciationScores: {} } }, { stats: { completedUnitIds: [null] } },
+      { stats: { xpTotal: '100' } }, { settings: { vocabNotifications: { intervalMinutes: 'never' } } }]) {
+      expect(() => importStateBackup(JSON.stringify({ ...s, ...patch }))).toThrow();
+    }
+  });
+
+  it('keeps all notifications needed for the maximum daily cap', () => {
+    const s = createDefaultState();
+    const logs = Array.from({ length: 501 }, (_, i) => ({
+      id: String(i), notifiedAt: Date.now(), cardId: 'a', word: 'a', ipa: '', meaningVi: '', outcome: 'pending' as const,
+    }));
+    expect(hydrateState({ ...s, notificationHistory: logs }).notificationHistory).toHaveLength(500);
+  });
+
+  it('keeps the selected deck strict when every card in it is suspended', () => {
+    const [a,b] = createDefaultState().cards;
+    expect(pickNextNotificationCard([{ ...a, deck: 'Only', suspended: true }, { ...b, deck: 'Other' }],
+      { ...DEFAULT_VOCAB_NOTIFICATION_CONFIG, deckFilter: 'Only' }, [])).toBeNull();
+  });
+
+  it('handles denied localStorage access and reports when neither store saved', async () => {
+    vi.stubGlobal('window', { get localStorage() { throw new Error('storage disabled'); } });
+    expect(loadState().cards.length).toBeGreaterThan(0);
+    expect(await saveState(createDefaultState())).toBe(false);
+  });
+
+  it('does not overwrite a newer local snapshot on stale window unload', async () => {
+    const next = { ...createDefaultState(), updatedAt: 200 };
+    const setItem = vi.fn();
+    vi.stubGlobal('window', { localStorage: { getItem: () => JSON.stringify(next), setItem } });
+    await saveState({ ...next, updatedAt: 100 });
+    expect(setItem).not.toHaveBeenCalled();
   });
 });

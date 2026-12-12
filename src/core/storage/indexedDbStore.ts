@@ -42,7 +42,16 @@ export async function saveStateToIdb<T>(state: T): Promise<boolean> {
   return new Promise((resolve) => {
     try {
       const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(state, STATE_RECORD_KEY);
+      // Compare inside this transaction so an older popover cannot clobber a newer save.
+      const store = tx.objectStore(STORE_NAME);
+      const read = store.get(STATE_RECORD_KEY);
+      read.onsuccess = () => {
+        const incoming = (state as { updatedAt?: number })?.updatedAt ?? 0;
+        if ((read.result?.updatedAt ?? 0) <= incoming) {
+          try { store.put(state, STATE_RECORD_KEY); }
+          catch { tx.abort(); }
+        }
+      };
       tx.oncomplete = () => {
         resolve(true);
       };
