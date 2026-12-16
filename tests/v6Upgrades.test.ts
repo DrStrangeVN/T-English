@@ -589,32 +589,96 @@ describe('T-English v6.0 SpeechIO: voiceschanged, VieNeu mode & cancellation, We
       });
 
       const onFallbackOk = vi.fn();
+      const onPlayOk = vi.fn();
       speakVietnamese('Nghe thử giọng VieNeu cụ thể', {
         forceVieneu: true,
         voiceId: 'khanh-an-48k',
+        onVieneuPlay: onPlayOk,
         onVieneuFallback: onFallbackOk,
       });
       await new Promise((r) => setTimeout(r, 30));
       expect(capturedVoice).toBe('khanh-an-48k');
       expect(playedAudios).toHaveLength(1);
       expect(playedAudios[0].play).toHaveBeenCalledTimes(1);
+      expect(onPlayOk).toHaveBeenCalledTimes(1);
       expect(onFallbackOk).not.toHaveBeenCalled();
       expect(synthSpeak).not.toHaveBeenCalled();
 
-      // Now simulate VieNeu endpoint failure -> notifies fallback reason & falls back to system speech
+      // Now simulate VieNeu endpoint failure (HTTP 503) -> notifies status-aware fallback reason & falls back to system speech
       vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
         new Response('Service Unavailable', { status: 503 })
       );
       const onFallbackFail = vi.fn();
+      const onPlayFail = vi.fn();
       speakVietnamese('Nghe thử khi endpoint lỗi', {
         forceVieneu: true,
         voiceId: 'nhat-phong-48k',
+        onVieneuPlay: onPlayFail,
         onVieneuFallback: onFallbackFail,
       });
       await new Promise((r) => setTimeout(r, 30));
+      expect(onPlayFail).not.toHaveBeenCalled();
       expect(onFallbackFail).toHaveBeenCalledTimes(1);
-      expect(onFallbackFail.mock.calls[0][0]).toMatch(/VieNeu/i);
+      expect(onFallbackFail.mock.calls[0][0]).toMatch(/VieNeu.*503/i);
       expect(synthSpeak).toHaveBeenCalledTimes(1);
+
+      // Simultaneous audio.onerror + play() rejection must fire fallback & system speech ONCE (no double fallback race)
+      vi.stubGlobal(
+        'Audio',
+        class FailingAudio {
+          src: string;
+          playbackRate = 1;
+          onerror: (() => void) | null = null;
+          onended: (() => void) | null = null;
+          pause = vi.fn();
+          constructor(src: string) {
+            this.src = src;
+          }
+          play = vi.fn().mockImplementation(() => {
+            this.onerror?.();
+            return Promise.reject(new DOMException('NotSupportedError', 'NotSupportedError'));
+          });
+        }
+      );
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'audio/wav' }),
+        arrayBuffer: async () => wav.buffer.slice(0),
+      } as unknown as Response));
+      const onDoubleGuardFallback = vi.fn();
+      synthSpeak.mockClear();
+      speakVietnamese('Kiểm tra chống rơi fallback kép', {
+        forceVieneu: true,
+        voiceId: 'race-voice',
+        onVieneuFallback: onDoubleGuardFallback,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(onDoubleGuardFallback).toHaveBeenCalledTimes(1);
+      expect(synthSpeak).toHaveBeenCalledTimes(1);
+
+      // Slash-only URL treated as unconfigured and fallback honors ttsConfig.speed; whitespace-only text does NOT error
+      synthSpeak.mockClear();
+      const onSlashFallback = vi.fn();
+      speakVietnamese('Kiểm tra URL gạch chéo', {
+        forceVieneu: true,
+        ttsConfig: { vieneuUrl: '///', speed: 1.3 },
+        onVieneuFallback: onSlashFallback,
+      });
+      expect(onSlashFallback).toHaveBeenCalledTimes(1);
+      expect(onSlashFallback.mock.calls[0][0]).toMatch(/Chưa cấu hình/i);
+      expect(synthSpeak).toHaveBeenCalledTimes(1);
+      expect((synthSpeak.mock.calls[0][0] as { rate?: number }).rate).toBe(1.3);
+
+      const onEmptyFallback = vi.fn();
+      const onEmptyEnd = vi.fn();
+      speakVietnamese('   ', {
+        forceVieneu: true,
+        onEnd: onEmptyEnd,
+        onVieneuFallback: onEmptyFallback,
+      });
+      expect(onEmptyEnd).toHaveBeenCalledTimes(1);
+      expect(onEmptyFallback).not.toHaveBeenCalled();
     } finally {
       stopSpeaking();
       clearSpeechCache();
@@ -1300,6 +1364,39 @@ int main() {
         sock.on('close', () => hungSockets.delete(sock));
       });
 
+      // 9. Truncated chunked server (sends chunk 1 without terminating 0\r\n\r\n and closes)
+      const truncatedChunkServer = createTcpServer((sock) => {
+        sock.once('data', () => {
+          const payload = '{"voices":[{"id":"partial"}]}';
+          const hexLen = Buffer.byteLength(payload).toString(16);
+          sock.end(
+            `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n${hexLen}\r\n${payload}\r\n`
+          );
+        });
+      });
+
+      // 10. Chunked /v1/voices server with chunk extension + HTTP trailer over keep-alive
+      const trailerChunkServer = createTcpServer((sock) => {
+        sock.once('data', () => {
+          const payload = '{"voices":[{"id":"trailer-voice"}]}';
+          const hexLen = Buffer.byteLength(payload).toString(16);
+          sock.write(
+            `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n${hexLen};ext=1\r\n${payload}\r\n0;last=1\r\nX-Checksum: ok\r\n\r\n`
+          );
+        });
+      });
+
+      // 11. Non-VieNeu service returning {"status": null} on /health
+      const nullStatusServer = createServer((req, res) => {
+        if (req.url === '/health') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"status":null}');
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
       const allServers = [
         dummyHtmlServer,
         genericDevServer,
@@ -1309,6 +1406,9 @@ int main() {
         haCoord401Server,
         unrelated401Server,
         hungTcpServer,
+        truncatedChunkServer,
+        trailerChunkServer,
+        nullStatusServer,
       ];
       await Promise.all(allServers.map((s) => new Promise<void>((r) => s.listen(0, '127.0.0.1', r))));
 
@@ -1320,6 +1420,9 @@ int main() {
       const pHa401 = (haCoord401Server.address() as { port: number }).port;
       const pUnrel401 = (unrelated401Server.address() as { port: number }).port;
       const pHung = (hungTcpServer.address() as { port: number }).port;
+      const pTruncChunk = (truncatedChunkServer.address() as { port: number }).port;
+      const pTrailerChunk = (trailerChunkServer.address() as { port: number }).port;
+      const pNullStatus = (nullStatusServer.address() as { port: number }).port;
 
       const folder = mkdtempSync(join(tmpdir(), 'tenglish-native-probe-v6-'));
       const source = join(folder, 'host-probe-v6.mm');
@@ -1332,6 +1435,14 @@ int main() {
 #define main TEnglishProductionMain
 #import "${hostPath}"
 #undef main
+
+@interface ProbeMockWebView : NSObject
+@end
+@implementation ProbeMockWebView
+- (void)evaluateJavaScript:(NSString *)js completionHandler:(void (^)(id _Nullable, NSError * _Nullable))handler {
+    if (handler) handler(@YES, nil);
+}
+@end
 
 @interface ProbeMockFrameInfo : NSObject
 @property (nonatomic, assign) BOOL isMainFrame;
@@ -1366,21 +1477,32 @@ static void AssertTrue(BOOL cond, const char *msg) {
 
 int main() {
     @autoreleasepool {
-        // 1. Strict mode (default for non-8765/8766 including :8000): rejects HTML 404, generic /health-only dev server, and hung TCP
+        // 1. Strict mode (default for non-8765/8766 including :8000): rejects HTML 404, generic /health-only dev server, truncated chunked body, and hung TCP
         AssertTrue(!IsVerifiedLocalVieneuPort(${pDummy}), "Dummy 404 HTML server must be rejected");
         AssertTrue(!IsVerifiedLocalVieneuPort(${pGeneric}), "Generic dev server with /health only must be rejected in strict mode");
+        AssertTrue(!IsVerifiedLocalVieneuPort(${pTruncChunk}), "Truncated chunked /v1/voices without 0-terminator must be rejected");
         int64_t t0 = MonotonicNowMs();
         AssertTrue(!IsVerifiedLocalVieneuPort(${pHung}), "Hung TCP server must time out and be rejected");
         int64_t elapsed = MonotonicNowMs() - t0;
-        AssertTrue(elapsed < 1200, "Hung TCP server probe must respect ~350ms timeout");
+        AssertTrue(elapsed < 900, "Hung TCP server probe must respect ~350ms timeout");
 
-        // 2. Strict mode accepts real VieNeu / OpenAI Speech /v1/voices ("voices" chunked & "data" content-length)
+        // Dedicated mode must short-circuit on non-HTTP/hung socket (single ~350ms timeout, not doubled to ~700ms)
+        int64_t tHungDed = MonotonicNowMs();
+        AssertTrue(!IsVerifiedLocalVieneuPortWithOptions(${pHung}, YES), "Dedicated mode rejects hung TCP server");
+        int64_t elapsedDed = MonotonicNowMs() - tHungDed;
+        AssertTrue(elapsedDed < 620, "Dedicated mode must short-circuit on statusCode==0 instead of hanging twice");
+
+        // 2. Strict mode accepts real VieNeu / OpenAI Speech /v1/voices (chunked, chunked+trailers, & Content-Length)
         AssertTrue(IsVerifiedLocalVieneuPort(${pVoices}), "Mock VieNeu /v1/voices chunked JSON must be accepted");
         AssertTrue(IsVerifiedLocalVieneuPort(${pData}), "Mock OpenAI Speech /v1/voices data JSON must be accepted");
+        int64_t tTrailer = MonotonicNowMs();
+        AssertTrue(IsVerifiedLocalVieneuPort(${pTrailerChunk}), "Chunked /v1/voices with extension & trailer must be accepted");
+        AssertTrue((MonotonicNowMs() - tTrailer) < 250, "Chunked /v1/voices with trailer must finish promptly without waiting for timeout");
 
-        // 3. Dedicated port mode (8765/8766): accepts HA Coordinator /health (200 & VieNeu 401), rejects 404 HTML & generic JWT 401
+        // 3. Dedicated port mode (8765/8766): accepts HA Coordinator /health (200 & VieNeu 401), rejects 404 HTML, null status & generic JWT 401
         AssertTrue(!IsVerifiedLocalVieneuPortWithOptions(${pDummy}, YES), "Dedicated mode still rejects 404 HTML server");
         AssertTrue(!IsVerifiedLocalVieneuPortWithOptions(${pUnrel401}, YES), "Dedicated mode rejects unrelated 401 JWT server");
+        AssertTrue(!IsVerifiedLocalVieneuPortWithOptions(${pNullStatus}, YES), "Dedicated mode rejects null status health response");
         AssertTrue(IsVerifiedLocalVieneuPortWithOptions(${pHa200}, YES), "Dedicated mode accepts HA Coordinator 200 /health JSON");
         AssertTrue(IsVerifiedLocalVieneuPortWithOptions(${pHa401}, YES), "Dedicated mode accepts HA Coordinator 401 VieNeu response");
 
@@ -1389,8 +1511,8 @@ int main() {
         NSInteger found = [d probeLocalVieneuPortList:@[@(${pDummy}), @(${pGeneric}), @(${pVoices})]];
         AssertTrue(found == ${pVoices}, "probeLocalVieneuPortList skips dummy/generic ports and returns verified VieNeu port");
 
-        // 5. Startup race: if probe finishes BEFORE mcpReady, detectedVieneuPort is emitted when mcpReady arrives
-        d.webView = (WKWebView *)[NSObject new];
+        // 5. Startup race & deduplication: pre-mcpReady discovery emits ONCE on mcpReady, NOT duplicated on didFinishNavigation/repeated mcpReady, and re-emits after reload
+        d.webView = (WKWebView *)[[ProbeMockWebView alloc] init];
         d.mcpWebReady = NO;
         d.detectedVieneuPort = found;
         [d emitDetectedVieneuIfReady];
@@ -1404,18 +1526,36 @@ int main() {
         msg.webView = d.webView;
         msg.body = @{@"action": @"mcpReady"};
         [d userContentController:nil didReceiveScriptMessage:(WKScriptMessage *)msg];
+        [d webView:d.webView didFinishNavigation:nil];
+        [d userContentController:nil didReceiveScriptMessage:(WKScriptMessage *)msg];
         [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
 
-        BOOL gotDiscovered = NO;
+        NSInteger discoveredCount = 0;
         @synchronized (d.events) {
             for (NSDictionary *ev in d.events) {
                 if ([ev[@"event"] isEqualToString:@"tenglish-vieneu-discovered"] &&
                     [ev[@"payload"][@"port"] integerValue] == ${pVoices}) {
-                    gotDiscovered = YES;
+                    discoveredCount++;
                 }
             }
         }
-        AssertTrue(gotDiscovered, "mcpReady must emit previously discovered VieNeu port");
+        AssertTrue(discoveredCount == 1, "tenglish-vieneu-discovered must emit exactly once across mcpReady + didFinishNavigation");
+
+        // Reload resets readiness & emitted port so fresh page shell receives discovery once on its mcpReady
+        [d webView:d.webView didStartProvisionalNavigation:nil];
+        AssertTrue(!d.mcpWebReady, "didStartProvisionalNavigation must reset mcpWebReady");
+        [d userContentController:nil didReceiveScriptMessage:(WKScriptMessage *)msg];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        discoveredCount = 0;
+        @synchronized (d.events) {
+            for (NSDictionary *ev in d.events) {
+                if ([ev[@"event"] isEqualToString:@"tenglish-vieneu-discovered"] &&
+                    [ev[@"payload"][@"port"] integerValue] == ${pVoices}) {
+                    discoveredCount++;
+                }
+            }
+        }
+        AssertTrue(discoveredCount == 2, "Reload followed by mcpReady must re-emit discovered port cleanly");
 
         printf("NATIVE_PROBE_V6_OK\\n");
     }

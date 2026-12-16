@@ -846,16 +846,21 @@ function decodeAudioResultToBlob(resp: NativeHttpResult): Blob | null {
  * 1) Direct Streaming API (`apps.openai_speech` on 8766/8000 -> HTTP 200 WAV/PCM, 48kHz)
  * 2) Async HA Coordinator API (`service.coordinator` on 8765 -> HTTP 202 + X-Task-Id -> poll /jobs/{id} -> GET /jobs/{id}/audio)
  */
-export async function synthesizeVieneuAudio(
+interface VieneuSynthResult {
+  blob: Blob | null;
+  errorReason?: string;
+}
+
+async function synthesizeVieneuAudioInternal(
   text: string,
   config: TtsConfig = activeTtsConfig,
   speedOverride?: number,
   signal?: AbortSignal
-): Promise<Blob | null> {
-  if (signal?.aborted) return null;
+): Promise<VieneuSynthResult> {
+  if (signal?.aborted) return { blob: null };
   const cleanText = text.trim();
   const base = normalizeBaseUrl(config.vieneuUrl);
-  if (!cleanText || !base) return null;
+  if (!cleanText || !base) return { blob: null };
 
   // HA applies 0.75..1.5 on the server; retain that factor to avoid doubling tempo on replay.
   const requestedSpeed = speedOverride ?? config.speed ?? 1.0;
@@ -866,7 +871,7 @@ export async function synthesizeVieneuAudio(
   if (cached) {
     audioBlobCache.delete(cacheKey);
     audioBlobCache.set(cacheKey, cached);
-    return cached;
+    return { blob: cached };
   }
 
   const payload: Record<string, unknown> = {
@@ -896,8 +901,17 @@ export async function synthesizeVieneuAudio(
     eventChannel: 'vieneu',
   });
 
-  if (signal?.aborted || !resp.ok || resp.buffer.byteLength === 0) {
-    return null;
+  if (signal?.aborted) {
+    return { blob: null };
+  }
+  if (!resp.ok || resp.buffer.byteLength === 0) {
+    const errorReason =
+      resp.status === 401 || resp.status === 403
+        ? `VieNeu yêu cầu mã truy cập hợp lệ (HTTP ${resp.status}) — đang phát tạm bằng giọng hệ thống.`
+        : resp.status > 0
+          ? `VieNeu endpoint phản hồi lỗi (HTTP ${resp.status}) — đang phát tạm bằng giọng hệ thống.`
+          : 'Không thể kết nối tới VieNeu endpoint — đang phát tạm bằng giọng hệ thống.';
+    return { blob: null, errorReason };
   }
 
   let blob: Blob | null = null;
@@ -906,7 +920,10 @@ export async function synthesizeVieneuAudio(
   // Honor explicit TtsConfig.vieneuMode ('direct' refuses coordinator polling; 'coordinator' / 'auto' polls /jobs/{id})
   if (isAsyncJobResponse) {
     if (mode === 'direct') {
-      return null;
+      return {
+        blob: null,
+        errorReason: 'VieNeu endpoint trả về tác vụ bất đồng bộ nhưng đang chọn chế độ Direct — đang phát tạm bằng giọng hệ thống.',
+      };
     }
     let jobId = taskId;
     try {
@@ -916,18 +933,18 @@ export async function synthesizeVieneuAudio(
       };
       if (parsed.id) jobId = parsed.id;
       if (parsed.state === 'failed' || parsed.state === 'interrupted' || parsed.state === 'rejected') {
-        return null;
+        return { blob: null, errorReason: 'VieNeu Coordinator từ chối hoặc lỗi tác vụ — đang phát tạm bằng giọng hệ thống.' };
       }
     } catch {
-      return null;
+      return { blob: null, errorReason: 'Phản hồi JSON từ VieNeu Coordinator không hợp lệ — đang phát tạm bằng giọng hệ thống.' };
     }
 
     // Poll GET /jobs/{id} until completed (up to 18s), cancelling immediately on stopSpeaking/new request
     for (let attempt = 0; attempt < 45; attempt += 1) {
-      if (signal?.aborted) return null;
+      if (signal?.aborted) return { blob: null };
       if (attempt > 0) {
         const waited = await sleep(400, signal);
-        if (!waited || signal?.aborted) return null;
+        if (!waited || signal?.aborted) return { blob: null };
       }
       const statusResp = await nativeHttpRequest({
         url: `${base}/jobs/${encodeURIComponent(jobId)}`,
@@ -936,13 +953,16 @@ export async function synthesizeVieneuAudio(
         timeoutMs: 8_000,
         eventChannel: 'vieneu',
       });
-      if (signal?.aborted || !statusResp.ok) return null;
+      if (signal?.aborted) return { blob: null };
+      if (!statusResp.ok) {
+        return { blob: null, errorReason: `Lỗi truy vấn trạng thái VieNeu Coordinator (HTTP ${statusResp.status || 0}) — đang phát tạm bằng giọng hệ thống.` };
+      }
       try {
         const job = JSON.parse(statusResp.text || new TextDecoder().decode(statusResp.buffer)) as {
           state?: string;
         };
         if (job.state === 'completed') {
-          if (signal?.aborted) return null;
+          if (signal?.aborted) return { blob: null };
           const audioResp = await nativeHttpRequest({
             url: `${base}/jobs/${encodeURIComponent(jobId)}/audio`,
             method: 'GET',
@@ -950,15 +970,15 @@ export async function synthesizeVieneuAudio(
             timeoutMs: 20_000,
             eventChannel: 'vieneu',
           });
-          if (signal?.aborted) return null;
+          if (signal?.aborted) return { blob: null };
           blob = decodeAudioResultToBlob(audioResp);
           break;
         }
         if (job.state === 'failed' || job.state === 'interrupted' || job.state === 'expired') {
-          return null;
+          return { blob: null, errorReason: 'Tác vụ VieNeu Coordinator thất bại — đang phát tạm bằng giọng hệ thống.' };
         }
       } catch {
-        return null;
+        return { blob: null, errorReason: 'Phản hồi trạng thái VieNeu Coordinator không hợp lệ — đang phát tạm bằng giọng hệ thống.' };
       }
     }
   } else {
@@ -966,7 +986,9 @@ export async function synthesizeVieneuAudio(
     blob = decodeAudioResultToBlob(resp);
   }
 
-  if (!blob) return null;
+  if (!blob) {
+    return { blob: null, errorReason: 'Không thể giải mã dữ liệu âm thanh từ VieNeu endpoint — đang phát tạm bằng giọng hệ thống.' };
+  }
   audioServerSpeed.set(blob, !isAsyncJobResponse && /\bspeed\b/i.test(resp.vieneuIgnored ?? '') ? 1 : serverSpeed);
 
   if (audioBlobCache.size >= MAX_AUDIO_CACHE) {
@@ -974,7 +996,17 @@ export async function synthesizeVieneuAudio(
     if (oldestKey) audioBlobCache.delete(oldestKey);
   }
   audioBlobCache.set(cacheKey, blob);
-  return blob;
+  return { blob };
+}
+
+export async function synthesizeVieneuAudio(
+  text: string,
+  config: TtsConfig = activeTtsConfig,
+  speedOverride?: number,
+  signal?: AbortSignal
+): Promise<Blob | null> {
+  const result = await synthesizeVieneuAudioInternal(text, config, speedOverride, signal);
+  return result.blob;
 }
 
 /**
@@ -1249,6 +1281,7 @@ function speakInternal(
     forceVieneu?: boolean;
     voiceId?: string;
     ttsConfig?: Partial<TtsConfig>;
+    onVieneuPlay?: () => void;
     onVieneuFallback?: (reason: string) => void;
   } = {}
 ): void {
@@ -1266,28 +1299,43 @@ function speakInternal(
     }
   }
 
+  if (!text.trim()) {
+    emitSpeechState({ status: 'idle' });
+    options.onEnd?.();
+    return;
+  }
+
   const effectiveConfig: TtsConfig = {
     ...activeTtsConfig,
     ...(options.ttsConfig ?? {}),
     ...(options.voiceId !== undefined ? { voiceId: options.voiceId } : {}),
   };
 
-  const hasVieneuUrl = Boolean(effectiveConfig.vieneuUrl.trim());
+  const fallbackRate = options.rate ?? (targetLang === 'vi-VN' ? effectiveConfig.speed : undefined);
+  const hasVieneuUrl = Boolean(normalizeBaseUrl(effectiveConfig.vieneuUrl));
   const routeToVieneu = options.forceVieneu ? hasVieneuUrl : shouldRouteToVieneu(targetLang);
 
   if (!routeToVieneu) {
     if (options.forceVieneu && !hasVieneuUrl) {
       options.onVieneuFallback?.('Chưa cấu hình địa chỉ VieNeu TTS — đang phát tạm bằng giọng hệ thống.');
     }
-    speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
+    speakWithSystemSpeech(text, targetLang, fallbackRate, options.onEnd, options.onWordBoundary);
     return;
   }
 
   emitSpeechState({ status: 'loading', text, lang: targetLang, engineUsed: 'vieneu' });
 
+  let fallbackTriggered = false;
+  const triggerFallback = (reason: string) => {
+    if (fallbackTriggered || seq !== speechRequestSeq || synthController.signal.aborted) return;
+    fallbackTriggered = true;
+    options.onVieneuFallback?.(reason);
+    speakWithSystemSpeech(text, targetLang, fallbackRate, options.onEnd, options.onWordBoundary);
+  };
+
   const requestedRate = options.rate ?? effectiveConfig.speed ?? 1.0;
-  void synthesizeVieneuAudio(text, effectiveConfig, requestedRate, synthController.signal)
-    .then((blob) => {
+  void synthesizeVieneuAudioInternal(text, effectiveConfig, requestedRate, synthController.signal)
+    .then(({ blob, errorReason }) => {
       if (seq !== speechRequestSeq || synthController.signal.aborted) return;
       if (
         !blob ||
@@ -1295,12 +1343,11 @@ function speakInternal(
         typeof URL === 'undefined' ||
         typeof URL.createObjectURL !== 'function'
       ) {
-        options.onVieneuFallback?.(
+        triggerFallback(
           !blob
-            ? 'Không thể tổng hợp âm thanh từ VieNeu endpoint — đang phát tạm bằng giọng hệ thống.'
+            ? errorReason || 'Không thể tổng hợp âm thanh từ VieNeu endpoint — đang phát tạm bằng giọng hệ thống.'
             : 'Môi trường hiện tại không hỗ trợ phát Audio VieNeu — đang phát tạm bằng giọng hệ thống.'
         );
-        speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
         return;
       }
 
@@ -1321,11 +1368,14 @@ function speakInternal(
       }
       let lastKaraokeIdx = -1;
       let timeupdateActive = false;
+      let playbackFinished = false;
 
       const cleanupAndDone = (callEnd: boolean) => {
         clearWordBoundaryTimer();
         audio.onloadedmetadata = null;
         audio.ontimeupdate = null;
+        audio.onended = null;
+        audio.onerror = null;
         if (activeAudio === audio) {
           stopActiveVieneuAudio();
         } else if (typeof URL.revokeObjectURL === 'function') {
@@ -1333,7 +1383,10 @@ function speakInternal(
         }
         if (seq === speechRequestSeq) {
           emitSpeechState({ status: 'idle' });
-          if (callEnd) options.onEnd?.();
+          if (callEnd && !playbackFinished) {
+            playbackFinished = true;
+            options.onEnd?.();
+          }
         }
       };
 
@@ -1362,13 +1415,14 @@ function speakInternal(
         };
       }
 
-      audio.onended = () => cleanupAndDone(true);
+      audio.onended = () => {
+        if (fallbackTriggered) return;
+        cleanupAndDone(true);
+      };
       audio.onerror = () => {
+        if (fallbackTriggered) return;
         cleanupAndDone(false);
-        if (seq === speechRequestSeq) {
-          options.onVieneuFallback?.('Không thể phát âm thanh VieNeu — đang phát tạm bằng giọng hệ thống.');
-          speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
-        }
+        triggerFallback('Không thể phát âm thanh VieNeu — đang phát tạm bằng giọng hệ thống.');
       };
 
       emitSpeechState({ status: 'playing', text, lang: targetLang, engineUsed: 'vieneu' });
@@ -1376,22 +1430,31 @@ function speakInternal(
         const durMs = Number.isFinite(audio.duration) && audio.duration > 0 ? (audio.duration / audio.playbackRate) * 1000 : undefined;
         startProportionalWordBoundary(text, targetRate, options.onWordBoundary, durMs);
       }
-      const playPromise = audio.play();
-      if (playPromise && typeof playPromise.catch === 'function') {
-        playPromise.catch(() => {
-          cleanupAndDone(false);
-          if (seq === speechRequestSeq) {
-            options.onVieneuFallback?.('Trình duyệt chặn phát audio VieNeu — đang phát tạm bằng giọng hệ thống.');
-            speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
-          }
-        });
+      try {
+        const playPromise = audio.play();
+        if (playPromise && typeof playPromise.then === 'function') {
+          playPromise.then(
+            () => {
+              if (!fallbackTriggered && seq === speechRequestSeq && !synthController.signal.aborted) {
+                options.onVieneuPlay?.();
+              }
+            },
+            () => {
+              if (fallbackTriggered) return;
+              cleanupAndDone(false);
+              triggerFallback('Trình duyệt chặn phát audio VieNeu — đang phát tạm bằng giọng hệ thống.');
+            }
+          );
+        } else if (!fallbackTriggered && seq === speechRequestSeq) {
+          options.onVieneuPlay?.();
+        }
+      } catch {
+        cleanupAndDone(false);
+        triggerFallback('Không thể phát âm thanh VieNeu — đang phát tạm bằng giọng hệ thống.');
       }
     })
     .catch(() => {
-      if (seq === speechRequestSeq && !synthController.signal.aborted) {
-        options.onVieneuFallback?.('Lỗi kết nối tới VieNeu endpoint — đang phát tạm bằng giọng hệ thống.');
-        speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
-      }
+      triggerFallback('Lỗi kết nối tới VieNeu endpoint — đang phát tạm bằng giọng hệ thống.');
     });
 }
 
@@ -1415,6 +1478,7 @@ export interface SpeakVietnameseOptions {
   forceVieneu?: boolean;
   voiceId?: string;
   ttsConfig?: Partial<TtsConfig>;
+  onVieneuPlay?: () => void;
   onVieneuFallback?: (reason: string) => void;
 }
 

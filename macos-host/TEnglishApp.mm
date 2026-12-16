@@ -137,7 +137,7 @@ static int64_t MonotonicNowMs(void) {
 }
 
 static NSData *DecodeHttpChunkedBody(NSData *rawBody) {
-    if (!rawBody || rawBody.length == 0) return [NSData data];
+    if (!rawBody || rawBody.length == 0) return nil;
     const uint8_t *bytes = (const uint8_t *)rawBody.bytes;
     NSUInteger len = rawBody.length;
     NSUInteger pos = 0;
@@ -152,27 +152,52 @@ static NSData *DecodeHttpChunkedBody(NSData *rawBody) {
         }
         if (lineEnd == NSNotFound) return nil;
         NSUInteger sizeLen = lineEnd - pos;
-        if (sizeLen == 0 || sizeLen > 32) return nil;
-        char sizeBuf[36] = {};
+        if (sizeLen == 0 || sizeLen > 64) return nil;
+        char sizeBuf[68] = {};
         memcpy(sizeBuf, bytes + pos, sizeLen);
         sizeBuf[sizeLen] = '\0';
         char *semi = strchr(sizeBuf, ';');
         if (semi) *semi = '\0';
+        char *startPtr = sizeBuf;
+        while (*startPtr == ' ' || *startPtr == '\t') startPtr++;
+        char *trimEnd = startPtr + strlen(startPtr);
+        while (trimEnd > startPtr && (trimEnd[-1] == ' ' || trimEnd[-1] == '\t')) {
+            *--trimEnd = '\0';
+        }
+        if (*startPtr == '\0' || (size_t)(trimEnd - startPtr) > 16) return nil;
+        errno = 0;
         char *endPtr = nullptr;
-        unsigned long chunkSize = strtoul(sizeBuf, &endPtr, 16);
-        if (endPtr == sizeBuf || (*endPtr != '\0' && *endPtr != ' ' && *endPtr != '\t')) return nil;
+        unsigned long long chunkSize = strtoull(startPtr, &endPtr, 16);
+        if (errno == ERANGE || endPtr == startPtr || *endPtr != '\0') return nil;
         pos = lineEnd + 2;
-        if (chunkSize == 0) break;
-        if (chunkSize > len - pos) return nil;
+        if (chunkSize == 0) {
+            // Require terminating empty line CRLF (after zero or more trailer lines)
+            while (pos + 1 < len) {
+                if (bytes[pos] == '\r' && bytes[pos + 1] == '\n') {
+                    return decoded;
+                }
+                NSUInteger trailerEnd = NSNotFound;
+                for (NSUInteger i = pos; i + 1 < len; i++) {
+                    if (bytes[i] == '\r' && bytes[i + 1] == '\n') {
+                        trailerEnd = i;
+                        break;
+                    }
+                }
+                if (trailerEnd == NSNotFound) return nil;
+                pos = trailerEnd + 2;
+            }
+            return nil;
+        }
+        if (chunkSize > (unsigned long long)(len - pos)) return nil;
         [decoded appendBytes:(bytes + pos) length:(NSUInteger)chunkSize];
         pos += (NSUInteger)chunkSize;
         if (pos + 1 < len && bytes[pos] == '\r' && bytes[pos + 1] == '\n') {
             pos += 2;
-        } else if (pos < len && bytes[pos] == '\n') {
-            pos += 1;
+        } else {
+            return nil;
         }
     }
-    return decoded;
+    return nil;
 }
 
 struct LocalHttpProbeResponse {
@@ -364,9 +389,11 @@ static LocalHttpProbeResponse ProbeLocalHttpEndpoint(NSInteger port, NSString *p
             }
             if (isChunked && bodyRead >= 5) {
                 const uint8_t *bb = (const uint8_t *)raw.bytes + bodyStart;
-                if (memcmp(bb + bodyRead - 5, "0\r\n\r\n", 5) == 0 &&
-                    (bodyRead == 5 || (bodyRead >= 7 && bb[bodyRead - 7] == '\r' && bb[bodyRead - 6] == '\n'))) {
-                    break;
+                if (memcmp(bb + bodyRead - 4, "\r\n\r\n", 4) == 0) {
+                    NSData *candidate = [NSData dataWithBytesNoCopy:(void *)bb length:bodyRead freeWhenDone:NO];
+                    if (DecodeHttpChunkedBody(candidate) != nil) {
+                        break;
+                    }
                 }
             }
         }
@@ -404,7 +431,8 @@ static BOOL IsVerifiedLocalVieneuPortWithOptions(NSInteger port, BOOL allowHealt
     }
 
     // Strict mode (e.g. port 8000): never adopt generic Python/Django/Vite dev servers lacking /v1/voices
-    if (!allowHealthFallback) {
+    // Also short-circuit immediately if the port did not return a valid HTTP status at all (non-HTTP/hung socket)
+    if (!allowHealthFallback || voicesResp.statusCode == 0) {
         return NO;
     }
 
@@ -426,8 +454,16 @@ static BOOL IsVerifiedLocalVieneuPortWithOptions(NSInteger port, BOOL allowHealt
         if ([parsed isKindOfClass:[NSDictionary class]]) {
             NSDictionary *dict = (NSDictionary *)parsed;
             if (healthResp.statusCode == 200) {
-                if (dict[@"vieneu"] != nil || dict[@"tts"] != nil || dict[@"status"] != nil ||
-                    dict[@"coordinator"] != nil || dict[@"workers"] != nil || dict[@"sample_rate"] != nil ||
+                BOOL hasNonEmptyStatus = [dict[@"status"] isKindOfClass:[NSString class]] &&
+                    [((NSString *)dict[@"status"]) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length > 0;
+                BOOL hasValidKey =
+                    (dict[@"vieneu"] != nil && dict[@"vieneu"] != [NSNull null]) ||
+                    (dict[@"tts"] != nil && dict[@"tts"] != [NSNull null]) ||
+                    hasNonEmptyStatus ||
+                    (dict[@"coordinator"] != nil && dict[@"coordinator"] != [NSNull null]) ||
+                    (dict[@"workers"] != nil && dict[@"workers"] != [NSNull null]) ||
+                    [dict[@"sample_rate"] isKindOfClass:[NSNumber class]];
+                if (hasValidKey ||
                     [lowerBody containsString:@"vieneu"] || [lowerBody containsString:@"tts"]) {
                     return YES;
                 }
@@ -823,6 +859,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 @property (nonatomic, strong) NSTask *localVieneuTask;
 @property (nonatomic, assign) NSInteger localVieneuPort;
 @property (nonatomic, assign) NSInteger detectedVieneuPort;
+@property (nonatomic, assign) NSInteger emittedVieneuPort;
 @property (nonatomic, strong) NSMutableArray<NSString *> *vieneuStderrLines;
 @property (nonatomic, strong) NSPipe *vieneuStderrPipe;
 @property (nonatomic, strong) VocabHudPanel *vocabHudPanel;
@@ -887,6 +924,7 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
         _inboxWatcherFd = -1;
         _localVieneuPort = 8766;
         _detectedVieneuPort = 0;
+        _emittedVieneuPort = 0;
         _vieneuStderrLines = [NSMutableArray array];
         _speechPcmLock = [[NSObject alloc] init];
         _speechStopping = NO;
@@ -1100,13 +1138,22 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
 }
 
 - (void)emitDetectedVieneuIfReady {
-    if (self.mcpWebReady && self.webView && self.detectedVieneuPort > 0) {
+    if (self.mcpWebReady && self.webView && self.detectedVieneuPort > 0 && self.emittedVieneuPort != self.detectedVieneuPort) {
+        NSInteger portToEmit = self.detectedVieneuPort;
+        self.emittedVieneuPort = portToEmit;
         [self dispatchEventName:@"tenglish-vieneu-discovered"
                         payload:@{
-                            @"port": @(self.detectedVieneuPort),
-                            @"url": [NSString stringWithFormat:@"http://127.0.0.1:%ld", (long)self.detectedVieneuPort]
+                            @"port": @(portToEmit),
+                            @"url": [NSString stringWithFormat:@"http://127.0.0.1:%ld", (long)portToEmit]
                         }
                       toWebView:self.webView];
+    }
+}
+
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    if (webView == self.webView) {
+        self.mcpWebReady = NO;
+        self.emittedVieneuPort = 0;
     }
 }
 
@@ -1988,7 +2035,12 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
         NSInteger detectedPort = running ? port : (autoProbe ? [strongSelf probeLocalVieneuPorts] : 0);
         NSArray<NSString *> *stderrTail = [strongSelf snapshotVieneuStderrLines];
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (detectedPort > 0) strongSelf.detectedVieneuPort = detectedPort;
+            if (detectedPort > 0) {
+                strongSelf.detectedVieneuPort = detectedPort;
+            } else if (!running && strongSelf.detectedVieneuPort == port) {
+                strongSelf.detectedVieneuPort = 0;
+                strongSelf.emittedVieneuPort = 0;
+            }
             [strongSelf dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
                 @"requestId": requestId,
                 @"ok": @YES,
@@ -2028,6 +2080,10 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
         dispatch_async(dispatch_get_main_queue(), ^{
             TEnglishAppDelegate *strongSelf = weakSelf;
             if (!strongSelf) return;
+            if (!stillRunning && strongSelf.detectedVieneuPort == port) {
+                strongSelf.detectedVieneuPort = 0;
+                strongSelf.emittedVieneuPort = 0;
+            }
             [strongSelf dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
                 @"requestId": requestId,
                 @"ok": @YES,

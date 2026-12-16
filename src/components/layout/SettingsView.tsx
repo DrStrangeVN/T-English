@@ -265,6 +265,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     );
   }, [vieneuVoices, voiceFilter]);
 
+  const previewVieneuVoiceSample = (sampleText: string, voiceId: string, labelName: string) => {
+    const cfg = settingsRef.current.ttsConfig;
+    speakVietnamese(sampleText, {
+      forceVieneu: true,
+      voiceId,
+      ttsConfig: cfg,
+      onVieneuPlay: () => {
+        if (!mountedRef.current) return;
+        setVieneuStatus((prev) =>
+          prev.state === 'error'
+            ? { state: 'ok', message: `Đang phát thử giọng ${labelName} (VieNeu 48kHz).` }
+            : prev
+        );
+      },
+      onVieneuFallback: (reason) => {
+        if (!mountedRef.current) return;
+        setVieneuStatus({ state: 'error', message: reason });
+        onShowToast(reason);
+      },
+    });
+  };
+
   const handleCheckVieneu = async (overrideUrl?: string, readyHealth?: Awaited<ReturnType<typeof checkVieneuHealth>>) => {
     const targetUrl = overrideUrl ?? settings.ttsConfig.vieneuUrl;
     setVieneuStatus({ state: 'checking', message: 'Đang kết nối VieNeu Local Engine...' });
@@ -684,7 +706,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <button
             type="button"
             className="gb sm"
-            onClick={() => speakVietnamese('Xin chào, đây là giọng đọc VieNeu 48kHz hỗ trợ học song ngữ trong T-English.')}
+            onClick={() => {
+              const cfg = settingsRef.current.ttsConfig;
+              const chosen = vieneuVoices.find((v) => v.id === cfg.voiceId);
+              const labelName = chosen?.name || cfg.voiceName || cfg.voiceId || 'VieNeu';
+              previewVieneuVoiceSample(
+                'Xin chào, đây là giọng đọc VieNeu 48kHz hỗ trợ học song ngữ trong T-English.',
+                cfg.voiceId,
+                labelName
+              );
+            }}
           >
             <IconVolume size={13} />
             <span>Thử VI (VieNeu)</span>
@@ -740,10 +771,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   aria-label="Chọn giọng đọc VieNeu"
                   className="input-field"
                   style={{ flex: 1 }}
+                  disabled={filteredVoices.length === 0}
                   value={
-                    filteredVoices.some((v) => v.id === settings.ttsConfig.voiceId)
-                      ? settings.ttsConfig.voiceId
-                      : (filteredVoices[0]?.id ?? settings.ttsConfig.voiceId)
+                    filteredVoices.length === 0
+                      ? ''
+                      : filteredVoices.some((v) => v.id === settings.ttsConfig.voiceId)
+                        ? settings.ttsConfig.voiceId
+                        : filteredVoices[0].id
                   }
                   onChange={(e) => {
                     const chosen = vieneuVoices.find((v) => v.id === e.target.value);
@@ -753,36 +787,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     });
                   }}
                 >
-                  {filteredVoices.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.name}{v.description ? ` — ${v.description}` : ''}
+                  {filteredVoices.length === 0 ? (
+                    <option value="" disabled>
+                      Không tìm thấy giọng phù hợp
                     </option>
-                  ))}
+                  ) : (
+                    filteredVoices.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name}{v.description ? ` — ${v.description}` : ''}
+                      </option>
+                    ))
+                  )}
                 </select>
                 <button
                   type="button"
                   className="gb sm hl"
                   aria-label="Nghe thử giọng VieNeu đang chọn"
+                  disabled={filteredVoices.length === 0}
                   onClick={() => {
+                    if (filteredVoices.length === 0) return;
                     const cfg = settingsRef.current.ttsConfig;
                     const selectedId = filteredVoices.some((v) => v.id === cfg.voiceId)
                       ? cfg.voiceId
-                      : (filteredVoices[0]?.id || cfg.voiceId || vieneuVoices[0]?.id || '');
+                      : filteredVoices[0].id;
                     const chosen = vieneuVoices.find((v) => v.id === selectedId);
                     const sampleName = chosen?.name || cfg.voiceName || selectedId || 'VieNeu';
-                    speakVietnamese(
+                    previewVieneuVoiceSample(
                       `Xin chào, tôi là ${sampleName}. Đây là bản nghe thử giọng VieNeu 48 kilohertz trên T-English.`,
-                      {
-                        forceVieneu: true,
-                        voiceId: selectedId,
-                        ttsConfig: cfg,
-                        onVieneuFallback: (reason) => {
-                          if (mountedRef.current) {
-                            setVieneuStatus({ state: 'error', message: reason });
-                          }
-                          onShowToast(reason);
-                        },
-                      }
+                      selectedId,
+                      sampleName
                     );
                   }}
                 >

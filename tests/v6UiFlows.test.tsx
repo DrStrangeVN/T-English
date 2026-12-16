@@ -94,7 +94,7 @@ describe('T-English v6.0 UI Flows — Wave 1 Bug Fixes & Wave 2 Power Features',
     });
     const stopSpy = vi.spyOn(speechIO, 'stopSpeaking').mockImplementation(() => {});
 
-    render(
+    const { rerender } = render(
       <FloatingMiniDock
         cards={[suspended, eligible]}
         onAddStudyMinutes={onAddStudyMinutes}
@@ -117,6 +117,16 @@ describe('T-English v6.0 UI Flows — Wave 1 Bug Fixes & Wave 2 Power Features',
     });
     expect(speakVi).toHaveBeenCalledWith('thực tế', expect.any(Object));
 
+    // Toggling bilingual Headphones OFF while in Commute respects EN-only (does NOT speak Vietnamese)
+    speakVi.mockClear();
+    speakEn.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: /Bật tắt phát lặp song ngữ/i }));
+    act(() => {
+      vi.advanceTimersByTime(1300);
+    });
+    expect(speakEn).toHaveBeenCalledWith('pragmatic', expect.any(Object));
+    expect(speakVi).not.toHaveBeenCalled();
+
     // Pause via play button -> primary label becomes "Phát Commute" (zero duplicate "Commute" button label!)
     fireEvent.click(screen.getByRole('button', { name: /^pragmatic$/i }));
     expect(screen.getAllByRole('button', { name: /^Commute$/i })).toHaveLength(1);
@@ -132,6 +142,26 @@ describe('T-English v6.0 UI Flows — Wave 1 Bug Fixes & Wave 2 Power Features',
     expect(stopSpy).toHaveBeenCalled();
     expect(screen.getByRole('button', { name: /^Audio Loop$/i })).toBeTruthy();
     expect(screen.getByRole('button', { name: /^Commute$/i }).getAttribute('aria-pressed')).toBe('false');
+
+    // Transition from active regular Audio Loop -> 1-click Commute switches cleanly into Commute sequence
+    speakEn.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: /^Audio Loop$/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^Commute$/i }));
+    expect(speakEn).toHaveBeenCalledWith('pragmatic', expect.any(Object));
+
+    // Mid-playback card suspension (eligibleCards drops to 0) stops playback & clears active looping state
+    stopSpy.mockClear();
+    rerender(
+      <FloatingMiniDock
+        cards={[suspended]}
+        onAddStudyMinutes={onAddStudyMinutes}
+        onShowToast={onToast}
+      />
+    );
+    expect(stopSpy).toHaveBeenCalled();
+    const stoppedBtn = screen.getByRole('button', { name: /^Phát Commute$/i }) as HTMLButtonElement;
+    expect(stoppedBtn.disabled).toBe(true);
+    expect(stoppedBtn.className).not.toContain('hl');
 
     // Edge case: zero eligible cards -> clicking Commute does NOT start playback and still has no duplicate "Commute" label
     cleanup();
@@ -152,7 +182,9 @@ describe('T-English v6.0 UI Flows — Wave 1 Bug Fixes & Wave 2 Power Features',
     expect(onToast).toHaveBeenCalledWith(expect.stringMatching(/Chưa có thẻ đủ điều kiện/i));
   });
 
-  it('SettingsView: per-voice VieNeu "Nghe thử" forces VieNeu for exact selected voice even under engine=system and notifies on endpoint failure', async () => {
+  it('SettingsView: per-voice "Nghe thử" & "Thử VI (VieNeu)" run real forceVieneu fetch end-to-end under engine=system, surface fallback on 503, clear stale error on success, and guard empty voice filter', async () => {
+    vi.restoreAllMocks();
+    speechIO.clearSpeechCache();
     const state = createDefaultState();
     state.settings.ttsConfig = {
       ...state.settings.ttsConfig,
@@ -163,7 +195,53 @@ describe('T-English v6.0 UI Flows — Wave 1 Bug Fixes & Wave 2 Power Features',
       voiceId: 'khanh-an',
       voiceName: 'Khánh An',
     };
+    speechIO.configureSpeechEngine(state.settings.ttsConfig);
 
+    const origAudio = globalThis.Audio;
+    const origSynth = window.speechSynthesis;
+    const origUtter = globalThis.SpeechSynthesisUtterance;
+    const origCreateObjUrl = URL.createObjectURL;
+    const origRevokeObjUrl = URL.revokeObjectURL;
+
+    const synthSpeak = vi.fn();
+    const playedAudios: Array<{ play: ReturnType<typeof vi.fn> }> = [];
+    Object.defineProperty(window, 'speechSynthesis', {
+      value: {
+        getVoices: () => [],
+        cancel: vi.fn(),
+        speak: synthSpeak,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+      configurable: true,
+    });
+    class MockUtter {
+      text: string;
+      lang = '';
+      rate = 1;
+      constructor(t: string) {
+        this.text = t;
+      }
+    }
+    vi.stubGlobal('SpeechSynthesisUtterance', MockUtter);
+    vi.stubGlobal(
+      'Audio',
+      class MockAudio {
+        src: string;
+        playbackRate = 1;
+        play = vi.fn().mockResolvedValue(undefined);
+        pause = vi.fn();
+        constructor(src: string) {
+          this.src = src;
+          playedAudios.push(this);
+        }
+      }
+    );
+    URL.createObjectURL = vi.fn().mockReturnValue('blob:settings-vieneu-e2e');
+    URL.revokeObjectURL = vi.fn();
+
+    const wav = speechIO.pcm16ToWavBytes(new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]).buffer);
+    const speechBodies: Array<{ voice?: string; input?: string }> = [];
     const jsonResp = (data: unknown) => ({
       ok: true,
       status: 200,
@@ -180,60 +258,111 @@ describe('T-English v6.0 UI Flows — Wave 1 Bug Fixes & Wave 2 Power Features',
             { id: 'nhat-phong', name: 'Nhật Phong', description: 'Nam miền Bắc' },
           ],
         })
-      );
+      )
+      // 1st Nghe thử -> HTTP 503 failure -> triggers fallback toast + error badge + system speech
+      .mockImplementationOnce(async (_url, init) => {
+        speechBodies.push(JSON.parse(String(init?.body ?? '{}')));
+        return {
+          ok: false,
+          status: 503,
+          headers: { get: () => 'text/plain' },
+          arrayBuffer: async () => new TextEncoder().encode('Service Unavailable').buffer,
+        };
+      })
+      // 2nd Nghe thử -> HTTP 200 WAV success -> plays VieNeu Audio & clears stale error badge
+      .mockImplementationOnce(async (_url, init) => {
+        speechBodies.push(JSON.parse(String(init?.body ?? '{}')));
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'audio/wav' },
+          arrayBuffer: async () => wav.buffer.slice(0),
+        };
+      })
+      // "Thử VI (VieNeu)" button -> also forces VieNeu under engine=system
+      .mockImplementationOnce(async (_url, init) => {
+        speechBodies.push(JSON.parse(String(init?.body ?? '{}')));
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'audio/wav' },
+          arrayBuffer: async () => wav.buffer.slice(0),
+        };
+      });
     vi.stubGlobal('fetch', fetchMock);
 
-    const onToast = vi.fn();
-    const SettingsHarness: React.FC = () => {
-      const [settings, setSettings] = React.useState(state.settings);
-      return (
-        <SettingsView
-          settings={settings}
-          cards={state.cards}
-          onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
-          onShowToast={onToast}
-          onResetAll={vi.fn()}
-        />
-      );
-    };
+    try {
+      const onToast = vi.fn();
+      const SettingsHarness: React.FC = () => {
+        const [settings, setSettings] = React.useState(state.settings);
+        return (
+          <SettingsView
+            settings={settings}
+            cards={state.cards}
+            onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+            onShowToast={onToast}
+            onResetAll={vi.fn()}
+          />
+        );
+      };
 
-    render(<SettingsHarness />);
+      render(<SettingsHarness />);
 
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /Kiểm tra kết nối & nạp giọng VieNeu/i }));
-    });
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Kiểm tra kết nối & nạp giọng VieNeu/i }));
+      });
 
-    const select = await screen.findByLabelText(/Chọn giọng đọc VieNeu/i);
-    fireEvent.change(select, { target: { value: 'nhat-phong' } });
+      const select = await screen.findByLabelText(/Chọn giọng đọc VieNeu/i);
+      fireEvent.change(select, { target: { value: 'nhat-phong' } });
 
-    const speakViSpy = vi.spyOn(speechIO, 'speakVietnamese');
-    speakViSpy.mockClear();
-    fireEvent.click(screen.getByRole('button', { name: /Nghe thử giọng VieNeu đang chọn/i }));
-    expect(speakViSpy).toHaveBeenCalledTimes(1);
-    const [sampleText, opts] = speakViSpy.mock.calls[0];
-    expect(sampleText).toContain('Nhật Phong');
-    expect(opts).toEqual(
-      expect.objectContaining({
-        forceVieneu: true,
-        voiceId: 'nhat-phong',
-        ttsConfig: expect.objectContaining({
-          engine: 'system',
-          useVieneuForVietnamese: false,
-          vieneuUrl: 'http://127.0.0.1:8766',
-          voiceId: 'nhat-phong',
-        }),
-        onVieneuFallback: expect.any(Function),
-      })
-    );
+      // 1. Click Nghe thử when endpoint returns 503 -> hits real /v1/audio/speech with voice="nhat-phong", falls back cleanly
+      onToast.mockClear();
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Nghe thử giọng VieNeu đang chọn/i }));
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(speechBodies[0]?.voice).toBe('nhat-phong');
+      expect(speechBodies[0]?.input).toContain('Nhật Phong');
+      expect(synthSpeak).toHaveBeenCalledTimes(1);
+      expect(onToast).toHaveBeenCalledWith(expect.stringMatching(/503.*đang phát tạm bằng giọng hệ thống/i));
+      expect(screen.getByText(/503.*đang phát tạm bằng giọng hệ thống/i)).toBeTruthy();
 
-    // Invoking onVieneuFallback surfaces visible error status & toast cleanly
-    onToast.mockClear();
-    act(() => {
-      opts?.onVieneuFallback?.('Không thể kết nối VieNeu TTS — đang phát tạm bằng giọng hệ thống.');
-    });
-    expect(onToast).toHaveBeenCalledWith(expect.stringMatching(/VieNeu TTS/i));
-    expect(screen.getByText(/đang phát tạm bằng giọng hệ thống/i)).toBeTruthy();
-    vi.unstubAllGlobals();
+      // 2. Click Nghe thử again when endpoint recovers (200 WAV) -> plays VieNeu audio & clears stale error badge
+      synthSpeak.mockClear();
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Nghe thử giọng VieNeu đang chọn/i }));
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(speechBodies[1]?.voice).toBe('nhat-phong');
+      expect(playedAudios).toHaveLength(1);
+      expect(playedAudios[0].play).toHaveBeenCalledTimes(1);
+      expect(synthSpeak).not.toHaveBeenCalled();
+      expect(screen.queryByText(/đang phát tạm bằng giọng hệ thống/i)).toBeNull();
+      expect(screen.getByText(/Đang phát thử giọng Nhật Phong/i)).toBeTruthy();
+
+      // 3. "Thử VI (VieNeu)" button also forces VieNeu under engine=system
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Thử VI \(VieNeu\)/i }));
+        await new Promise((r) => setTimeout(r, 30));
+      });
+      expect(speechBodies[2]?.voice).toBe('nhat-phong');
+      expect(playedAudios).toHaveLength(2);
+
+      // 4. Filtering to 0 voices disables Nghe thử and shows empty placeholder
+      const searchInput = screen.getByLabelText(/Tìm kiếm giọng đọc VieNeu/i);
+      fireEvent.change(searchInput, { target: { value: 'khong-ton-tai-999' } });
+      expect((screen.getByRole('button', { name: /Nghe thử giọng VieNeu đang chọn/i }) as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.getByText(/Không tìm thấy giọng phù hợp/i)).toBeTruthy();
+    } finally {
+      speechIO.stopSpeaking();
+      speechIO.clearSpeechCache();
+      globalThis.Audio = origAudio;
+      globalThis.SpeechSynthesisUtterance = origUtter;
+      Object.defineProperty(window, 'speechSynthesis', { value: origSynth, configurable: true });
+      URL.createObjectURL = origCreateObjUrl;
+      URL.revokeObjectURL = origRevokeObjUrl;
+      vi.unstubAllGlobals();
+    }
   });
 
   it('WritingStudioView: stops timer at 00:00, prevents duplicate XP farming on unchanged draft, and streams Band 8.5 Rewrite', async () => {
