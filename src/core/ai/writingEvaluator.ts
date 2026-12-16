@@ -1,7 +1,7 @@
 import type { WritingPrompt } from '../../data/writingPrompts';
 import { LUDWIG_CORPUS } from '../../data/ludwigCorpus';
 import { PHRASAL_VERBS_VAULT } from '../../data/phrasalVerbs';
-import { callAIJsonCompletion, type AIConfig } from './tutorService';
+import { callAIJsonCompletion, callAIStreamCompletion, type AIConfig } from './tutorService';
 
 export type WritingTone = 'ielts-academic' | 'business-email' | 'tech-rfc' | 'conversational';
 
@@ -403,7 +403,30 @@ function analyzeStyleDiagnostics(
   };
 }
 
+function matchesCollocationPhrase(lowerText: string, rawPhrase: string): boolean {
+  const normalized = rawPhrase
+    .toLowerCase()
+    .replace(/\[.*?\]|\(.*?\)/g, ' ')
+    .replace(/[^a-z\s'-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalized) return false;
+  if (lowerText.includes(normalized)) return true;
+  const contentWords = normalized
+    .split(' ')
+    .filter((w) => w.length >= 4 && !['with', 'from', 'that', 'this', 'into', 'over', 'about', 'upon'].includes(w));
+  if (contentWords.length <= 1) {
+    const single = contentWords[0] ?? normalized;
+    return new RegExp(`\\b${single.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(lowerText);
+  }
+  const hits = contentWords.filter((w) =>
+    new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').test(lowerText)
+  ).length;
+  return hits >= Math.min(2, contentWords.length);
+}
+
 function roundHalfBand(val: number, min = 2.5, max = 9.0): number {
+  if (!Number.isFinite(val)) return min;
   const clamped = Math.min(max, Math.max(min, val));
   return Math.round(clamped * 2) / 2;
 }
@@ -497,7 +520,7 @@ export function evaluateWriting(
   // 1. Task Response (word coverage + prompt lexicon alignment)
   const coverageRatio = Math.min(1, wordCount / Math.max(80, prompt.minWords));
   const promptKeywordsUsed = prompt.band8Lexicon.filter((item) =>
-    lower.includes(item.phrase.split(' ')[0].toLowerCase())
+    matchesCollocationPhrase(lower, item.phrase)
   ).length;
   const taskRaw = 4.5 + coverageRatio * 3.0 + Math.min(1.5, promptKeywordsUsed * 0.4);
 
@@ -586,7 +609,7 @@ export async function evaluateWritingWithAI(
     systemPrompt: sysInstruction,
     messages: [{ role: 'user', content: text }],
     temperature: 0.3,
-    timeoutMs: 16_000,
+    timeoutMs: 30_000,
   });
 
   if (!completion.ok) {
@@ -598,11 +621,11 @@ export async function evaluateWritingWithAI(
   }
 
   const parsed = completion.data;
-  if (typeof parsed.overallBand !== 'number') {
+  if (typeof parsed.overallBand !== 'number' || !Number.isFinite(parsed.overallBand)) {
     return {
       ...local,
       source: 'builtin',
-      fallbackReason: 'AI Provider trả về thiếu overallBand — đang dùng bộ chấm cục bộ.',
+      fallbackReason: 'AI Provider trả về thiếu overallBand hợp lệ — đang dùng bộ chấm cục bộ.',
     };
   }
 
@@ -638,19 +661,19 @@ export async function evaluateWritingWithAI(
     ...local,
     overallBand: roundHalfBand(parsed.overallBand, 2.0, 9.0),
     taskResponse:
-      typeof parsed.taskResponse === 'number'
+      typeof parsed.taskResponse === 'number' && Number.isFinite(parsed.taskResponse)
         ? roundHalfBand(parsed.taskResponse, 2.0, 9.0)
         : local.taskResponse,
     coherenceCohesion:
-      typeof parsed.coherenceCohesion === 'number'
+      typeof parsed.coherenceCohesion === 'number' && Number.isFinite(parsed.coherenceCohesion)
         ? roundHalfBand(parsed.coherenceCohesion, 2.0, 9.0)
         : local.coherenceCohesion,
     lexicalResource:
-      typeof parsed.lexicalResource === 'number'
+      typeof parsed.lexicalResource === 'number' && Number.isFinite(parsed.lexicalResource)
         ? roundHalfBand(parsed.lexicalResource, 2.0, 9.0)
         : local.lexicalResource,
     grammaticalRange:
-      typeof parsed.grammaticalRange === 'number'
+      typeof parsed.grammaticalRange === 'number' && Number.isFinite(parsed.grammaticalRange)
         ? roundHalfBand(parsed.grammaticalRange, 2.0, 9.0)
         : local.grammaticalRange,
     coachSummaryVi:
@@ -664,4 +687,46 @@ export async function evaluateWritingWithAI(
     inlineDiffs: mergedDiffs,
     source: 'live',
   };
+}
+
+/**
+ * Real-Time Streaming Band 8.5 Rewrite for Writing Studio (SSE / ReadableStream with clean cancellation).
+ */
+export async function streamBand85Rewrite(params: {
+  text: string;
+  prompt: WritingPrompt;
+  config: AIConfig;
+  tone?: WritingTone;
+  signal?: AbortSignal;
+  onToken: (delta: string, fullText: string) => void;
+}): Promise<{ ok: true; text: string } | { ok: false; aborted?: boolean; reason: string }> {
+  const { text, prompt, config, tone = 'ielts-academic', signal, onToken } = params;
+  const clean = text.trim();
+  if (!clean) return { ok: false, reason: 'Vui lòng nhập bài viết trước khi nâng cấp Band 8.5.' };
+  if (config.provider === 'builtin') {
+    const fallback = prompt.modelBand85;
+    onToken(fallback, fallback);
+    return { ok: true, text: fallback };
+  }
+
+  const toneInstructionMap: Record<WritingTone, string> = {
+    'ielts-academic': 'IELTS Academic Band 8.5 register (formal, cohesive academic prose, zero contractions)',
+    'business-email': 'Executive Business Email register (crisp active voice, clear recommendations)',
+    'tech-rfc': 'Staff Engineer Technical RFC register (measurable SLOs, architectural tradeoffs)',
+    conversational: 'Polished C1 Conversational register (idiomatic, clear rhythm)',
+  };
+
+  return callAIStreamCompletion({
+    config,
+    systemPrompt:
+      `You are an IELTS Band 8.5 & Executive Style Editor. Rewrite the learner's draft for prompt "${prompt.title}" ` +
+      `into ${toneInstructionMap[tone]}, preserving all core arguments while elevating vocabulary, cohesion, and grammar. ` +
+      `Output ONLY the upgraded English prose with no markdown fences or preamble.`,
+    messages: [{ role: 'user', content: clean }],
+    temperature: 0.35,
+    timeoutMs: 35_000,
+    jsonMode: false,
+    signal,
+    onToken,
+  });
 }

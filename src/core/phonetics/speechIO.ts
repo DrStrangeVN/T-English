@@ -23,7 +23,11 @@ export interface SpeechRuntimeState {
 let activeTtsConfig: TtsConfig = { ...DEFAULT_TTS_CONFIG };
 let activeAudio: HTMLAudioElement | null = null;
 let activeAudioUrl: string | null = null;
+let activeSpeechAbort: AbortController | null = null;
 let speechRequestSeq = 0;
+let cachedEnglishVoices: Array<{ name: string; lang: string }> = [];
+let voicesChangeBound = false;
+const voiceChangeListeners = new Set<(voices: Array<{ name: string; lang: string }>) => void>();
 let runtimeState: SpeechRuntimeState = {
   status: 'idle',
   text: '',
@@ -346,6 +350,184 @@ export async function nativeHttpRequest(params: {
   }
 }
 
+export interface NativeHttpStreamResult {
+  ok: boolean;
+  status: number;
+  text: string;
+  aborted?: boolean;
+  error?: string;
+}
+
+export function cancelNativeHttpStream(requestId: string): void {
+  if (!requestId || !hasNativeMacBridge() || typeof window === 'undefined') return;
+  try {
+    const win = window as unknown as {
+      webkit?: { messageHandlers?: { tenglish?: { postMessage: (msg: unknown) => void } } };
+    };
+    win.webkit?.messageHandlers?.tenglish?.postMessage({
+      action: 'cancelNativeHttpStream',
+      requestId,
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export async function nativeHttpStreamRequest(params: {
+  url: string;
+  method?: 'GET' | 'POST';
+  headers?: Record<string, string>;
+  body?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onChunk: (chunk: string) => void;
+}): Promise<NativeHttpStreamResult> {
+  const { url, method = 'POST', headers: extraHeaders = {}, body, timeoutMs = 45_000, signal, onChunk } = params;
+
+  if (signal?.aborted) {
+    return { ok: false, status: 0, text: '', aborted: true, error: 'Đã hủy yêu cầu' };
+  }
+
+  if (hasNativeMacBridge() && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    const requestId = `nhs-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    return new Promise<NativeHttpStreamResult>((resolve) => {
+      let settled = false;
+      let accumulated = '';
+      let lastStatus = 0;
+      let startedOk = true;
+
+      const finish = (res: NativeHttpStreamResult) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        window.removeEventListener('tenglish-http-stream', onStreamEvent);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(res);
+      };
+
+      const onAbort = () => {
+        cancelNativeHttpStream(requestId);
+        finish({ ok: false, status: lastStatus, text: accumulated, aborted: true, error: 'Đã dừng phản hồi AI' });
+      };
+
+      const timer = window.setTimeout(() => {
+        cancelNativeHttpStream(requestId);
+        finish({ ok: false, status: lastStatus, text: accumulated, error: 'Hết thời gian chờ stream AI' });
+      }, timeoutMs);
+
+      const onStreamEvent = (ev: Event) => {
+        const detail = (ev as CustomEvent<{
+          requestId?: string;
+          type?: 'start' | 'chunk' | 'done';
+          ok?: boolean;
+          status?: number;
+          text?: string;
+          error?: string;
+        }>).detail;
+        if (!detail || detail.requestId !== requestId || settled) return;
+        if (detail.type === 'start') {
+          lastStatus = detail.status ?? 0;
+          startedOk = Boolean(detail.ok);
+        } else if (detail.type === 'chunk' && typeof detail.text === 'string' && detail.text.length > 0) {
+          accumulated += detail.text;
+          if (startedOk) onChunk(detail.text);
+        } else if (detail.type === 'done') {
+          const finalStatus = detail.status ?? lastStatus;
+          finish({
+            ok: Boolean(detail.ok),
+            status: finalStatus,
+            text: accumulated,
+            error: detail.ok ? undefined : detail.error || `HTTP ${finalStatus}`,
+          });
+        }
+      };
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+      window.addEventListener('tenglish-http-stream', onStreamEvent);
+      try {
+        const win = window as unknown as {
+          webkit: { messageHandlers: { tenglish: { postMessage: (msg: unknown) => void } } };
+        };
+        win.webkit.messageHandlers.tenglish.postMessage({
+          action: 'nativeHttpStreamRequest',
+          requestId,
+          url,
+          method,
+          headers: extraHeaders,
+          body,
+          timeoutMs,
+        });
+      } catch {
+        finish({ ok: false, status: 0, text: '', error: 'Không thể khởi tạo native stream' });
+      }
+    });
+  }
+
+  // Browser ReadableStream fallback
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  signal?.addEventListener('abort', onExternalAbort, { once: true });
+  const timer =
+    typeof globalThis.setTimeout === 'function'
+      ? globalThis.setTimeout(() => controller.abort(), timeoutMs)
+      : 0;
+
+  let accumulated = '';
+  try {
+    const reqHeaders: Record<string, string> = { ...extraHeaders };
+    if (body && method === 'POST' && !reqHeaders['Content-Type']) {
+      reqHeaders['Content-Type'] = 'application/json';
+    }
+    const res = await fetch(url, {
+      method,
+      headers: reqHeaders,
+      body,
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const errText = typeof res.text === 'function' ? await res.text().catch(() => '') : '';
+      return { ok: false, status: res.status, text: errText, error: `HTTP ${res.status}` };
+    }
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const piece = decoder.decode(value, { stream: true });
+        if (piece) {
+          accumulated += piece;
+          onChunk(piece);
+        }
+      }
+      const flushTail = decoder.decode();
+      if (flushTail) {
+        accumulated += flushTail;
+        onChunk(flushTail);
+      }
+      return { ok: true, status: res.status, text: accumulated };
+    }
+    const fullText = typeof res.text === 'function' ? await res.text() : '';
+    if (fullText) {
+      accumulated = fullText;
+      onChunk(fullText);
+    }
+    return { ok: true, status: res.status, text: accumulated };
+  } catch (err) {
+    const isAbort = (err instanceof Error && err.name === 'AbortError') || Boolean(signal?.aborted);
+    return {
+      ok: false,
+      status: 0,
+      text: accumulated,
+      aborted: isAbort,
+      error: isAbort ? 'Đã dừng phản hồi AI' : 'Lỗi mạng hoặc CORS khi stream AI',
+    };
+  } finally {
+    signal?.removeEventListener('abort', onExternalAbort);
+    if (timer) globalThis.clearTimeout(timer);
+  }
+}
+
 async function requestLocalVieneuDaemon(action: 'startLocalVieneu' | 'checkLocalVieneuStatus', port = 8766): Promise<{
   ok: boolean;
   running: boolean;
@@ -622,8 +804,18 @@ function makeTaskId(): string {
   return `teng-${Date.now().toString(36)}-${rand}`;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => globalThis.setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onDone = (completed: boolean) => {
+      globalThis.clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(completed);
+    };
+    const onAbort = () => onDone(false);
+    const timer = globalThis.setTimeout(() => onDone(true), ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function decodeAudioResultToBlob(resp: NativeHttpResult): Blob | null {
@@ -657,8 +849,10 @@ function decodeAudioResultToBlob(resp: NativeHttpResult): Blob | null {
 export async function synthesizeVieneuAudio(
   text: string,
   config: TtsConfig = activeTtsConfig,
-  speedOverride?: number
+  speedOverride?: number,
+  signal?: AbortSignal
 ): Promise<Blob | null> {
+  if (signal?.aborted) return null;
   const cleanText = text.trim();
   const base = normalizeBaseUrl(config.vieneuUrl);
   if (!cleanText || !base) return null;
@@ -666,7 +860,8 @@ export async function synthesizeVieneuAudio(
   // HA applies 0.75..1.5 on the server; retain that factor to avoid doubling tempo on replay.
   const requestedSpeed = speedOverride ?? config.speed ?? 1.0;
   const serverSpeed = Math.min(1.5, Math.max(0.75, requestedSpeed));
-  const cacheKey = `${base}|${config.voiceId}|${serverSpeed.toFixed(2)}|${cleanText}`;
+  const mode = config.vieneuMode || 'auto';
+  const cacheKey = `${base}|${mode}|${config.voiceId}|${serverSpeed.toFixed(2)}|${cleanText}`;
   const cached = audioBlobCache.get(cacheKey);
   if (cached) {
     audioBlobCache.delete(cacheKey);
@@ -693,6 +888,7 @@ export async function synthesizeVieneuAudio(
     headers: {
       'X-Task-Id': taskId,
       'X-VieNeu-Worker': 'auto',
+      'X-VieNeu-Mode': mode,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(payload),
@@ -700,14 +896,18 @@ export async function synthesizeVieneuAudio(
     eventChannel: 'vieneu',
   });
 
-  if (!resp.ok || resp.buffer.byteLength === 0) {
+  if (signal?.aborted || !resp.ok || resp.buffer.byteLength === 0) {
     return null;
   }
 
   let blob: Blob | null = null;
+  const isAsyncJobResponse = resp.status === 202 || looksLikeJsonBuffer(resp.buffer, resp.contentType);
 
-  // Async HA Coordinator protocol: HTTP 202 Accepted or JSON job descriptor
-  if (resp.status === 202 || looksLikeJsonBuffer(resp.buffer, resp.contentType)) {
+  // Honor explicit TtsConfig.vieneuMode ('direct' refuses coordinator polling; 'coordinator' / 'auto' polls /jobs/{id})
+  if (isAsyncJobResponse) {
+    if (mode === 'direct') {
+      return null;
+    }
     let jobId = taskId;
     try {
       const parsed = JSON.parse(resp.text || new TextDecoder().decode(resp.buffer)) as {
@@ -722,9 +922,13 @@ export async function synthesizeVieneuAudio(
       return null;
     }
 
-    // Poll GET /jobs/{id} until completed (up to 18s)
+    // Poll GET /jobs/{id} until completed (up to 18s), cancelling immediately on stopSpeaking/new request
     for (let attempt = 0; attempt < 45; attempt += 1) {
-      if (attempt > 0) await sleep(400);
+      if (signal?.aborted) return null;
+      if (attempt > 0) {
+        const waited = await sleep(400, signal);
+        if (!waited || signal?.aborted) return null;
+      }
       const statusResp = await nativeHttpRequest({
         url: `${base}/jobs/${encodeURIComponent(jobId)}`,
         method: 'GET',
@@ -732,12 +936,13 @@ export async function synthesizeVieneuAudio(
         timeoutMs: 8_000,
         eventChannel: 'vieneu',
       });
-      if (!statusResp.ok) return null;
+      if (signal?.aborted || !statusResp.ok) return null;
       try {
         const job = JSON.parse(statusResp.text || new TextDecoder().decode(statusResp.buffer)) as {
           state?: string;
         };
         if (job.state === 'completed') {
+          if (signal?.aborted) return null;
           const audioResp = await nativeHttpRequest({
             url: `${base}/jobs/${encodeURIComponent(jobId)}/audio`,
             method: 'GET',
@@ -745,6 +950,7 @@ export async function synthesizeVieneuAudio(
             timeoutMs: 20_000,
             eventChannel: 'vieneu',
           });
+          if (signal?.aborted) return null;
           blob = decodeAudioResultToBlob(audioResp);
           break;
         }
@@ -761,8 +967,7 @@ export async function synthesizeVieneuAudio(
   }
 
   if (!blob) return null;
-  const isDirect = resp.status !== 202 && !looksLikeJsonBuffer(resp.buffer, resp.contentType);
-  audioServerSpeed.set(blob, isDirect && /\bspeed\b/i.test(resp.vieneuIgnored ?? '') ? 1 : serverSpeed);
+  audioServerSpeed.set(blob, !isAsyncJobResponse && /\bspeed\b/i.test(resp.vieneuIgnored ?? '') ? 1 : serverSpeed);
 
   if (audioBlobCache.size >= MAX_AUDIO_CACHE) {
     const oldestKey = audioBlobCache.keys().next().value;
@@ -785,7 +990,8 @@ export function prefetchVieneuAudio(
   const base = normalizeBaseUrl(config.vieneuUrl);
   if (!base) return;
   const serverSpeed = Math.min(1.5, Math.max(0.75, config.speed ?? 1.0));
-  const key = `${base}|${config.voiceId}|${serverSpeed.toFixed(2)}|${clean}`;
+  const mode = config.vieneuMode || 'auto';
+  const key = `${base}|${mode}|${config.voiceId}|${serverSpeed.toFixed(2)}|${clean}`;
   if (audioBlobCache.has(key) || prefetchInFlight.has(key)) return;
   prefetchInFlight.add(key);
   void synthesizeVieneuAudio(clean, config, serverSpeed)
@@ -801,6 +1007,8 @@ function stopActiveVieneuAudio(): void {
       activeAudio.pause();
       activeAudio.onended = null;
       activeAudio.onerror = null;
+      activeAudio.onloadedmetadata = null;
+      activeAudio.ontimeupdate = null;
     } catch {
       // ignore
     }
@@ -812,16 +1020,60 @@ function stopActiveVieneuAudio(): void {
   }
 }
 
-export function getAvailableEnglishVoices(): Array<{ name: string; lang: string }> {
+function refreshEnglishVoicesCache(): Array<{ name: string; lang: string }> {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return [];
   try {
-    return window.speechSynthesis
+    const list = window.speechSynthesis
       .getVoices()
       .filter((v) => v.lang.toLowerCase().startsWith('en'))
       .map((v) => ({ name: v.name, lang: v.lang }));
+    if (list.length > 0 || cachedEnglishVoices.length === 0) {
+      cachedEnglishVoices = list;
+    }
+    return cachedEnglishVoices;
   } catch {
-    return [];
+    return cachedEnglishVoices;
   }
+}
+
+function ensureVoicesChangedSubscription(): void {
+  if (voicesChangeBound || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  voicesChangeBound = true;
+  const notify = () => {
+    const voices = refreshEnglishVoicesCache();
+    voiceChangeListeners.forEach((fn) => {
+      try {
+        fn(voices);
+      } catch {
+        // ignore
+      }
+    });
+  };
+  try {
+    if (typeof window.speechSynthesis.addEventListener === 'function') {
+      window.speechSynthesis.addEventListener('voiceschanged', notify);
+    } else {
+      window.speechSynthesis.onvoiceschanged = notify;
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function getAvailableEnglishVoices(): Array<{ name: string; lang: string }> {
+  ensureVoicesChangedSubscription();
+  return refreshEnglishVoicesCache();
+}
+
+export function subscribeSystemVoicesChanged(
+  listener: (voices: Array<{ name: string; lang: string }>) => void
+): () => void {
+  ensureVoicesChangedSubscription();
+  voiceChangeListeners.add(listener);
+  listener(refreshEnglishVoicesCache());
+  return () => {
+    voiceChangeListeners.delete(listener);
+  };
 }
 
 function pickBestSystemVoice(
@@ -997,6 +1249,9 @@ function speakInternal(
   } = {}
 ): void {
   const seq = ++speechRequestSeq;
+  activeSpeechAbort?.abort();
+  const synthController = new AbortController();
+  activeSpeechAbort = synthController;
   clearWordBoundaryTimer();
   stopActiveVieneuAudio();
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -1015,9 +1270,9 @@ function speakInternal(
   emitSpeechState({ status: 'loading', text, lang: targetLang, engineUsed: 'vieneu' });
 
   const requestedRate = options.rate ?? activeTtsConfig.speed ?? 1.0;
-  void synthesizeVieneuAudio(text, activeTtsConfig, requestedRate)
+  void synthesizeVieneuAudio(text, activeTtsConfig, requestedRate, synthController.signal)
     .then((blob) => {
-      if (seq !== speechRequestSeq) return;
+      if (seq !== speechRequestSeq || synthController.signal.aborted) return;
       if (
         !blob ||
         typeof Audio === 'undefined' ||
@@ -1035,8 +1290,21 @@ function speakInternal(
       activeAudio = audio;
       activeAudioUrl = url;
 
+      const wordSpans: Array<{ idx: number; len: number }> = [];
+      if (options.onWordBoundary) {
+        const re = /\S+/g;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(text)) !== null) {
+          wordSpans.push({ idx: m.index, len: m[0].length });
+        }
+      }
+      let lastKaraokeIdx = -1;
+      let timeupdateActive = false;
+
       const cleanupAndDone = (callEnd: boolean) => {
         clearWordBoundaryTimer();
+        audio.onloadedmetadata = null;
+        audio.ontimeupdate = null;
         if (activeAudio === audio) {
           stopActiveVieneuAudio();
         } else if (typeof URL.revokeObjectURL === 'function') {
@@ -1048,6 +1316,31 @@ function speakInternal(
         }
       };
 
+      if (options.onWordBoundary && wordSpans.length > 0) {
+        audio.onloadedmetadata = () => {
+          if (seq !== speechRequestSeq || timeupdateActive) return;
+          if (Number.isFinite(audio.duration) && audio.duration > 0) {
+            const realDurMs = (audio.duration / Math.max(0.25, audio.playbackRate)) * 1000;
+            startProportionalWordBoundary(text, targetRate, options.onWordBoundary!, realDurMs);
+          }
+        };
+        audio.ontimeupdate = () => {
+          if (seq !== speechRequestSeq) return;
+          if (Number.isFinite(audio.duration) && audio.duration > 0) {
+            if (!timeupdateActive) {
+              timeupdateActive = true;
+              clearWordBoundaryTimer();
+            }
+            const progress = Math.min(0.999, Math.max(0, audio.currentTime / audio.duration));
+            const idx = Math.min(wordSpans.length - 1, Math.floor(progress * wordSpans.length));
+            if (idx !== lastKaraokeIdx) {
+              lastKaraokeIdx = idx;
+              options.onWordBoundary!(wordSpans[idx].idx, wordSpans[idx].len);
+            }
+          }
+        };
+      }
+
       audio.onended = () => cleanupAndDone(true);
       audio.onerror = () => {
         cleanupAndDone(false);
@@ -1057,7 +1350,7 @@ function speakInternal(
       };
 
       emitSpeechState({ status: 'playing', text, lang: targetLang, engineUsed: 'vieneu' });
-      if (options.onWordBoundary) {
+      if (options.onWordBoundary && wordSpans.length > 0) {
         const durMs = Number.isFinite(audio.duration) && audio.duration > 0 ? (audio.duration / audio.playbackRate) * 1000 : undefined;
         startProportionalWordBoundary(text, targetRate, options.onWordBoundary, durMs);
       }
@@ -1072,7 +1365,7 @@ function speakInternal(
       }
     })
     .catch(() => {
-      if (seq === speechRequestSeq) {
+      if (seq === speechRequestSeq && !synthController.signal.aborted) {
         speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
       }
     });
@@ -1129,6 +1422,8 @@ export function speakBilingual(
 
 export function stopSpeaking(): void {
   speechRequestSeq += 1;
+  activeSpeechAbort?.abort();
+  activeSpeechAbort = null;
   clearWordBoundaryTimer();
   stopActiveVieneuAudio();
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -1209,9 +1504,12 @@ export interface SpeechRecognitionSession {
 
 export function startSpeechCapture(callbacks: {
   locale?: string;
+  continuous?: boolean;
   onInterim?: (text: string) => void;
   onFinal: (text: string, meta?: { pauseRatio?: number }) => void;
   onRms?: (rmsLevel: number, pauseRatio: number) => void;
+  onPitch?: (pitchHz: number) => void;
+  onAudioRecorded?: (audioUrl: string) => void;
   onError?: (reason: string) => void;
   onEnd?: () => void;
 }): SpeechRecognitionSession | null {
@@ -1224,8 +1522,14 @@ export function startSpeechCapture(callbacks: {
     let latestPauseRatio = 0;
     let delivered = false;
     let stopped = false;
+    let endedEmitted = false;
+    let stopFlushTimer: number | null = null;
 
     const cleanup = () => {
+      if (stopFlushTimer !== null) {
+        window.clearTimeout(stopFlushTimer);
+        stopFlushTimer = null;
+      }
       window.removeEventListener('tenglish-native-speech', onNativeEvent);
     };
 
@@ -1235,6 +1539,25 @@ export function startSpeechCapture(callbacks: {
       callbacks.onFinal(txt, { pauseRatio: latestPauseRatio });
     };
 
+    const finalizeEnded = (audioBase64?: string) => {
+      if (endedEmitted) return;
+      endedEmitted = true;
+      cleanup();
+      if (audioBase64 && callbacks.onAudioRecorded && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        try {
+          const wavBuf = base64ToArrayBuffer(audioBase64);
+          if (wavBuf.byteLength > 44) {
+            const url = URL.createObjectURL(new Blob([wavBuf], { type: 'audio/wav' }));
+            callbacks.onAudioRecorded(url);
+          }
+        } catch {
+          // ignore decode error
+        }
+      }
+      if (latest) deliverOnce(latest);
+      callbacks.onEnd?.();
+    };
+
     const onNativeEvent = (ev: Event) => {
       const detail = (ev as CustomEvent<{
         sessionId?: string;
@@ -1242,6 +1565,8 @@ export function startSpeechCapture(callbacks: {
         text?: string;
         rmsLevel?: number;
         pauseRatio?: number;
+        pitchHz?: number;
+        audioBase64?: string;
         error?: string;
       }>).detail;
       if (!detail || detail.sessionId !== sessionId) return;
@@ -1250,6 +1575,9 @@ export function startSpeechCapture(callbacks: {
       }
       if (detail.type === 'rms') {
         callbacks.onRms?.(Number(detail.rmsLevel ?? 0), latestPauseRatio);
+        if (typeof detail.pitchHz === 'number' && Number.isFinite(detail.pitchHz) && detail.pitchHz >= 75 && detail.pitchHz <= 420) {
+          callbacks.onPitch?.(detail.pitchHz);
+        }
       } else if (detail.type === 'interim') {
         latest = String(detail.text ?? '').trim();
         callbacks.onInterim?.(latest);
@@ -1259,9 +1587,7 @@ export function startSpeechCapture(callbacks: {
       } else if (detail.type === 'error') {
         callbacks.onError?.(detail.error || 'speech_recognition_error');
       } else if (detail.type === 'ended') {
-        cleanup();
-        if (latest) deliverOnce(latest);
-        callbacks.onEnd?.();
+        finalizeEnded(detail.audioBase64);
       }
     };
 
@@ -1296,9 +1622,10 @@ export function startSpeechCapture(callbacks: {
         } catch {
           // ignore
         }
-        cleanup();
-        if (latest) deliverOnce(latest);
-        callbacks.onEnd?.();
+        // Allow up to 420ms grace window for macOS SFSpeechRecognizer endAudio+finish to flush final words
+        stopFlushTimer = window.setTimeout(() => {
+          finalizeEnded();
+        }, 420);
       },
     };
   }
@@ -1334,9 +1661,9 @@ export function startSpeechCapture(callbacks: {
 
   try {
     const rec = new Ctor();
-    rec.lang = 'en-US';
+    rec.lang = callbacks.locale || 'en-US';
     rec.interimResults = true;
-    rec.continuous = false;
+    rec.continuous = Boolean(callbacks.continuous);
     let latest = '';
     let delivered = false;
 
@@ -1354,7 +1681,7 @@ export function startSpeechCapture(callbacks: {
       latest = full.trim();
       callbacks.onInterim?.(latest);
       const last = event.results[event.results.length - 1];
-      if (last?.isFinal && latest) {
+      if (!rec.continuous && last?.isFinal && latest) {
         deliverOnce(latest);
       }
     };
@@ -1376,6 +1703,20 @@ export function startSpeechCapture(callbacks: {
   } catch {
     callbacks.onError?.('Không thể khởi tạo micro.');
     return null;
+  }
+}
+
+export function setMacGlobalHotkey(enabled: boolean): void {
+  try {
+    const win = window as unknown as {
+      webkit?: { messageHandlers?: { tenglish?: { postMessage: (msg: unknown) => void } } };
+    };
+    win.webkit?.messageHandlers?.tenglish?.postMessage({
+      action: 'setGlobalHotkey',
+      enabled: Boolean(enabled),
+    });
+  } catch {
+    // Web mode no-op
   }
 }
 

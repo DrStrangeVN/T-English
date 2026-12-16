@@ -74,6 +74,7 @@ interface FSRSDeckViewProps {
     meaningEn?: string;
     collocations?: string[];
     mnemonic?: string;
+    nuance?: string;
     cefr?: FsrsCard['cefr'];
   }) => void;
   onAddCardsBatch?: (
@@ -89,6 +90,7 @@ interface FSRSDeckViewProps {
       meaningEn?: string;
       collocations?: string[];
       mnemonic?: string;
+      nuance?: string;
       cefr?: FsrsCard['cefr'];
     }>
   ) => void;
@@ -260,8 +262,8 @@ export const FSRSDeckView: React.FC<FSRSDeckViewProps> = ({
   );
 
   const quizChoices = useMemo(
-    () => (activeQuizCard ? buildVocabQuizChoices(activeQuizCard, cards) : []),
-    [activeQuizCard, cards]
+    () => (activeQuizCard ? buildVocabQuizChoices(activeQuizCard, cards, activeQuizCard.reps + quizIdx) : []),
+    [activeQuizCard, cards, quizIdx]
   );
 
   const handleGrade = useCallback(

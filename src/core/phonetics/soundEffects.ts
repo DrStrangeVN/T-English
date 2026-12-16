@@ -4,8 +4,18 @@
  */
 
 let sharedCtx: AudioContext | null = null;
+let soundEffectsEnabledFlag = true;
+
+export function setSoundEffectsEnabled(enabled: boolean): void {
+  soundEffectsEnabledFlag = Boolean(enabled);
+}
+
+export function isSoundEffectsEnabled(): boolean {
+  return soundEffectsEnabledFlag;
+}
 
 function getAudioContext(): AudioContext | null {
+  if (!soundEffectsEnabledFlag) return null;
   if (typeof window === 'undefined') return null;
   const Ctor =
     window.AudioContext ||

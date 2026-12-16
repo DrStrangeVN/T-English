@@ -26,6 +26,7 @@ import {
   speakVietnamese,
   startLocalVieneuDaemon,
   stopLocalVieneuDaemon,
+  subscribeSystemVoicesChanged,
   syncMcpStateToMacHost,
   type MacMcpBridgeStatus,
   type VieneuVoice,
@@ -40,8 +41,8 @@ interface SettingsViewProps {
   onImportBackup?: (nextState: TEnglishState) => void;
   onShowToast: (msg: string) => void;
   onTriggerVocabNotifyNow?: () => void;
-  onCleanStart?: () => void;
-  onResetAll: () => void;
+  onCleanStart?: (clearConfigs?: boolean) => void;
+  onResetAll: (clearConfigs?: boolean) => void;
 }
 
 const GATEWAY_PRESETS = [
@@ -59,15 +60,15 @@ const GATEWAY_PRESETS = [
 ] as const;
 
 function defaultModelForProvider(provider: AIProvider, baseUrl?: string): string {
-  if (provider === 'claude') return 'claude-3-5-sonnet-latest';
-  if (provider === 'gemini') return 'gemini-2.0-flash';
+  if (provider === 'claude') return 'claude-sonnet-4-6';
+  if (provider === 'gemini') return 'gemini-2.5-flash';
   if (provider === 'ollama') return 'llama3.2';
   if (provider === 'openai-compatible') {
     const cleanUrl = (baseUrl ?? 'http://127.0.0.1:24180/v1').trim().replace(/\/+$/, '');
     const preset = GATEWAY_PRESETS.find((p) => p.url === cleanUrl);
     return preset ? preset.model : 'codex-gpt-6.1-terra';
   }
-  return 'gpt-4o-mini';
+  return 'gpt-4.1-mini';
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -86,6 +87,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   settingsRef.current = settings;
   useEffect(() => () => launchAbortRef.current?.abort(), []);
   const [pendingProfile, setPendingProfile] = useState<'clean' | 'reset' | TEnglishState | null>(null);
+  const [clearConfigsOnReset, setClearConfigsOnReset] = useState(false);
+  const [voicesTick, setVoicesTick] = useState(0);
+  const [notifPermission, setNotifPermission] = useState<string>(() =>
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
+  );
   const importSeq = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [vieneuStatus, setVieneuStatus] = useState<{
@@ -230,7 +236,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const systemEnglishVoices = useMemo(() => getAvailableEnglishVoices(), []);
+  useEffect(() => subscribeSystemVoicesChanged(() => setVoicesTick((t) => t + 1)), []);
+
+  const systemEnglishVoices = useMemo(() => getAvailableEnglishVoices(), [voicesTick]);
 
   const updateTts = (patch: Partial<AppSettings['ttsConfig']>) => {
     clearSpeechCache();
@@ -398,7 +406,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </label>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '14px 20px', gap: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '14px 20px', borderBottom: hasNativeMacBridge() ? '1px solid var(--line)' : undefined, gap: 12 }}>
           <div>
             <div style={{ fontWeight: 600 }}>Âm thanh Tương tác (Web Audio Click &amp; Chime)</div>
             <div style={{ fontSize: 12, color: 'var(--muted)' }}>Phát tiếng phím cơ nhẹ khi gõ Qwerty và chuông hoàn thành FSRS / Quiz</div>
@@ -415,6 +423,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <i />
           </label>
         </div>
+
+        {hasNativeMacBridge() && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '14px 20px', gap: 12 }}>
+            <div>
+              <div style={{ fontWeight: 600 }}>Phím tắt Toàn hệ thống macOS (⌥⌘T)</div>
+              <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                Bấm Option+Command+T từ bất kỳ ứng dụng nào để bật/tắt Menu Bar Quick Lookup của T-English
+              </div>
+            </div>
+            <label className="sw">
+              <input
+                id="settings-global-hotkey"
+                name="globalHotkeyEnabled"
+                aria-label="Bật tắt phím tắt toàn hệ thống Option Command T"
+                type="checkbox"
+                checked={settings.globalHotkeyEnabled !== false}
+                onChange={(e) => onUpdateSettings({ globalHotkeyEnabled: e.target.checked })}
+              />
+              <i />
+            </label>
+          </div>
+        )}
       </section>
 
       {/* Dual-Voice Hybrid & VieNeu Local TTS Engine */}
@@ -694,29 +724,47 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 onChange={(e) => setVoiceFilter(e.target.value)}
               />
             </label>
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               <span style={{ fontSize: 12, color: 'var(--muted)' }}>Giọng VieNeu đang chọn</span>
-              <select
-                id="settings-vieneu-voice"
-                name="vieneuVoiceId"
-                aria-label="Chọn giọng đọc VieNeu"
-                className="input-field"
-                value={settings.ttsConfig.voiceId}
-                onChange={(e) => {
-                  const chosen = vieneuVoices.find((v) => v.id === e.target.value);
-                  updateTts({
-                    voiceId: e.target.value,
-                    voiceName: chosen?.name ?? e.target.value,
-                  });
-                }}
-              >
-                {filteredVoices.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.name}{v.description ? ` — ${v.description}` : ''}
-                  </option>
-                ))}
-              </select>
-            </label>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <select
+                  id="settings-vieneu-voice"
+                  name="vieneuVoiceId"
+                  aria-label="Chọn giọng đọc VieNeu"
+                  className="input-field"
+                  style={{ flex: 1 }}
+                  value={settings.ttsConfig.voiceId}
+                  onChange={(e) => {
+                    const chosen = vieneuVoices.find((v) => v.id === e.target.value);
+                    updateTts({
+                      voiceId: e.target.value,
+                      voiceName: chosen?.name ?? e.target.value,
+                    });
+                  }}
+                >
+                  {filteredVoices.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.name}{v.description ? ` — ${v.description}` : ''}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="gb sm hl"
+                  aria-label="Nghe thử giọng VieNeu đang chọn"
+                  onClick={() => {
+                    const chosen = vieneuVoices.find((v) => v.id === settings.ttsConfig.voiceId);
+                    const sampleName = chosen?.name || settings.ttsConfig.voiceName || 'VieNeu';
+                    speakVietnamese(
+                      `Xin chào, tôi là ${sampleName}. Đây là bản nghe thử giọng VieNeu 48 kilohertz trên T-English.`
+                    );
+                  }}
+                >
+                  <IconVolume size={13} />
+                  <span>Nghe thử</span>
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </section>
@@ -768,7 +816,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               Đẩy thẻ Flashcard/Quiz nổi tự động trên Desktop macOS &amp; trong ứng dụng
             </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            {!hasNativeMacBridge() && notifPermission !== 'unsupported' && notifPermission !== 'granted' && (
+              <button
+                type="button"
+                className="gb sm hl"
+                onClick={() => {
+                  if (typeof window !== 'undefined' && 'Notification' in window) {
+                    void Notification.requestPermission().then((perm) => {
+                      setNotifPermission(perm);
+                      onShowToast(
+                        perm === 'granted'
+                          ? 'Đã cấp quyền thông báo trình duyệt cho T-English!'
+                          : 'Quyền thông báo trình duyệt chưa được bật — thẻ học nổi trong app vẫn hoạt động bình thường.'
+                      );
+                    });
+                  }
+                }}
+              >
+                Cấp quyền Web Notification
+              </button>
+            )}
             {onTriggerVocabNotifyNow && (
               <button type="button" className="gb sm" onClick={onTriggerVocabNotifyNow}>
                 <IconBellRing size={13} />
@@ -867,7 +935,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   aria-label="Tên Model AI"
                   className="input-field"
                   value={settings.aiConfig.model}
-                  placeholder="gpt-4o-mini / gemini-2.0-flash / claude-3-5-sonnet-latest"
+                  placeholder="gpt-4.1-mini / gemini-2.5-flash / claude-sonnet-4-6"
                   onChange={(e) => onUpdateSettings({ aiConfig: { ...settings.aiConfig, model: e.target.value } })}
                 />
               </label>
@@ -1043,13 +1111,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </section>
 
-      {/* MCP Integration Hub (Model Context Protocol v5.0 — 16 Tools, 6 Resources, 4 Prompts) */}
+      {/* MCP Integration Hub (Model Context Protocol v6.0 — 23 Tools, 6 Resources, 4 Prompts) */}
       <section className="bento-card">
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
           <div>
-            <b style={{ fontSize: 15 }}>MCP Server &amp; Two-Way Live Sync (v5.0 · 16 Tools · 6 Resources · 4 Prompts)</b>
+            <b style={{ fontSize: 15 }}>MCP Server &amp; Two-Way Live Sync (v6.0 · 23 Tools · 6 Resources · 4 Prompts)</b>
             <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-              Cho phép Antigravity / Claude / Cursor / Codex đọc True Retention, phân tích Prosody, thêm thẻ hàng loạt và bật macOS Vocab HUD
+              Cho phép Antigravity / Claude / Cursor / Codex đọc True Retention, sửa/xóa/xuất Anki CSV, tra từ điển, phát âm TTS và cấu hình Vocab HUD
             </div>
           </div>
           <span
@@ -1069,7 +1137,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             'list_due_cards',
             'add_flashcard',
             'batch_add_flashcards',
+            'edit_flashcard',
+            'delete_flashcard',
             'review_flashcard',
+            'export_anki_csv',
+            'list_decks',
+            'search_dictionary',
+            'speak_text',
+            'update_vocab_notifications',
             'get_retention_analytics',
             'suspend_or_bury_card',
             'trigger_vocab_hud',
@@ -1160,18 +1235,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <span>{pendingProfile.cards.length} thẻ · {pendingProfile.reviewHistory.length} lượt ôn · {Object.keys(pendingProfile.writingDrafts).length} bản nháp</span>
           )}
           <span>Thao tác này thay thế tiến độ hiện tại. Hãy xuất bản sao nếu muốn giữ lại dữ liệu cũ.</span>
-          {typeof pendingProfile === 'object' && <span>Giữ cấu hình AI và giọng đọc trên máy này.</span>}
+          <span>Giữ nguyên cấu hình AI và giọng đọc VieNeu trên máy này.</span>
+          {(pendingProfile === 'clean' || pendingProfile === 'reset') && (
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--muted)' }}>
+              <input
+                type="checkbox"
+                checked={clearConfigsOnReset}
+                onChange={(e) => setClearConfigsOnReset(e.target.checked)}
+              />
+              <span>Đồng thời xóa sạch API Key AI &amp; cấu hình VieNeu</span>
+            </label>
+          )}
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-            <button type="button" className="gb" onClick={() => setPendingProfile(null)}>Hủy thay đổi</button>
+            <button type="button" className="gb" onClick={() => { setPendingProfile(null); setClearConfigsOnReset(false); }}>Hủy thay đổi</button>
             <button type="button" className="pb" onClick={() => {
-              if (pendingProfile === 'clean') onCleanStart?.();
-              else if (pendingProfile === 'reset') onResetAll();
+              if (pendingProfile === 'clean') onCleanStart?.(clearConfigsOnReset);
+              else if (pendingProfile === 'reset') onResetAll(clearConfigsOnReset);
               else {
                 onImportBackup?.({ ...pendingProfile, settings: { ...pendingProfile.settings,
                   aiConfig: settings.aiConfig, ttsConfig: settings.ttsConfig } });
                 onShowToast('Đã khôi phục tiến độ từ bản sao.');
               }
               setPendingProfile(null);
+              setClearConfigsOnReset(false);
             }}>Xác nhận thay hồ sơ</button>
           </div>
         </section>

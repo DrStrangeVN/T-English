@@ -44,7 +44,7 @@ export const VocabNotificationPopup: React.FC<VocabNotificationPopupProps> = ({
     };
   }, [card.id, styleMode]);
 
-  const choices = useMemo(() => buildVocabQuizChoices(card, allCards), [card, allCards]);
+  const choices = useMemo(() => buildVocabQuizChoices(card, allCards, card.reps), [card, allCards]);
   const cleanExample = card.clozeSentence.replace(/\{\{|\}\}/g, '');
 
   const handlePickQuiz = (choiceId: string, isCorrect: boolean) => {
@@ -78,7 +78,13 @@ export const VocabNotificationPopup: React.FC<VocabNotificationPopupProps> = ({
             type="button"
             className="gb sm"
             style={{ height: 22, padding: '0 8px', fontSize: 10.5 }}
-            onClick={() => setMode((m) => (m === 'quiz' ? 'flash' : 'quiz'))}
+            onClick={() => {
+              if (autoRateTimerRef.current) {
+                window.clearTimeout(autoRateTimerRef.current);
+                autoRateTimerRef.current = null;
+              }
+              setMode((m) => (m === 'quiz' ? 'flash' : 'quiz'));
+            }}
           >
             {mode === 'quiz' ? 'Đổi Flash' : 'Đổi Quiz'}
           </button>

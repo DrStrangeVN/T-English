@@ -3,6 +3,7 @@
 #import <Speech/Speech.h>
 #import <AVFoundation/AVFoundation.h>
 #import <arpa/inet.h>
+#import <dlfcn.h>
 #import <errno.h>
 #import <fcntl.h>
 #import <poll.h>
@@ -11,22 +12,80 @@
 #import <unistd.h>
 #include <atomic>
 
+// Dynamic Carbon HotKey ABI declarations (links cleanly without requiring -framework Carbon in legacy test harnesses)
+struct TECarbonEventTypeSpec {
+    uint32_t eventClass;
+    uint32_t eventKind;
+};
+struct TECarbonEventHotKeyID {
+    uint32_t signature;
+    uint32_t id;
+};
+typedef int32_t (*TECarbonEventHandlerProc)(void *nextHandler, void *theEvent, void *userData);
+typedef void *(*TEGetAppEventTargetFn)(void);
+typedef int32_t (*TEInstallEventHandlerFn)(void *target, TECarbonEventHandlerProc handler, unsigned long numTypes, const TECarbonEventTypeSpec *list, void *userData, void **outRef);
+typedef int32_t (*TERemoveEventHandlerFn)(void *handlerRef);
+typedef int32_t (*TERegisterEventHotKeyFn)(uint32_t keyCode, uint32_t modifiers, TECarbonEventHotKeyID hotKeyID, void *target, uint32_t options, void **outRef);
+typedef int32_t (*TEUnregisterEventHotKeyFn)(void *hotKeyRef);
+
+static const uint32_t kTEEventClassKeyboard = 0x6B657962U; // 'keyb'
+static const uint32_t kTEEventHotKeyPressed = 5U;
+static const uint32_t kTECmdKeyMask = 1U << 8;
+static const uint32_t kTEOptionKeyMask = 1U << 11;
+static const uint32_t kTEKeyCodeT = 0x11U; // kVK_ANSI_T
+
+static BOOL IsLoopbackOrTailscaleHost(NSString *host) {
+    if (!host.length) return NO;
+    if ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"] ||
+        [host isEqualToString:@"::1"] || [host isEqualToString:@"[::1]"]) return YES;
+    struct in_addr address;
+    return inet_pton(AF_INET, host.UTF8String ?: "", &address) == 1 &&
+        (ntohl(address.s_addr) & 0xffc00000U) == 0x64400000U;
+}
+
 static BOOL IsAllowedNativeURL(NSURL *url) {
     NSString *scheme = url.scheme.lowercaseString;
     NSString *host = url.host.lowercaseString;
     if (!url || url.user.length || url.password.length ||
         (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"])) return NO;
-    if ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"] ||
-        [host isEqualToString:@"::1"] || [host isEqualToString:@"[::1]"] ||
-        [host isEqualToString:@"api.openai.com"] || [host isEqualToString:@"generativelanguage.googleapis.com"] ||
-        [host isEqualToString:@"api.anthropic.com"] || [host isEqualToString:@"openrouter.ai"] ||
-        [host isEqualToString:@"api.deepseek.com"] || [host isEqualToString:@"api.groq.com"] ||
-        [host isEqualToString:@"api.mistral.ai"] || [host isEqualToString:@"api.x.ai"] ||
-        [host isEqualToString:@"api.together.xyz"] || [host isEqualToString:@"api.fireworks.ai"] ||
-        [host isEqualToString:@"api.cerebras.ai"] || [host isEqualToString:@"api.perplexity.ai"]) return YES;
-    struct in_addr address;
-    return inet_pton(AF_INET, host.UTF8String ?: "", &address) == 1 &&
-        (ntohl(address.s_addr) & 0xffc00000U) == 0x64400000U;
+    // Loopback and Tailscale CGNAT (100.64.0.0/10) allow http or https for local AI/TTS runtimes
+    if (IsLoopbackOrTailscaleHost(host)) return YES;
+    // Public cloud AI APIs strictly require HTTPS
+    if (![scheme isEqualToString:@"https"]) return NO;
+    return [host isEqualToString:@"api.openai.com"] ||
+        [host isEqualToString:@"generativelanguage.googleapis.com"] ||
+        [host isEqualToString:@"api.anthropic.com"] ||
+        [host isEqualToString:@"openrouter.ai"] ||
+        [host isEqualToString:@"api.deepseek.com"] ||
+        [host isEqualToString:@"api.groq.com"] ||
+        [host isEqualToString:@"api.mistral.ai"] ||
+        [host isEqualToString:@"api.x.ai"] ||
+        [host isEqualToString:@"api.together.xyz"] ||
+        [host isEqualToString:@"api.fireworks.ai"] ||
+        [host isEqualToString:@"api.cerebras.ai"] ||
+        [host isEqualToString:@"api.perplexity.ai"];
+}
+
+static BOOL IsSameOriginURL(NSURL *a, NSURL *b) {
+    if (!a || !b) return NO;
+    NSString *sA = a.scheme.lowercaseString ?: @"";
+    NSString *sB = b.scheme.lowercaseString ?: @"";
+    NSString *hA = a.host.lowercaseString ?: @"";
+    NSString *hB = b.host.lowercaseString ?: @"";
+    NSInteger pA = a.port ? a.port.integerValue : ([sA isEqualToString:@"https"] ? 443 : 80);
+    NSInteger pB = b.port ? b.port.integerValue : ([sB isEqualToString:@"https"] ? 443 : 80);
+    return [sA isEqualToString:sB] && [hA isEqualToString:hB] && pA == pB;
+}
+
+static NSInteger ValidateLoopbackPort(id rawPort, NSInteger fallback = 8766) {
+    if ([rawPort isKindOfClass:[NSNumber class]]) {
+        NSInteger p = [(NSNumber *)rawPort integerValue];
+        if (p >= 1024 && p <= 65535) return p;
+    } else if ([rawPort isKindOfClass:[NSString class]]) {
+        NSInteger p = [(NSString *)rawPort integerValue];
+        if (p >= 1024 && p <= 65535) return p;
+    }
+    return fallback;
 }
 
 static BOOL IsAllowedExternalUrl(NSURL *url) {
@@ -36,7 +95,8 @@ static BOOL IsAllowedExternalUrl(NSURL *url) {
     return [scheme isEqualToString:@"https"] && [host isEqualToString:@"youglish.com"];
 }
 
-static BOOL LocalVieneuPortInUse(void) {
+static BOOL LocalVieneuPortInUse(NSInteger port = 8766) {
+    NSInteger validPort = (port >= 1024 && port <= 65535) ? port : 8766;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return YES;
     int flags = fcntl(fd, F_GETFL, 0);
@@ -45,7 +105,7 @@ static BOOL LocalVieneuPortInUse(void) {
     }
     struct sockaddr_in addr = {};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(8766);
+    addr.sin_port = htons((uint16_t)validPort);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
     int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
     BOOL inUse = NO;
@@ -65,6 +125,93 @@ static BOOL LocalVieneuPortInUse(void) {
     }
     close(fd);
     return inUse;
+}
+
+static double EstimateNativePitchHz(const float *samples, AVAudioFrameCount count, double sampleRate) {
+    if (!samples || count < 256 || sampleRate < 8000.0) return 0.0;
+    AVAudioFrameCount n = MIN(count, (AVAudioFrameCount)1024);
+    double energy = 0.0;
+    for (AVAudioFrameCount i = 0; i < n; i++) {
+        energy += (double)samples[i] * (double)samples[i];
+    }
+    if (energy < 1e-4) return 0.0;
+    AVAudioFrameCount minLag = (AVAudioFrameCount)MAX(16.0, floor(sampleRate / 400.0));
+    AVAudioFrameCount maxLag = (AVAudioFrameCount)MIN((double)(n / 2), ceil(sampleRate / 75.0));
+    if (maxLag <= minLag) return 0.0;
+
+    double bestCorr = 0.0;
+    AVAudioFrameCount bestLag = 0;
+    for (AVAudioFrameCount lag = minLag; lag <= maxLag; lag++) {
+        double corr = 0.0;
+        double e1 = 0.0;
+        double e2 = 0.0;
+        for (AVAudioFrameCount i = 0; i + lag < n; i++) {
+            double a = samples[i];
+            double b = samples[i + lag];
+            corr += a * b;
+            e1 += a * a;
+            e2 += b * b;
+        }
+        double denom = sqrt(e1 * e2);
+        if (denom > 1e-6) {
+            double norm = corr / denom;
+            if (norm > bestCorr) {
+                bestCorr = norm;
+                bestLag = lag;
+            }
+        }
+    }
+    if (bestLag == 0 || bestCorr < 0.35) return 0.0;
+    double hz = sampleRate / (double)bestLag;
+    return (hz >= 75.0 && hz <= 420.0) ? hz : 0.0;
+}
+
+static NSData *BuildMonoPcm16WavData(NSData *pcm16, uint32_t sampleRate) {
+    if (!pcm16 || pcm16.length == 0) return nil;
+    uint32_t dataBytes = (uint32_t)pcm16.length;
+    uint32_t riffSize = 36 + dataBytes;
+    uint32_t sr = sampleRate > 0 ? sampleRate : 16000;
+    uint32_t byteRate = sr * 2;
+    uint16_t audioFmt = 1;
+    uint16_t channels = 1;
+    uint16_t blockAlign = 2;
+    uint16_t bitsPerSample = 16;
+    uint32_t fmtChunkSize = 16;
+
+    NSMutableData *wav = [NSMutableData dataWithCapacity:44 + dataBytes];
+    [wav appendBytes:"RIFF" length:4];
+    [wav appendBytes:&riffSize length:4];
+    [wav appendBytes:"WAVE" length:4];
+    [wav appendBytes:"fmt " length:4];
+    [wav appendBytes:&fmtChunkSize length:4];
+    [wav appendBytes:&audioFmt length:2];
+    [wav appendBytes:&channels length:2];
+    [wav appendBytes:&sr length:4];
+    [wav appendBytes:&byteRate length:4];
+    [wav appendBytes:&blockAlign length:2];
+    [wav appendBytes:&bitsPerSample length:2];
+    [wav appendBytes:"data" length:4];
+    [wav appendBytes:&dataBytes length:4];
+    [wav appendData:pcm16];
+    return wav;
+}
+
+static NSUInteger FindValidUtf8PrefixLength(const uint8_t *bytes, NSUInteger length) {
+    if (length == 0) return 0;
+    NSUInteger back = 0;
+    while (back < 3 && back < length && (bytes[length - 1 - back] & 0xC0) == 0x80) {
+        back += 1;
+    }
+    if (back == length) return 0;
+    uint8_t lead = bytes[length - 1 - back];
+    NSUInteger expected = 1;
+    if ((lead & 0x80) == 0x00) expected = 1;
+    else if ((lead & 0xE0) == 0xC0) expected = 2;
+    else if ((lead & 0xF0) == 0xE0) expected = 3;
+    else if ((lead & 0xF8) == 0xF0) expected = 4;
+    else return length; // invalid lead byte, let UTF-8 decoder handle replacement
+    NSUInteger have = back + 1;
+    return have < expected ? (length - have) : length;
 }
 
 static NSTimeInterval StatAgeSeconds(const struct stat *st) {
@@ -204,7 +351,15 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     if ([ext isEqualToString:@"json"]) return @"application/json; charset=utf-8";
     if ([ext isEqualToString:@"svg"]) return @"image/svg+xml";
     if ([ext isEqualToString:@"png"]) return @"image/png";
+    if ([ext isEqualToString:@"jpg"] || [ext isEqualToString:@"jpeg"]) return @"image/jpeg";
+    if ([ext isEqualToString:@"webp"]) return @"image/webp";
     if ([ext isEqualToString:@"woff2"]) return @"font/woff2";
+    if ([ext isEqualToString:@"mp3"]) return @"audio/mpeg";
+    if ([ext isEqualToString:@"wav"]) return @"audio/wav";
+    if ([ext isEqualToString:@"ogg"]) return @"audio/ogg";
+    if ([ext isEqualToString:@"m4a"]) return @"audio/mp4";
+    if ([ext isEqualToString:@"mp4"]) return @"video/mp4";
+    if ([ext isEqualToString:@"webm"]) return @"video/webm";
     return @"application/octet-stream";
 }
 
@@ -249,11 +404,23 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
         return;
     }
 
-    NSDictionary *headers = @{
+    NSMutableDictionary *headers = [@{
         @"Content-Type": [self mimeTypeForPath:canonicalTarget],
         @"Access-Control-Allow-Origin": @"tenglish://app",
-        @"Cache-Control": @"no-cache"
-    };
+        @"Cache-Control": @"no-cache",
+        @"X-Content-Type-Options": @"nosniff"
+    } mutableCopy];
+    if ([canonicalTarget.pathExtension.lowercaseString isEqualToString:@"html"]) {
+        headers[@"Content-Security-Policy"] =
+            @"default-src 'self' tenglish:; "
+            @"script-src 'self' tenglish:; "
+            @"style-src 'self' 'unsafe-inline' tenglish:; "
+            @"img-src 'self' data: blob: tenglish:; "
+            @"media-src 'self' data: blob: tenglish:; "
+            @"font-src 'self' data: tenglish:; "
+            @"connect-src 'self' tenglish: http://127.0.0.1:* http://localhost:* https://api.openai.com https://generativelanguage.googleapis.com https://api.anthropic.com https://openrouter.ai https://api.deepseek.com https://api.groq.com https://api.mistral.ai https://api.x.ai https://api.together.xyz https://api.fireworks.ai https://api.cerebras.ai https://api.perplexity.ai; "
+            @"object-src 'none'; base-uri 'self'; frame-ancestors 'none';";
+    }
     NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url
                                                               statusCode:200
                                                              HTTPVersion:@"HTTP/1.1"
@@ -295,7 +462,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 - (void)mouseExited:(NSEvent *)event { if (self.hoverChanged) self.hoverChanged(NO); }
 @end
 
-@interface TEnglishAppDelegate : NSObject <NSApplicationDelegate, WKScriptMessageHandler, WKUIDelegate, NSURLSessionTaskDelegate>
+@interface TEnglishAppDelegate : NSObject <NSApplicationDelegate, WKScriptMessageHandler, WKUIDelegate, WKNavigationDelegate, NSURLSessionDataDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSVisualEffectView *vibrancy;
 @property (nonatomic, strong) WKWebView *webView;
@@ -304,6 +471,10 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 @property (nonatomic, strong) WKWebView *popoverWebView;
 @property (nonatomic, strong) BundleSchemeHandler *schemeHandler;
 @property (nonatomic, strong) NSTask *localVieneuTask;
+@property (nonatomic, assign) NSInteger localVieneuPort;
+@property (nonatomic, assign) NSInteger detectedVieneuPort;
+@property (nonatomic, strong) NSMutableArray<NSString *> *vieneuStderrLines;
+@property (nonatomic, strong) NSPipe *vieneuStderrPipe;
 @property (nonatomic, strong) VocabHudPanel *vocabHudPanel;
 @property (nonatomic, strong) NSTimer *vocabHudTimer;
 @property (nonatomic, strong) NSTimer *mcpInboxTimer;
@@ -315,6 +486,9 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 @property (nonatomic, assign) NSTimeInterval vocabHudRemaining;
 @property (nonatomic, strong) NSTextField *hudMeaningField;
 @property (nonatomic, strong) NSTextField *hudExampleField;
+@property (nonatomic, strong) NSTextField *hudFeedbackBanner;
+@property (nonatomic, strong) NSMutableArray<NSButton *> *hudQuizButtons;
+@property (nonatomic, assign) BOOL hudActed;
 @property (nonatomic, copy) NSString *activeHudCardId;
 @property (nonatomic, strong) NSArray<NSDictionary *> *activeHudQuizChoices;
 @property (nonatomic, strong) SFSpeechRecognizer *speechRecognizer;
@@ -325,10 +499,19 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 @property (nonatomic, copy) NSString *activeSpeechSessionId;
 @property (nonatomic, copy) NSString *pendingSpeechSessionId;
 @property (nonatomic, assign) BOOL speechActive;
+@property (nonatomic, strong) NSMutableData *speechPcm16Data;
+@property (nonatomic, assign) uint32_t speechPcmSampleRate;
 @property (nonatomic, assign) BOOL lightMode;
 @property (nonatomic, copy) NSString *glassMode;
 @property (nonatomic, assign) BOOL userReduceTransparency;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSMutableDictionary *> *httpTaskMeta;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSURLSessionDataTask *> *streamTasksById;
+@property (nonatomic, strong) NSDictionary *pendingDeepLink;
+@property (nonatomic, assign) BOOL globalHotkeyEnabled;
+@property (nonatomic, assign) BOOL globalHotkeyRegistered;
 @end
+
+static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, void *userData);
 
 @implementation TEnglishAppDelegate {
     std::atomic<uint64_t> _mcpSyncSeq;
@@ -336,6 +519,9 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     std::atomic<int64_t> _speechTotalBuffers;
     std::atomic<int64_t> _speechSilentBuffers;
     std::atomic<double> _lastRmsEmitTime;
+    void *_carbonHandle;
+    void *_globalHotKeyRef;
+    void *_globalHotKeyHandlerRef;
 }
 
 - (instancetype)init {
@@ -347,8 +533,84 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
         _speechSilentBuffers.store(0, std::memory_order_relaxed);
         _lastRmsEmitTime.store(0.0, std::memory_order_relaxed);
         _inboxWatcherFd = -1;
+        _localVieneuPort = 8766;
+        _detectedVieneuPort = 0;
+        _vieneuStderrLines = [NSMutableArray array];
+        _httpTaskMeta = [NSMutableDictionary dictionary];
+        _streamTasksById = [NSMutableDictionary dictionary];
+        _hudQuizButtons = [NSMutableArray array];
+        _globalHotkeyEnabled = YES;
+        _globalHotkeyRegistered = NO;
+        _carbonHandle = nullptr;
+        _globalHotKeyRef = nullptr;
+        _globalHotKeyHandlerRef = nullptr;
     }
     return self;
+}
+
+- (void)handleGlobalHotkeyPressed {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.statusItem.button) {
+            [self togglePopover:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+        } else if (self.window) {
+            [self.window makeKeyAndOrderFront:nil];
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+    });
+}
+
+- (BOOL)registerGlobalHotkey {
+    if (self.globalHotkeyRegistered) return YES;
+    if (!_carbonHandle) {
+        _carbonHandle = dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", RTLD_LAZY);
+    }
+    if (!_carbonHandle) return NO;
+
+    auto getTarget = (TEGetAppEventTargetFn)dlsym(_carbonHandle, "GetApplicationEventTarget");
+    auto installHandler = (TEInstallEventHandlerFn)dlsym(_carbonHandle, "InstallEventHandler");
+    auto registerKey = (TERegisterEventHotKeyFn)dlsym(_carbonHandle, "RegisterEventHotKey");
+    if (!getTarget || !installHandler || !registerKey) return NO;
+
+    void *appTarget = getTarget();
+    if (!appTarget) return NO;
+
+    TECarbonEventTypeSpec spec = { kTEEventClassKeyboard, kTEEventHotKeyPressed };
+    int32_t hStatus = installHandler(appTarget, TEnglishGlobalHotKeyCallback, 1, &spec, (__bridge void *)self, &_globalHotKeyHandlerRef);
+    if (hStatus != 0) {
+        _globalHotKeyHandlerRef = nullptr;
+        return NO;
+    }
+
+    TECarbonEventHotKeyID hkId = { 0x54454E47U, 1U }; // 'TENG'
+    int32_t kStatus = registerKey(kTEKeyCodeT, kTECmdKeyMask | kTEOptionKeyMask, hkId, appTarget, 0, &_globalHotKeyRef);
+    if (kStatus != 0) {
+        auto removeHandler = (TERemoveEventHandlerFn)dlsym(_carbonHandle, "RemoveEventHandler");
+        if (removeHandler && _globalHotKeyHandlerRef) {
+            removeHandler(_globalHotKeyHandlerRef);
+        }
+        _globalHotKeyHandlerRef = nullptr;
+        _globalHotKeyRef = nullptr;
+        return NO;
+    }
+    self.globalHotkeyRegistered = YES;
+    return YES;
+}
+
+- (void)unregisterGlobalHotkey {
+    if (_carbonHandle) {
+        if (_globalHotKeyRef) {
+            auto unregisterKey = (TEUnregisterEventHotKeyFn)dlsym(_carbonHandle, "UnregisterEventHotKey");
+            if (unregisterKey) unregisterKey(_globalHotKeyRef);
+            _globalHotKeyRef = nullptr;
+        }
+        if (_globalHotKeyHandlerRef) {
+            auto removeHandler = (TERemoveEventHandlerFn)dlsym(_carbonHandle, "RemoveEventHandler");
+            if (removeHandler) removeHandler(_globalHotKeyHandlerRef);
+            _globalHotKeyHandlerRef = nullptr;
+        }
+    }
+    self.globalHotkeyRegistered = NO;
 }
 
 // Monochrome template logo matching the stylized "T" + 3-bar "E" emblem for macOS Menu Bar
@@ -408,6 +670,17 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     });
 }
 
+- (void)syncAppearanceJsToWebView:(WKWebView *)targetWebView {
+    if (!targetWebView) return;
+    BOOL sysReduce = [NSWorkspace sharedWorkspace].accessibilityDisplayShouldReduceTransparency;
+    BOOL effectiveReduce = sysReduce || self.userReduceTransparency;
+    NSString *js = [NSString stringWithFormat:
+        @"if(document.body){document.body.classList.toggle('reduce-transparency', %@);document.body.classList.toggle('light', %@);}",
+        effectiveReduce ? @"true" : @"false",
+        self.lightMode ? @"true" : @"false"];
+    [targetWebView evaluateJavaScript:js completionHandler:nil];
+}
+
 - (void)applyVibrancyAndAppearance {
     BOOL sysReduce = [NSWorkspace sharedWorkspace].accessibilityDisplayShouldReduceTransparency;
     BOOL effectiveReduce = sysReduce || self.userReduceTransparency;
@@ -434,13 +707,53 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
             : (solid ? NSVisualEffectMaterialUnderWindowBackground : NSVisualEffectMaterialHUDWindow);
     }
 
-    NSString *js = [NSString stringWithFormat:
-        @"if(document.body){document.body.classList.toggle('reduce-transparency', %@);document.body.classList.toggle('light', %@);}",
-        effectiveReduce ? @"true" : @"false",
-        self.lightMode ? @"true" : @"false"];
-    [self.webView evaluateJavaScript:js completionHandler:nil];
+    [self syncAppearanceJsToWebView:self.webView];
     if (self.popoverWebView) {
-        [self.popoverWebView evaluateJavaScript:js completionHandler:nil];
+        [self syncAppearanceJsToWebView:self.popoverWebView];
+    }
+}
+
+// WKNavigationDelegate & WKUIDelegate security hardening: allow only internal tenglish:// or allowlisted external links
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+                    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    NSURL *url = navigationAction.request.URL;
+    NSString *scheme = url.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"tenglish"]) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
+    }
+    if (navigationAction.targetFrame && !navigationAction.targetFrame.isMainFrame &&
+        [url.absoluteString isEqualToString:@"about:blank"]) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
+    }
+    if (IsAllowedExternalUrl(url)) {
+        [[NSWorkspace sharedWorkspace] openURL:url];
+    }
+    decisionHandler(WKNavigationActionPolicyCancel);
+}
+
+- (WKWebView *)webView:(WKWebView *)webView
+ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+            forNavigationAction:(WKNavigationAction *)navigationAction
+                 windowFeatures:(WKWindowFeatures *)windowFeatures {
+    NSURL *url = navigationAction.request.URL;
+    if (IsAllowedExternalUrl(url)) {
+        [[NSWorkspace sharedWorkspace] openURL:url];
+    }
+    return nil;
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    [self syncAppearanceJsToWebView:webView];
+    if (webView == self.webView && self.detectedVieneuPort > 0) {
+        [self dispatchEventName:@"tenglish-vieneu-discovered"
+                        payload:@{
+                            @"port": @(self.detectedVieneuPort),
+                            @"url": [NSString stringWithFormat:@"http://127.0.0.1:%ld", (long)self.detectedVieneuPort]
+                        }
+                      toWebView:self.webView];
     }
 }
 
@@ -481,7 +794,221 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
     willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
     completionHandler:(void (^)(NSURLRequest *))completionHandler {
-    completionHandler(IsAllowedNativeURL(request.URL) ? request : nil);
+    if (!IsAllowedNativeURL(request.URL)) {
+        completionHandler(nil);
+        return;
+    }
+    NSURL *previousUrl = response.URL ?: task.originalRequest.URL;
+    if (previousUrl && !IsSameOriginURL(previousUrl, request.URL)) {
+        NSMutableURLRequest *sanitized = [request mutableCopy];
+        NSArray<NSString *> *headerKeys = [sanitized.allHTTPHeaderFields.allKeys copy];
+        for (NSString *k in headerKeys) {
+            NSString *low = k.lowercaseString;
+            if ([low isEqualToString:@"authorization"] ||
+                [low isEqualToString:@"x-api-key"] ||
+                [low isEqualToString:@"x-vieneu-studio-token"] ||
+                [low isEqualToString:@"x-goog-api-key"]) {
+                [sanitized setValue:nil forHTTPHeaderField:k];
+            }
+        }
+        completionHandler(sanitized);
+        return;
+    }
+    completionHandler(request);
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask
+    didReceiveResponse:(NSURLResponse *)response
+     completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    NSMutableDictionary *meta = nil;
+    @synchronized (self) {
+        meta = self.httpTaskMeta[@(dataTask.taskIdentifier)];
+    }
+    if (!meta) {
+        completionHandler(NSURLSessionResponseAllow);
+        return;
+    }
+    NSHTTPURLResponse *httpResp = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+    NSInteger status = httpResp ? httpResp.statusCode : 0;
+    BOOL ok = (status >= 200 && status < 300);
+    NSString *contentType = httpResp.MIMEType.lowercaseString ?: @"application/octet-stream";
+    BOOL isBinaryOrAudio = [contentType hasPrefix:@"audio/"] || [contentType isEqualToString:@"application/octet-stream"];
+    NSUInteger maxBytes = isBinaryOrAudio ? (16 * 1024 * 1024) : (4 * 1024 * 1024);
+
+    @synchronized (self) {
+        meta[@"httpResponse"] = httpResp ?: [NSNull null];
+        meta[@"maxBytes"] = @(maxBytes);
+        meta[@"contentType"] = contentType;
+        meta[@"status"] = @(status);
+        meta[@"ok"] = @(ok);
+    }
+
+    if (response.expectedContentLength > 0 && (NSUInteger)response.expectedContentLength > maxBytes) {
+        @synchronized (self) {
+            meta[@"tooLarge"] = @YES;
+        }
+        completionHandler(NSURLSessionResponseCancel);
+        return;
+    }
+
+    if ([meta[@"isStream"] boolValue]) {
+        NSString *requestId = meta[@"requestId"] ?: @"";
+        WKWebView *targetWv = [meta[@"sourceWebView"] isKindOfClass:[WKWebView class]] ? meta[@"sourceWebView"] : nil;
+        [self dispatchEventName:@"tenglish-http-stream"
+                        payload:@{
+                            @"requestId": requestId,
+                            @"type": @"start",
+                            @"ok": @(ok),
+                            @"status": @(status),
+                            @"contentType": contentType
+                        }
+                      toWebView:targetWv];
+    }
+
+    completionHandler(NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data {
+    if (!data || data.length == 0) return;
+    NSMutableDictionary *meta = nil;
+    BOOL isStream = NO;
+    BOOL exceeded = NO;
+    NSString *chunkText = nil;
+    NSString *requestId = @"";
+    WKWebView *targetWv = nil;
+
+    @synchronized (self) {
+        meta = self.httpTaskMeta[@(dataTask.taskIdentifier)];
+        if (!meta) return;
+        NSUInteger maxBytes = [meta[@"maxBytes"] unsignedIntegerValue] ?: (4 * 1024 * 1024);
+        NSUInteger totalBytes = [meta[@"totalBytes"] unsignedIntegerValue] + data.length;
+        meta[@"totalBytes"] = @(totalBytes);
+        if (totalBytes > maxBytes) {
+            meta[@"tooLarge"] = @YES;
+            exceeded = YES;
+        } else {
+            isStream = [meta[@"isStream"] boolValue];
+            requestId = meta[@"requestId"] ?: @"";
+            targetWv = [meta[@"sourceWebView"] isKindOfClass:[WKWebView class]] ? meta[@"sourceWebView"] : nil;
+            if (isStream) {
+                NSMutableData *pending = meta[@"pendingUtf8"];
+                [pending appendData:data];
+                NSUInteger validLen = FindValidUtf8PrefixLength((const uint8_t *)pending.bytes, pending.length);
+                if (validLen > 0) {
+                    chunkText = [[NSString alloc] initWithBytes:pending.bytes length:validLen encoding:NSUTF8StringEncoding];
+                    if (!chunkText) {
+                        chunkText = [[NSString alloc] initWithData:[pending subdataWithRange:NSMakeRange(0, validLen)] encoding:NSISOLatin1StringEncoding] ?: @"";
+                    }
+                    [pending replaceBytesInRange:NSMakeRange(0, validLen) withBytes:nullptr length:0];
+                }
+            } else {
+                NSMutableData *buf = meta[@"buffer"];
+                [buf appendData:data];
+            }
+        }
+    }
+
+    if (exceeded) {
+        [dataTask cancel];
+        return;
+    }
+    if (isStream && chunkText.length > 0) {
+        [self dispatchEventName:@"tenglish-http-stream"
+                        payload:@{
+                            @"requestId": requestId,
+                            @"type": @"chunk",
+                            @"text": chunkText
+                        }
+                      toWebView:targetWv];
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    NSMutableDictionary *meta = nil;
+    @synchronized (self) {
+        meta = self.httpTaskMeta[@(task.taskIdentifier)];
+        if (meta) {
+            [self.httpTaskMeta removeObjectForKey:@(task.taskIdentifier)];
+            NSString *rid = meta[@"requestId"];
+            if (rid.length > 0 && self.streamTasksById[rid] == task) {
+                [self.streamTasksById removeObjectForKey:rid];
+            }
+        }
+    }
+    if (!meta) return;
+
+    NSString *requestId = meta[@"requestId"] ?: @"";
+    NSString *eventName = meta[@"eventName"] ?: @"tenglish-http-response";
+    WKWebView *targetWv = [meta[@"sourceWebView"] isKindOfClass:[WKWebView class]] ? meta[@"sourceWebView"] : nil;
+    BOOL tooLarge = [meta[@"tooLarge"] boolValue];
+    BOOL isStream = [meta[@"isStream"] boolValue];
+    NSHTTPURLResponse *httpResp = [meta[@"httpResponse"] isKindOfClass:[NSHTTPURLResponse class]] ? meta[@"httpResponse"] : nil;
+
+    if (isStream) {
+        NSMutableData *pending = meta[@"pendingUtf8"];
+        if (!error && !tooLarge && pending.length > 0) {
+            NSString *tail = [[NSString alloc] initWithData:pending encoding:NSUTF8StringEncoding] ?: @"";
+            if (tail.length > 0) {
+                [self dispatchEventName:@"tenglish-http-stream"
+                                payload:@{@"requestId": requestId, @"type": @"chunk", @"text": tail}
+                              toWebView:targetWv];
+            }
+        }
+        NSInteger status = tooLarge ? 413 : (httpResp ? httpResp.statusCode : 0);
+        BOOL ok = !tooLarge && !error && (status >= 200 && status < 300);
+        NSString *errMsg = tooLarge
+            ? @"Stream response exceeded 4MB safety limit"
+            : (error ? error.localizedDescription : @"");
+        [self dispatchEventName:@"tenglish-http-stream"
+                        payload:@{
+                            @"requestId": requestId,
+                            @"type": @"done",
+                            @"ok": @(ok),
+                            @"status": @(status),
+                            @"error": errMsg
+                        }
+                      toWebView:targetWv];
+        return;
+    }
+
+    if (tooLarge) {
+        [self dispatchEventName:eventName payload:@{
+            @"requestId": requestId,
+            @"ok": @NO,
+            @"status": @413,
+            @"error": @"Response body exceeded size limit"
+        } toWebView:targetWv];
+        return;
+    }
+
+    if (error || !httpResp) {
+        [self dispatchEventName:eventName payload:@{
+            @"requestId": requestId,
+            @"ok": @NO,
+            @"status": @0,
+            @"error": error ? error.localizedDescription : @"Connection failed"
+        } toWebView:targetWv];
+        return;
+    }
+
+    NSInteger status = httpResp.statusCode;
+    BOOL ok = (status >= 200 && status < 300);
+    NSString *contentType = httpResp.MIMEType ?: @"application/octet-stream";
+    NSString *sampleRateHeader = [httpResp valueForHTTPHeaderField:@"X-Sample-Rate"];
+    NSString *ignoredHeader = [httpResp valueForHTTPHeaderField:@"X-VieNeu-Ignored"] ?: @"";
+    NSInteger sampleRate = sampleRateHeader ? [sampleRateHeader integerValue] : 48000;
+    NSData *buf = meta[@"buffer"];
+    NSString *b64 = buf ? [buf base64EncodedStringWithOptions:0] : @"";
+
+    [self dispatchEventName:eventName payload:@{
+        @"requestId": requestId,
+        @"ok": @(ok),
+        @"status": @(status),
+        @"contentType": contentType,
+        @"vieneuIgnored": ignoredHeader,
+        @"sampleRate": @(sampleRate > 0 ? sampleRate : 48000),
+        @"bodyBase64": b64
+    } toWebView:targetWv];
 }
 
 - (void)updateStatusSummary:(NSString *)summary {
@@ -786,27 +1313,16 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     [NSApp setMainMenu:mainMenu];
 }
 
-// Universal native HTTP proxy (eliminates WKWebView CORS / PNA issues for VieNeu 8765/8766 & Ollama 11434)
-- (void)handleNativeHttpRequest:(NSDictionary *)dict eventName:(NSString *)eventName fromWebView:(WKWebView *)sourceWebView {
-    NSString *requestId = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
+// Universal native HTTP proxy (eliminates WKWebView CORS / PNA issues, enforces body size caps & cross-origin redirect auth strip)
+- (NSMutableURLRequest *)buildNativeRequestFromDict:(NSDictionary *)dict timeoutSec:(NSTimeInterval)timeoutSec {
     NSString *urlString = [dict[@"url"] isKindOfClass:[NSString class]] ? dict[@"url"] : @"";
     NSString *method = [dict[@"method"] isKindOfClass:[NSString class]] ? dict[@"method"] : @"GET";
     NSString *token = [dict[@"token"] isKindOfClass:[NSString class]] ? dict[@"token"] : @"";
     NSString *bodyStr = [dict[@"body"] isKindOfClass:[NSString class]] ? dict[@"body"] : nil;
     NSDictionary *extraHeaders = [dict[@"headers"] isKindOfClass:[NSDictionary class]] ? dict[@"headers"] : nil;
-    NSNumber *timeoutMsNum = [dict[@"timeoutMs"] isKindOfClass:[NSNumber class]] ? dict[@"timeoutMs"] : nil;
-    NSTimeInterval timeoutSec = timeoutMsNum ? MAX(0.1, MIN(60.0, [timeoutMsNum doubleValue] / 1000.0)) : 25.0;
 
     NSURL *url = [NSURL URLWithString:urlString];
-    if (!IsAllowedNativeURL(url)) {
-        [self dispatchEventName:eventName payload:@{
-            @"requestId": requestId,
-            @"ok": @NO,
-            @"status": @0,
-            @"error": @"HTTP URL host is not allowed"
-        } toWebView:sourceWebView];
-        return;
-    }
+    if (!IsAllowedNativeURL(url)) return nil;
 
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
                                                        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
@@ -830,54 +1346,146 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
         }
         req.HTTPBody = [bodyStr dataUsingEncoding:NSUTF8StringEncoding];
     }
+    return req;
+}
+
+- (void)handleNativeHttpRequest:(NSDictionary *)dict eventName:(NSString *)eventName fromWebView:(WKWebView *)sourceWebView {
+    NSString *requestId = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
+    NSNumber *timeoutMsNum = [dict[@"timeoutMs"] isKindOfClass:[NSNumber class]] ? dict[@"timeoutMs"] : nil;
+    NSTimeInterval timeoutSec = timeoutMsNum ? MAX(0.1, MIN(60.0, [timeoutMsNum doubleValue] / 1000.0)) : 25.0;
+
+    NSMutableURLRequest *req = [self buildNativeRequestFromDict:dict timeoutSec:timeoutSec];
+    if (!req) {
+        [self dispatchEventName:eventName payload:@{
+            @"requestId": requestId,
+            @"ok": @NO,
+            @"status": @0,
+            @"error": @"HTTP URL host is not allowed"
+        } toWebView:sourceWebView];
+        return;
+    }
 
     NSURLSession *session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:self delegateQueue:nil];
-    NSURLSessionDataTask *task = [session dataTaskWithRequest:req
-        completionHandler:^(NSData * _Nullable data, NSURLResponse * _Nullable response, NSError * _Nullable error) {
-            if (error || !response) {
-                [self dispatchEventName:eventName payload:@{
-                    @"requestId": requestId,
-                    @"ok": @NO,
-                    @"status": @0,
-                    @"error": error ? error.localizedDescription : @"Connection failed"
-                } toWebView:sourceWebView];
-                return;
-            }
-            NSHTTPURLResponse *httpResp = (NSHTTPURLResponse *)response;
-            NSInteger status = httpResp.statusCode;
-            BOOL ok = (status >= 200 && status < 300);
-            NSString *contentType = httpResp.MIMEType ?: @"application/octet-stream";
-            NSString *sampleRateHeader = [httpResp valueForHTTPHeaderField:@"X-Sample-Rate"];
-            NSString *ignoredHeader = [httpResp valueForHTTPHeaderField:@"X-VieNeu-Ignored"] ?: @"";
-            NSInteger sampleRate = sampleRateHeader ? [sampleRateHeader integerValue] : 48000;
-            NSString *b64 = data ? [data base64EncodedStringWithOptions:0] : @"";
-
-            [self dispatchEventName:eventName payload:@{
-                @"requestId": requestId,
-                @"ok": @(ok),
-                @"status": @(status),
-                @"contentType": contentType,
-                @"vieneuIgnored": ignoredHeader,
-                @"sampleRate": @(sampleRate > 0 ? sampleRate : 48000),
-                @"bodyBase64": b64
-            } toWebView:sourceWebView];
-        }];
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:req];
+    @synchronized (self) {
+        if (!self.httpTaskMeta) self.httpTaskMeta = [NSMutableDictionary dictionary];
+        NSMutableDictionary *meta = [@{
+            @"requestId": requestId,
+            @"eventName": eventName,
+            @"isStream": @NO,
+            @"buffer": [NSMutableData data],
+            @"totalBytes": @0,
+            @"maxBytes": @(4 * 1024 * 1024)
+        } mutableCopy];
+        if (sourceWebView) meta[@"sourceWebView"] = sourceWebView;
+        self.httpTaskMeta[@(task.taskIdentifier)] = meta;
+    }
     [task resume];
     [session finishTasksAndInvalidate];
 }
 
-// 1-Click Local Direct VieNeu-TTS v3 Turbo Engine Launcher (port 8766, 48kHz ONNX int8)
+// Real-Time Streaming AI HTTP Proxy (SSE / NDJSON via NSURLSessionDataDelegate -> tenglish-http-stream)
+- (void)handleNativeHttpStreamRequest:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
+    NSString *requestId = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
+    NSNumber *timeoutMsNum = [dict[@"timeoutMs"] isKindOfClass:[NSNumber class]] ? dict[@"timeoutMs"] : nil;
+    NSTimeInterval timeoutSec = timeoutMsNum ? MAX(1.0, MIN(90.0, [timeoutMsNum doubleValue] / 1000.0)) : 45.0;
+
+    NSMutableURLRequest *req = [self buildNativeRequestFromDict:dict timeoutSec:timeoutSec];
+    if (!req) {
+        [self dispatchEventName:@"tenglish-http-stream" payload:@{
+            @"requestId": requestId,
+            @"type": @"done",
+            @"ok": @NO,
+            @"status": @0,
+            @"error": @"HTTP URL host is not allowed"
+        } toWebView:sourceWebView];
+        return;
+    }
+
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:self delegateQueue:nil];
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:req];
+    @synchronized (self) {
+        if (!self.httpTaskMeta) self.httpTaskMeta = [NSMutableDictionary dictionary];
+        if (!self.streamTasksById) self.streamTasksById = [NSMutableDictionary dictionary];
+        NSMutableDictionary *meta = [@{
+            @"requestId": requestId,
+            @"eventName": @"tenglish-http-stream",
+            @"isStream": @YES,
+            @"pendingUtf8": [NSMutableData data],
+            @"totalBytes": @0,
+            @"maxBytes": @(4 * 1024 * 1024)
+        } mutableCopy];
+        if (sourceWebView) meta[@"sourceWebView"] = sourceWebView;
+        self.httpTaskMeta[@(task.taskIdentifier)] = meta;
+        if (requestId.length > 0) {
+            self.streamTasksById[requestId] = task;
+        }
+    }
+    [task resume];
+    [session finishTasksAndInvalidate];
+}
+
+- (void)handleCancelNativeHttpStream:(NSDictionary *)dict {
+    NSString *requestId = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
+    if (!requestId.length) return;
+    NSURLSessionDataTask *task = nil;
+    @synchronized (self) {
+        task = self.streamTasksById[requestId];
+        [self.streamTasksById removeObjectForKey:requestId];
+    }
+    if (task) {
+        [task cancel];
+    }
+}
+
+- (void)appendVieneuStderrChunk:(NSData *)chunk {
+    if (!chunk || chunk.length == 0) return;
+    NSString *text = [[NSString alloc] initWithData:chunk encoding:NSUTF8StringEncoding];
+    if (!text.length) return;
+    NSArray<NSString *> *lines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    @synchronized (self) {
+        if (!self.vieneuStderrLines) self.vieneuStderrLines = [NSMutableArray array];
+        for (NSString *rawLine in lines) {
+            NSString *trimmed = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (!trimmed.length) continue;
+            [self.vieneuStderrLines addObject:trimmed];
+            while (self.vieneuStderrLines.count > 20) {
+                [self.vieneuStderrLines removeObjectAtIndex:0];
+            }
+        }
+    }
+}
+
+- (NSArray<NSString *> *)snapshotVieneuStderrLines {
+    @synchronized (self) {
+        return self.vieneuStderrLines ? [self.vieneuStderrLines copy] : @[];
+    }
+}
+
+- (NSInteger)probeLocalVieneuPorts {
+    NSArray<NSNumber *> *ports = @[@8766, @8765, @8000];
+    for (NSNumber *p in ports) {
+        NSInteger portVal = p.integerValue;
+        if (LocalVieneuPortInUse(portVal)) {
+            return portVal;
+        }
+    }
+    return 0;
+}
+
+// 1-Click Local Direct VieNeu-TTS v3 Turbo Engine Launcher (configurable loopback port, default 8766, 48kHz ONNX int8)
 - (void)handleStartLocalVieneu:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
     NSString *requestId = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
-    NSInteger port = 8766;
+    NSInteger port = ValidateLoopbackPort(dict[@"port"], 8766);
 
-    if ((self.localVieneuTask && self.localVieneuTask.isRunning) || LocalVieneuPortInUse()) {
+    if ((self.localVieneuTask && self.localVieneuTask.isRunning && self.localVieneuPort == port) || LocalVieneuPortInUse(port)) {
+        self.localVieneuPort = port;
         [self dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
             @"requestId": requestId,
             @"ok": @YES,
             @"running": @YES,
             @"port": @(port),
-            @"message": @"VieNeu Direct Engine đã đang chạy sẵn trên máy."
+            @"message": [NSString stringWithFormat:@"VieNeu Direct Engine đã đang chạy sẵn tại cổng %ld.", (long)port]
         } toWebView:sourceWebView];
         return;
     }
@@ -893,6 +1501,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
             @"requestId": requestId,
             @"ok": @NO,
             @"running": @NO,
+            @"port": @(port),
             @"message": @"Không tìm thấy runtime VieNeu tại ~/Developer/chua-vieneu-runtime."
         } toWebView:sourceWebView];
         return;
@@ -926,57 +1535,122 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
         env[@"VIENEU_HOME"] = [homeDir stringByAppendingPathComponent:@".vieneu"];
         task.environment = env;
         task.standardOutput = [NSFileHandle fileHandleWithNullDevice];
-        task.standardError = [NSFileHandle fileHandleWithNullDevice];
+
+        @synchronized (self) {
+            [self.vieneuStderrLines removeAllObjects];
+        }
+        NSPipe *errPipe = [NSPipe pipe];
+        task.standardError = errPipe;
+        __weak TEnglishAppDelegate *weakSelf = self;
+        errPipe.fileHandleForReading.readabilityHandler = ^(NSFileHandle *handle) {
+            NSData *chunk = [handle availableData];
+            if (chunk.length == 0) {
+                handle.readabilityHandler = nil;
+                return;
+            }
+            [weakSelf appendVieneuStderrChunk:chunk];
+        };
 
         NSError *launchErr = nil;
         BOOL started = [task launchAndReturnError:&launchErr];
         if (!started || launchErr) {
+            errPipe.fileHandleForReading.readabilityHandler = nil;
             [self dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
                 @"requestId": requestId,
                 @"ok": @NO,
                 @"running": @NO,
+                @"port": @(port),
                 @"message": launchErr ? launchErr.localizedDescription : @"Không thể khởi chạy tiến trình VieNeu."
             } toWebView:sourceWebView];
             return;
         }
         self.localVieneuTask = task;
+        self.localVieneuPort = port;
+        self.vieneuStderrPipe = errPipe;
 
-        [self dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
-            @"requestId": requestId,
-            @"ok": @YES,
-            @"running": @YES,
-            @"port": @(port),
-            @"message": [NSString stringWithFormat:@"Đang khởi chạy VieNeu Direct Engine (ONNX 48kHz) tại cổng %ld (~3 giây)...", (long)port]
-        } toWebView:sourceWebView];
+        // Brief non-blocking health verification after launch to catch immediate Python/uvicorn crashes
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            TEnglishAppDelegate *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            BOOL alive = task.isRunning || LocalVieneuPortInUse(port);
+            NSArray<NSString *> *stderrTail = [strongSelf snapshotVieneuStderrLines];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!alive) {
+                    NSString *lastErr = stderrTail.lastObject ?: @"Tiến trình VieNeu dừng đột ngột sau khi khởi chạy.";
+                    [strongSelf dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
+                        @"requestId": requestId,
+                        @"ok": @NO,
+                        @"running": @NO,
+                        @"port": @(port),
+                        @"stderrTail": stderrTail,
+                        @"message": [NSString stringWithFormat:@"VieNeu thoát sớm (exit %d): %@", task.terminationStatus, lastErr]
+                    } toWebView:sourceWebView];
+                } else {
+                    [strongSelf dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
+                        @"requestId": requestId,
+                        @"ok": @YES,
+                        @"running": @YES,
+                        @"port": @(port),
+                        @"stderrTail": stderrTail,
+                        @"message": [NSString stringWithFormat:@"Đang khởi chạy VieNeu Direct Engine (ONNX 48kHz) tại cổng %ld (~3 giây)...", (long)port]
+                    } toWebView:sourceWebView];
+                }
+            });
+        });
     } @catch (NSException *ex) {
         [self dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
             @"requestId": requestId,
             @"ok": @NO,
             @"running": @NO,
+            @"port": @(port),
             @"message": ex.reason ?: @"Lỗi ngoại lệ khi khởi chạy VieNeu Direct Engine"
         } toWebView:sourceWebView];
     }
 }
 
 - (void)handleCheckLocalVieneuStatus:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
-    BOOL running = LocalVieneuPortInUse();
+    NSInteger port = ValidateLoopbackPort(dict[@"port"], self.localVieneuPort ?: 8766);
+    BOOL autoProbe = [dict[@"autoProbe"] boolValue];
+    BOOL running = LocalVieneuPortInUse(port);
+    NSInteger detectedPort = running ? port : (autoProbe ? [self probeLocalVieneuPorts] : 0);
+    if (detectedPort > 0) self.detectedVieneuPort = detectedPort;
     [self dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
-        @"requestId": dict[@"requestId"] ?: @"", @"ok": @YES, @"running": @(running), @"port": @8766,
-        @"message": running ? @"Cổng VieNeu Direct 8766 đang hoạt động." : @"Cổng VieNeu Direct 8766 chưa mở."
+        @"requestId": dict[@"requestId"] ?: @"",
+        @"ok": @YES,
+        @"running": @(running || detectedPort > 0),
+        @"port": @(detectedPort > 0 ? detectedPort : port),
+        @"detectedPort": @(detectedPort),
+        @"stderrTail": [self snapshotVieneuStderrLines],
+        @"message": (running || detectedPort > 0)
+            ? [NSString stringWithFormat:@"Cổng VieNeu %ld đang hoạt động.", (long)(detectedPort > 0 ? detectedPort : port)]
+            : [NSString stringWithFormat:@"Cổng VieNeu %ld chưa mở.", (long)port]
     } toWebView:sourceWebView];
 }
 
 - (void)handleStopLocalVieneu:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
     NSString *requestId = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
+    NSInteger port = ValidateLoopbackPort(dict[@"port"], self.localVieneuPort ?: 8766);
+    if (self.vieneuStderrPipe) {
+        self.vieneuStderrPipe.fileHandleForReading.readabilityHandler = nil;
+        self.vieneuStderrPipe = nil;
+    }
     if (self.localVieneuTask && self.localVieneuTask.isRunning) {
         [self.localVieneuTask terminate];
+        NSDate *waitUntil = [NSDate dateWithTimeIntervalSinceNow:0.35];
+        while (self.localVieneuTask.isRunning && waitUntil.timeIntervalSinceNow > 0) {
+            usleep(15000);
+        }
     }
     self.localVieneuTask = nil;
+    BOOL stillRunning = LocalVieneuPortInUse(port);
     [self dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
         @"requestId": requestId,
         @"ok": @YES,
-        @"running": @NO,
-        @"message": @"Đã tắt tiến trình VieNeu Direct Engine cục bộ."
+        @"running": @(stillRunning),
+        @"port": @(port),
+        @"message": stillRunning
+            ? [NSString stringWithFormat:@"Đã dừng tiến trình cục bộ, nhưng cổng %ld vẫn đang được một dịch vụ khác giữ.", (long)port]
+            : [NSString stringWithFormat:@"Đã tắt tiến trình VieNeu Direct Engine cục bộ (cổng %ld).", (long)port]
     } toWebView:sourceWebView];
 }
 
@@ -1020,12 +1694,33 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     self.activeSpeechSessionId = nil;
     self.speechSourceWebView = nil;
 
+    NSData *capturedPcm = nil;
+    uint32_t capturedSr = self.speechPcmSampleRate;
+    @synchronized (self) {
+        if (emitEnded && self.speechPcm16Data.length > 3200) {
+            capturedPcm = [self.speechPcm16Data copy];
+        }
+        self.speechPcm16Data = nil;
+        self.speechPcmSampleRate = 16000;
+    }
+
     if (emitEnded && wasActive && sessionId.length > 0) {
         int64_t totalBuf = _speechTotalBuffers.load(std::memory_order_relaxed);
         int64_t silentBuf = _speechSilentBuffers.load(std::memory_order_relaxed);
         double pauseRatio = totalBuf > 0 ? (double)silentBuf / (double)totalBuf : 0.0;
+        NSMutableDictionary *endPayload = [@{
+            @"sessionId": sessionId,
+            @"type": @"ended",
+            @"pauseRatio": @(pauseRatio)
+        } mutableCopy];
+        if (capturedPcm.length > 0) {
+            NSData *wavData = BuildMonoPcm16WavData(capturedPcm, capturedSr);
+            if (wavData.length > 44) {
+                endPayload[@"audioBase64"] = [wavData base64EncodedStringWithOptions:0];
+            }
+        }
         [self dispatchEventName:@"tenglish-native-speech"
-                        payload:@{@"sessionId": sessionId, @"type": @"ended", @"pauseRatio": @(pauseRatio)}
+                        payload:endPayload
                       toWebView:targetView];
     }
 }
@@ -1073,6 +1768,13 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     self.activeSpeechSessionId = sessionId;
     self.pendingSpeechSessionId = sessionId;
     self.speechActive = YES;
+    double rawSampleRate = format.sampleRate;
+    int downsampleStep = (int)MAX(1.0, round(rawSampleRate / 16000.0));
+    uint32_t outSampleRate = (uint32_t)MAX(8000.0, round(rawSampleRate / (double)downsampleStep));
+    @synchronized (self) {
+        self.speechPcm16Data = [NSMutableData dataWithCapacity:65536];
+        self.speechPcmSampleRate = outSampleRate;
+    }
     _speechTotalBuffers.store(0, std::memory_order_relaxed);
     _speechSilentBuffers.store(0, std::memory_order_relaxed);
     _lastRmsEmitTime.store(0.0, std::memory_order_relaxed);
@@ -1080,48 +1782,85 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 
     __weak TEnglishAppDelegate *weakSelf = self;
     NSString *capturedSessionId = [sessionId copy];
+    @try {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    [inputNode installTapOnBus:0 bufferSize:1024 format:format block:^(AVAudioPCMBuffer * _Nonnull buffer, AVAudioTime * _Nonnull when) {
+        [inputNode installTapOnBus:0 bufferSize:1024 format:format block:^(AVAudioPCMBuffer * _Nonnull buffer, AVAudioTime * _Nonnull when) {
 #pragma clang diagnostic pop
-        (void)when;
-        TEnglishAppDelegate *strongSelf = weakSelf;
-        if (!strongSelf || strongSelf->_speechGen.load(std::memory_order_acquire) != activeGen) return;
-        [request appendAudioPCMBuffer:buffer];
+            (void)when;
+            TEnglishAppDelegate *strongSelf = weakSelf;
+            if (!strongSelf || strongSelf->_speechGen.load(std::memory_order_acquire) != activeGen) return;
+            [request appendAudioPCMBuffer:buffer];
 
-        float rms = 0.0f;
-        if (buffer.floatChannelData && buffer.frameLength > 0) {
-            float *samples = buffer.floatChannelData[0];
-            double sumSq = 0.0;
-            for (AVAudioFrameCount i = 0; i < buffer.frameLength; i++) {
-                double s = samples[i];
-                sumSq += s * s;
+            float rms = 0.0f;
+            double pitchHz = 0.0;
+            if (buffer.floatChannelData && buffer.frameLength > 0) {
+                float *samples = buffer.floatChannelData[0];
+                double sumSq = 0.0;
+                for (AVAudioFrameCount i = 0; i < buffer.frameLength; i++) {
+                    double s = samples[i];
+                    sumSq += s * s;
+                }
+                rms = (float)sqrt(sumSq / (double)buffer.frameLength);
+                if (rms >= 0.015f) {
+                    pitchHz = EstimateNativePitchHz(samples, buffer.frameLength, rawSampleRate);
+                }
+
+                // Append downsampled mono PCM16 (capped at ~3MB ≈ 95s at 16kHz) for zero-dual-mic A/B playback
+                @synchronized (strongSelf) {
+                    if (strongSelf.speechPcm16Data && strongSelf.speechPcm16Data.length < 3 * 1024 * 1024) {
+                        AVAudioFrameCount outSamples = (buffer.frameLength + (AVAudioFrameCount)downsampleStep - 1) / (AVAudioFrameCount)downsampleStep;
+                        int16_t stackBuf[1024];
+                        AVAudioFrameCount countToWrite = MIN(outSamples, (AVAudioFrameCount)1024);
+                        AVAudioFrameCount written = 0;
+                        for (AVAudioFrameCount idx = 0; idx < buffer.frameLength && written < countToWrite; idx += (AVAudioFrameCount)downsampleStep) {
+                            float clamped = MAX(-1.0f, MIN(1.0f, samples[idx]));
+                            stackBuf[written++] = (int16_t)(clamped * 32767.0f);
+                        }
+                        if (written > 0) {
+                            [strongSelf.speechPcm16Data appendBytes:stackBuf length:written * sizeof(int16_t)];
+                        }
+                    }
+                }
             }
-            rms = (float)sqrt(sumSq / (double)buffer.frameLength);
-        }
-        int64_t totalBuf = strongSelf->_speechTotalBuffers.fetch_add(1, std::memory_order_relaxed) + 1;
-        int64_t silentBuf = rms < 0.015f
-            ? (strongSelf->_speechSilentBuffers.fetch_add(1, std::memory_order_relaxed) + 1)
-            : strongSelf->_speechSilentBuffers.load(std::memory_order_relaxed);
-        NSTimeInterval now = CFAbsoluteTimeGetCurrent();
-        double prevEmit = strongSelf->_lastRmsEmitTime.load(std::memory_order_relaxed);
-        if (now - prevEmit >= 0.1 && strongSelf->_lastRmsEmitTime.compare_exchange_weak(prevEmit, now, std::memory_order_relaxed)) {
-            double pauseRatio = totalBuf > 0 ? (double)silentBuf / (double)totalBuf : 0.0;
-            double level = MIN(1.0, (double)rms * 6.0);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                TEnglishAppDelegate *mainSelf = weakSelf;
-                if (!mainSelf || mainSelf->_speechGen.load(std::memory_order_acquire) != activeGen) return;
-                [mainSelf dispatchEventName:@"tenglish-native-speech"
-                                    payload:@{
-                                        @"sessionId": capturedSessionId,
-                                        @"type": @"rms",
-                                        @"rmsLevel": @(level),
-                                        @"pauseRatio": @(pauseRatio)
-                                    }
-                                  toWebView:sourceWebView];
-            });
-        }
-    }];
+            int64_t totalBuf = strongSelf->_speechTotalBuffers.fetch_add(1, std::memory_order_relaxed) + 1;
+            int64_t silentBuf = rms < 0.015f
+                ? (strongSelf->_speechSilentBuffers.fetch_add(1, std::memory_order_relaxed) + 1)
+                : strongSelf->_speechSilentBuffers.load(std::memory_order_relaxed);
+            NSTimeInterval now = CFAbsoluteTimeGetCurrent();
+            double prevEmit = strongSelf->_lastRmsEmitTime.load(std::memory_order_relaxed);
+            if (now - prevEmit >= 0.1 && strongSelf->_lastRmsEmitTime.compare_exchange_weak(prevEmit, now, std::memory_order_relaxed)) {
+                double pauseRatio = totalBuf > 0 ? (double)silentBuf / (double)totalBuf : 0.0;
+                double level = MIN(1.0, (double)rms * 6.0);
+                double emittedPitch = pitchHz;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    TEnglishAppDelegate *mainSelf = weakSelf;
+                    if (!mainSelf || mainSelf->_speechGen.load(std::memory_order_acquire) != activeGen) return;
+                    NSMutableDictionary *rmsPayload = [@{
+                        @"sessionId": capturedSessionId,
+                        @"type": @"rms",
+                        @"rmsLevel": @(level),
+                        @"pauseRatio": @(pauseRatio)
+                    } mutableCopy];
+                    if (emittedPitch > 0.0) {
+                        rmsPayload[@"pitchHz"] = @(emittedPitch);
+                    }
+                    [mainSelf dispatchEventName:@"tenglish-native-speech"
+                                        payload:rmsPayload
+                                      toWebView:sourceWebView];
+                });
+            }
+        }];
+    } @catch (NSException *ex) {
+        [self teardownNativeSpeechCaptureEmitEnded:NO];
+        [self dispatchEventName:@"tenglish-native-speech"
+                        payload:@{@"sessionId": sessionId, @"type": @"error", @"error": ex.reason ?: @"audio_tap_install_failed"}
+                      toWebView:sourceWebView];
+        [self dispatchEventName:@"tenglish-native-speech"
+                        payload:@{@"sessionId": sessionId, @"type": @"ended"}
+                      toWebView:sourceWebView];
+        return;
+    }
 
     NSError *startErr = nil;
     [engine prepare];
@@ -1213,12 +1952,48 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 
 - (void)handleStopNativeSpeechCapture:(NSDictionary *)dict {
     NSString *sessionId = [dict[@"sessionId"] isKindOfClass:[NSString class]] ? dict[@"sessionId"] : nil;
-    if (sessionId.length > 0 && self.pendingSpeechSessionId.length > 0 && [sessionId isEqualToString:self.pendingSpeechSessionId]) {
+    if (sessionId.length > 0) {
+        if (self.activeSpeechSessionId.length > 0 && ![sessionId isEqualToString:self.activeSpeechSessionId]) {
+            return;
+        }
+        if (self.activeSpeechSessionId.length == 0 && self.pendingSpeechSessionId.length > 0 &&
+            ![sessionId isEqualToString:self.pendingSpeechSessionId]) {
+            return;
+        }
+        if (self.pendingSpeechSessionId.length > 0 && [sessionId isEqualToString:self.pendingSpeechSessionId]) {
+            self.pendingSpeechSessionId = nil;
+        }
+    } else {
         self.pendingSpeechSessionId = nil;
     }
-    if (sessionId.length > 0 && self.activeSpeechSessionId.length > 0 && ![sessionId isEqualToString:self.activeSpeechSessionId]) {
+
+    if (self.speechActive && self.speechRequest && self.speechTask) {
+        // Flush final recognition words cleanly before tearing down the task (350ms grace timeout)
+        if (self.audioEngine) {
+            @try {
+                if (self.audioEngine.isRunning) [self.audioEngine stop];
+                [self.audioEngine.inputNode removeTapOnBus:0];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+            self.audioEngine = nil;
+        }
+        @try {
+            [self.speechRequest endAudio];
+            [self.speechTask finish];
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
+        uint64_t flushGen = _speechGen.load(std::memory_order_acquire);
+        __weak TEnglishAppDelegate *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            TEnglishAppDelegate *strongSelf = weakSelf;
+            if (!strongSelf || strongSelf->_speechGen.load(std::memory_order_acquire) != flushGen || !strongSelf.speechActive) return;
+            [strongSelf teardownNativeSpeechCaptureEmitEnded:YES];
+        });
         return;
     }
+
     [self teardownNativeSpeechCaptureEmitEnded:YES];
 }
 
@@ -1259,14 +2034,28 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     }
 }
 
+- (void)hudAutoExpireTimerFired:(NSTimer *)timer {
+    (void)timer;
+    NSString *cid = self.activeHudCardId;
+    BOOL shouldEmitDismiss = !self.hudActed && cid.length > 0;
+    self.hudActed = YES;
+    [self dismissVocabHud];
+    if (shouldEmitDismiss) {
+        [self dispatchEventName:@"tenglish-vocab-hud-action"
+                        payload:@{@"type": @"dismiss", @"cardId": cid}
+                      toWebView:self.webView];
+    }
+}
+
 - (void)hudHoverChanged:(BOOL)hovering {
     if (hovering) {
         if (self.vocabHudTimer) self.vocabHudRemaining = MAX(0.1, self.vocabHudTimer.fireDate.timeIntervalSinceNow);
         [self.vocabHudTimer invalidate];
         self.vocabHudTimer = nil;
     } else if (self.vocabHudPanel.isVisible && !self.vocabHudTimer) {
+        SEL sel = self.hudActed ? @selector(dismissVocabHud) : @selector(hudAutoExpireTimerFired:);
         self.vocabHudTimer = [NSTimer scheduledTimerWithTimeInterval:MAX(0.1, self.vocabHudRemaining)
-            target:self selector:@selector(dismissVocabHud) userInfo:nil repeats:NO];
+            target:self selector:sel userInfo:nil repeats:NO];
     }
 }
 
@@ -1278,6 +2067,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 
 - (void)hudSnoozeClicked:(id)sender {
     NSString *cid = self.activeHudCardId;
+    self.hudActed = YES;
     [self dismissVocabHud];
     if (cid) [self dispatchEventName:@"tenglish-vocab-hud-action"
         payload:@{@"type": @"snooze", @"cardId": cid} toWebView:self.webView];
@@ -1292,6 +2082,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 
 - (void)hudRateWithRating:(NSInteger)rating outcome:(NSString *)outcome {
     NSString *cid = self.activeHudCardId;
+    self.hudActed = YES;
     [self dismissVocabHud];
     if (!cid) return;
     NSMutableDictionary *payload = [@{@"type": @"rate", @"cardId": cid, @"rating": @(rating)} mutableCopy];
@@ -1305,17 +2096,58 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 }
 
 - (void)hudQuizChoiceClicked:(NSButton *)sender {
+    if (self.hudActed) return;
     NSInteger idx = sender.tag;
     if (idx < 0 || idx >= (NSInteger)self.activeHudQuizChoices.count) return;
     NSDictionary *choice = self.activeHudQuizChoices[(NSUInteger)idx];
     BOOL isCorrect = [choice[@"isCorrect"] boolValue];
+    NSString *cid = self.activeHudCardId;
+    self.hudActed = YES;
+
+    // Hide all 4 quiz choice buttons immediately so revealed meaning/example and banner have zero overlap
+    for (NSButton *btn in self.hudQuizButtons) {
+        btn.hidden = YES;
+    }
     self.hudMeaningField.hidden = NO;
     self.hudExampleField.hidden = NO;
-    [self hudRateWithRating:(isCorrect ? 3 : 1) outcome:(isCorrect ? @"quiz-correct" : @"quiz-wrong")];
+    if (self.hudFeedbackBanner) {
+        self.hudFeedbackBanner.stringValue = isCorrect
+            ? @"✓ Chính xác! +15 XP (Good)"
+            : @"✕ Chưa đúng — Đã xếp ôn lại sớm (Again)";
+        self.hudFeedbackBanner.textColor = isCorrect
+            ? (self.lightMode
+                ? [NSColor colorWithSRGBRed:0.086 green:0.639 blue:0.290 alpha:1.0]
+                : [NSColor colorWithSRGBRed:0.204 green:0.827 blue:0.600 alpha:1.0])
+            : (self.lightMode
+                ? [NSColor colorWithSRGBRed:0.882 green:0.114 blue:0.282 alpha:1.0]
+                : [NSColor colorWithSRGBRed:0.984 green:0.443 blue:0.522 alpha:1.0]);
+        self.hudFeedbackBanner.hidden = NO;
+    }
+
+    // Dispatch synchronous rate event (preserves v5 HUD contract), then auto-dismiss cleanly after ~1.6s
+    if (cid.length > 0) {
+        [self dispatchEventName:@"tenglish-vocab-hud-action"
+                        payload:@{
+                            @"type": @"rate",
+                            @"cardId": cid,
+                            @"rating": @(isCorrect ? 3 : 1),
+                            @"outcome": (isCorrect ? @"quiz-correct" : @"quiz-wrong")
+                        }
+                      toWebView:self.webView];
+    }
+
+    [self.vocabHudTimer invalidate];
+    self.vocabHudRemaining = 1.6;
+    self.vocabHudTimer = [NSTimer scheduledTimerWithTimeInterval:1.6
+                                                          target:self
+                                                        selector:@selector(dismissVocabHud)
+                                                        userInfo:nil
+                                                         repeats:NO];
 }
 
 - (void)hudNextClicked:(id)sender {
     NSString *cid = self.activeHudCardId ?: @"";
+    self.hudActed = YES;
     [self dismissVocabHud];
     [self dispatchEventName:@"tenglish-vocab-hud-action"
                     payload:@{@"type": @"next", @"cardId": cid}
@@ -1331,6 +2163,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 }
 
 - (void)hudOpenAppClicked:(id)sender {
+    self.hudActed = YES;
     [self dismissVocabHud];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
@@ -1341,11 +2174,22 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 
 - (void)hudCloseClicked:(id)sender {
     NSString *cid = self.activeHudCardId;
+    self.hudActed = YES;
     [self dismissVocabHud];
     if (!cid) return;
     [self dispatchEventName:@"tenglish-vocab-hud-action"
                     payload:@{@"type": @"dismiss", @"cardId": cid}
                   toWebView:self.webView];
+}
+
+- (NSScreen *)cursorActiveScreen {
+    NSPoint mouseLoc = [NSEvent mouseLocation];
+    for (NSScreen *scr in [NSScreen screens]) {
+        if (NSPointInRect(mouseLoc, scr.frame)) {
+            return scr;
+        }
+    }
+    return [NSScreen mainScreen];
 }
 
 - (void)showNativeVocabHud:(NSDictionary *)dict {
@@ -1366,11 +2210,19 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     }
     BOOL hasQuiz = hideMeaning && quizChoices.count >= 2;
     self.activeHudQuizChoices = quizChoices;
+    self.hudQuizButtons = [NSMutableArray array];
+    self.hudActed = NO;
 
     self.activeHudCardId = cardId;
     [self dismissVocabHud];
 
-    NSScreen *screen = [NSScreen mainScreen];
+    BOOL sysReduce = [NSWorkspace sharedWorkspace].accessibilityDisplayShouldReduceTransparency;
+    BOOL effectiveReduce = sysReduce || self.userReduceTransparency;
+    NSColor *accentColor = self.lightMode
+        ? [NSColor colorWithSRGBRed:0.008 green:0.518 blue:0.780 alpha:1.0] // #0284C7 accessible contrast in Light Mode
+        : [NSColor colorWithSRGBRed:0.220 green:0.741 blue:0.973 alpha:1.0]; // #38BDF8 in Dark Mode
+
+    NSScreen *screen = [self cursorActiveScreen];
     NSRect visible = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
     CGFloat w = 384.0;
     CGFloat h = hasQuiz ? 268.0 : 218.0;
@@ -1382,7 +2234,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
                                                                 defer:NO];
     panel.level = NSFloatingWindowLevel;
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-    panel.opaque = NO;
+    panel.opaque = effectiveReduce;
     panel.backgroundColor = [NSColor clearColor];
     panel.hasShadow = YES;
     panel.appearance = [NSAppearance appearanceNamed:(self.lightMode ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua)];
@@ -1390,9 +2242,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     VocabHudContentView *bg = [[VocabHudContentView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
     __weak TEnglishAppDelegate *weakSelf = self;
     bg.hoverChanged = ^(BOOL hovering) { [weakSelf hudHoverChanged:hovering]; };
-    bg.material = self.lightMode ? NSVisualEffectMaterialPopover : NSVisualEffectMaterialHUDWindow;
     bg.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-    bg.state = NSVisualEffectStateActive;
     bg.wantsLayer = YES;
     bg.layer.cornerRadius = 18.0;
     bg.layer.masksToBounds = YES;
@@ -1401,11 +2251,22 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
         ? [NSColor colorWithWhite:0.0 alpha:0.12].CGColor
         : [NSColor colorWithWhite:1.0 alpha:0.18].CGColor;
 
+    if (effectiveReduce) {
+        bg.state = NSVisualEffectStateInactive;
+        bg.material = NSVisualEffectMaterialWindowBackground;
+        bg.layer.backgroundColor = self.lightMode
+            ? [NSColor colorWithSRGBRed:0.957 green:0.961 blue:0.973 alpha:1.0].CGColor
+            : [NSColor colorWithSRGBRed:0.047 green:0.055 blue:0.078 alpha:1.0].CGColor;
+    } else {
+        bg.material = self.lightMode ? NSVisualEffectMaterialPopover : NSVisualEffectMaterialHUDWindow;
+        bg.state = NSVisualEffectStateActive;
+    }
+
     // Header badge
     NSTextField *badge = [NSTextField labelWithString:[NSString stringWithFormat:@"T-English · Học Từ Vựng · %@", cefr]];
     badge.frame = NSMakeRect(16, h - 28, w - 54, 16);
     badge.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
-    badge.textColor = [NSColor colorWithSRGBRed:0.22 green:0.74 blue:0.97 alpha:1.0];
+    badge.textColor = accentColor;
     [bg addSubview:badge];
 
     NSButton *closeBtn = [NSButton buttonWithTitle:@"✕" target:self action:@selector(hudCloseClicked:)];
@@ -1424,7 +2285,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     NSTextField *ipaField = [NSTextField labelWithString:ipa];
     ipaField.frame = NSMakeRect(16, h - 76, w - 32, 16);
     ipaField.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightMedium];
-    ipaField.textColor = [NSColor colorWithSRGBRed:0.22 green:0.74 blue:0.97 alpha:1.0];
+    ipaField.textColor = accentColor;
     [bg addSubview:ipaField];
 
     // Meaning VI + Example
@@ -1445,6 +2306,15 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     self.hudExampleField = exField;
     meaningField.hidden = hideMeaning;
     exField.hidden = hideMeaning;
+
+    // Quiz Feedback Banner (occupies y=84..108 only after quiz choice buttons hide — zero overlap)
+    NSTextField *feedbackBanner = [NSTextField labelWithString:@""];
+    feedbackBanner.frame = NSMakeRect(16, 84, w - 32, 22);
+    feedbackBanner.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+    feedbackBanner.lineBreakMode = NSLineBreakByTruncatingTail;
+    feedbackBanner.hidden = YES;
+    [bg addSubview:feedbackBanner];
+    self.hudFeedbackBanner = feedbackBanner;
 
     NSButton *revealBtn = [NSButton buttonWithTitle:@"Xem nghĩa" target:self action:@selector(hudRevealClicked:)];
     revealBtn.frame = NSMakeRect(16, h - 110, 108, 26);
@@ -1468,6 +2338,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
             choiceBtn.frame = NSMakeRect(cx, cy, colW, 28);
             choiceBtn.bezelStyle = NSBezelStyleRounded;
             [bg addSubview:choiceBtn];
+            [self.hudQuizButtons addObject:choiceBtn];
         }
     }
 
@@ -1511,9 +2382,57 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     self.vocabHudRemaining = 18.0;
     self.vocabHudTimer = [NSTimer scheduledTimerWithTimeInterval:18.0
                                                           target:self
-                                                        selector:@selector(dismissVocabHud)
+                                                        selector:@selector(hudAutoExpireTimerFired:)
                                                         userInfo:nil
                                                          repeats:NO];
+}
+
+// Custom URL Scheme routing: tenglish://lookup?word=..., tenglish://review, tenglish://add?word=...&meaning=...
+- (NSDictionary *)parseDeepLinkURL:(NSURL *)url {
+    if (!url || ![url.scheme.lowercaseString isEqualToString:@"tenglish"]) return nil;
+    NSString *route = url.host.lowercaseString ?: @"";
+    if (![route isEqualToString:@"lookup"] && ![route isEqualToString:@"review"] && ![route isEqualToString:@"add"]) {
+        return nil;
+    }
+    NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSString *word = @"";
+    NSString *meaning = @"";
+    NSString *deck = @"";
+    NSString *sentence = @"";
+    for (NSURLQueryItem *qi in comps.queryItems) {
+        NSString *val = [qi.value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+        if (val.length > 220) val = [val substringToIndex:220];
+        NSString *key = qi.name.lowercaseString;
+        if ([key isEqualToString:@"word"]) word = val;
+        else if ([key isEqualToString:@"meaning"]) meaning = val;
+        else if ([key isEqualToString:@"deck"]) deck = val;
+        else if ([key isEqualToString:@"sentence"]) sentence = val;
+    }
+    return @{@"action": route, @"route": route, @"word": word, @"meaning": meaning, @"deck": deck, @"sentence": sentence};
+}
+
+- (void)dispatchDeepLinkPayload:(NSDictionary *)payload {
+    if (!payload) return;
+    if (self.window) {
+        [self.window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+    }
+    if (!self.mcpWebReady && self.webView != nil) {
+        self.pendingDeepLink = payload;
+        return;
+    }
+    self.pendingDeepLink = nil;
+    [self dispatchEventName:@"tenglish-deep-link" payload:payload toWebView:self.webView];
+}
+
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    (void)application;
+    for (NSURL *url in urls) {
+        NSDictionary *payload = [self parseDeepLinkURL:url];
+        if (payload) {
+            [self dispatchDeepLinkPayload:payload];
+        }
+    }
 }
 
 - (void)userContentController:(WKUserContentController *)userContentController
@@ -1534,6 +2453,24 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 
     if ([action isEqualToString:@"nativeHttpRequest"]) {
         [self handleNativeHttpRequest:dict eventName:@"tenglish-http-response" fromWebView:message.webView];
+        return;
+    }
+
+    if ([action isEqualToString:@"nativeHttpStreamRequest"]) {
+        [self handleNativeHttpStreamRequest:dict fromWebView:message.webView];
+        return;
+    }
+
+    if ([action isEqualToString:@"cancelNativeHttpStream"]) {
+        [self handleCancelNativeHttpStream:dict];
+        return;
+    }
+
+    if ([action isEqualToString:@"setGlobalHotkey"]) {
+        BOOL enable = [dict[@"enabled"] boolValue];
+        self.globalHotkeyEnabled = enable;
+        if (enable) [self registerGlobalHotkey];
+        else [self unregisterGlobalHotkey];
         return;
     }
 
@@ -1574,6 +2511,19 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     if ([action isEqualToString:@"mcpReady"]) {
         self.mcpWebReady = YES;
         [self pollMcpInbox];
+        if (self.pendingDeepLink) {
+            NSDictionary *dl = self.pendingDeepLink;
+            self.pendingDeepLink = nil;
+            [self dispatchEventName:@"tenglish-deep-link" payload:dl toWebView:self.webView];
+        }
+        if (self.detectedVieneuPort > 0) {
+            [self dispatchEventName:@"tenglish-vieneu-discovered"
+                            payload:@{
+                                @"port": @(self.detectedVieneuPort),
+                                @"url": [NSString stringWithFormat:@"http://127.0.0.1:%ld", (long)self.detectedVieneuPort]
+                            }
+                          toWebView:self.webView];
+        }
         return;
     }
 
@@ -1639,6 +2589,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     self.popoverWebView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 364, 480)
                                              configuration:[self makeSharedWebConfig]];
     self.popoverWebView.UIDelegate = self;
+    self.popoverWebView.navigationDelegate = self;
     [self.popoverWebView setValue:@NO forKey:@"drawsBackground"];
     [self.popoverWebView loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"tenglish://app/index.html?mode=menubar"]]];
     popVC.view = self.popoverWebView;
@@ -1646,6 +2597,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     self.popover = [[NSPopover alloc] init];
     self.popover.contentSize = NSMakeSize(364, 480);
     self.popover.behavior = NSPopoverBehaviorTransient;
+    self.popover.appearance = [NSAppearance appearanceNamed:(self.lightMode ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua)];
     self.popover.contentViewController = popVC;
 }
 
@@ -1709,6 +2661,7 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
     self.webView = [[WKWebView alloc] initWithFrame:root.bounds configuration:[self makeSharedWebConfig]];
     self.webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.webView.UIDelegate = self;
+    self.webView.navigationDelegate = self;
     [self.webView setValue:@NO forKey:@"drawsBackground"];
     [root addSubview:self.webView];
 
@@ -1737,6 +2690,28 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 
     [self setupMainMenu];
     [self applyVibrancyAndAppearance];
+    if (self.globalHotkeyEnabled) {
+        [self registerGlobalHotkey];
+    }
+    __weak TEnglishAppDelegate *weakLaunchSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        TEnglishAppDelegate *strongSelf = weakLaunchSelf;
+        if (!strongSelf) return;
+        NSInteger detected = [strongSelf probeLocalVieneuPorts];
+        if (detected > 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                strongSelf.detectedVieneuPort = detected;
+                if (strongSelf.mcpWebReady && strongSelf.webView) {
+                    [strongSelf dispatchEventName:@"tenglish-vieneu-discovered"
+                                          payload:@{
+                                              @"port": @(detected),
+                                              @"url": [NSString stringWithFormat:@"http://127.0.0.1:%ld", (long)detected]
+                                          }
+                                        toWebView:strongSelf.webView];
+                }
+            });
+        }
+    });
     [self startMcpInboxWatcher];
     self.mcpInboxTimer = [NSTimer scheduledTimerWithTimeInterval:5.0
                                                           target:self
@@ -1748,11 +2723,16 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
+    [self unregisterGlobalHotkey];
     [self stopMcpInboxWatcher];
     [self.mcpInboxTimer invalidate];
     self.mcpInboxTimer = nil;
     [self teardownNativeSpeechCaptureEmitEnded:NO];
     [self dismissVocabHud];
+    if (self.vieneuStderrPipe) {
+        self.vieneuStderrPipe.fileHandleForReading.readabilityHandler = nil;
+        self.vieneuStderrPipe = nil;
+    }
     if (self.localVieneuTask && self.localVieneuTask.isRunning) {
         [self.localVieneuTask terminate];
     }
@@ -1770,6 +2750,16 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 }
 
 @end
+
+static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, void *userData) {
+    (void)nextHandler;
+    (void)theEvent;
+    TEnglishAppDelegate *delegate = (__bridge TEnglishAppDelegate *)userData;
+    if (delegate) {
+        [delegate handleGlobalHotkeyPressed];
+    }
+    return 0;
+}
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {

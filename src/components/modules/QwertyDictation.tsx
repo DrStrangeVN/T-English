@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { QWERTY_DICTIONARY_PACKS } from '../../data/dictionaries';
 import { SHADOWING_TRACKS } from '../../data/shadowingMedia';
+import { isCardQueueEligible, type FsrsCard } from '../../core/fsrs/fsrsEngine';
 import { speakEnglish, triggerHaptic } from '../../core/phonetics/speechIO';
 import { playErrorSound, playKeyClickSound, playSuccessSound } from '../../core/phonetics/soundEffects';
 import { IconVolume } from '../icons/Icons';
@@ -71,23 +72,38 @@ export function alignDictationWords(targetText: string, userText: string): Dicta
 interface QwertyDictationProps {
   bestWpm: number;
   soundEffectsEnabled: boolean;
+  cards?: FsrsCard[];
   onUpdateBestWpm: (wpm: number) => void;
   onRecordDictationScore?: (scorePct: number) => void;
   onShowToast: (msg: string) => void;
 }
 
+function buildInitialLetterHint(sentence: string): string {
+  return sentence
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => {
+      const clean = w.replace(/[^a-zA-Z']/g, '');
+      if (clean.length <= 2) return w;
+      return `${clean[0]}${'_'.repeat(Math.min(6, clean.length - 1))}`;
+    })
+    .join(' ');
+}
+
 export const QwertyDictation: React.FC<QwertyDictationProps> = ({
   bestWpm,
   soundEffectsEnabled,
+  cards = [],
   onUpdateBestWpm,
   onRecordDictationScore,
   onShowToast,
 }) => {
-  const [mode, setMode] = useState<'typing' | 'dictation'>('typing');
+  const [mode, setMode] = useState<'typing' | 'dictation' | 'fsrs-dictation'>('typing');
   const [packIdx, setPackIdx] = useState(0);
   const [itemIdx, setItemIdx] = useState(0);
   const [typed, setTyped] = useState('');
   const [hadError, setHadError] = useState(false);
+  const hadErrorTimerRef = useRef<number | null>(null);
   const [zenMode, setZenMode] = useState(false);
   const [completedCount, setCompletedCount] = useState(0);
   const [totalKeystrokes, setTotalKeystrokes] = useState(0);
@@ -106,6 +122,40 @@ export const QwertyDictation: React.FC<QwertyDictationProps> = ({
     wordComparison: Array<{ expected: string; got: string; match: boolean }>;
   }>(null);
 
+  // FSRS Auto-Dictation state
+  const [fsrsDictIdx, setFsrsDictIdx] = useState(0);
+  const [fsrsDictInput, setFsrsDictInput] = useState('');
+  const [fsrsShowHint, setFsrsShowHint] = useState(false);
+  const [fsrsDictChecked, setFsrsDictChecked] = useState<null | DictationAlignmentResult>(null);
+
+  const fsrsDictationPool = useMemo(() => {
+    const now = Date.now();
+    return cards
+      .filter((c) => isCardQueueEligible(c, now) && c.clozeSentence.trim().length > 0)
+      .sort((a, b) => {
+        const aDue = a.state !== 'new' && a.due <= now ? 0 : 1;
+        const bDue = b.state !== 'new' && b.due <= now ? 0 : 1;
+        if (aDue !== bDue) return aDue - bDue;
+        if (b.lapses !== a.lapses) return b.lapses - a.lapses;
+        return a.stability - b.stability;
+      });
+  }, [cards]);
+
+  const activeFsrsCard =
+    fsrsDictationPool.length > 0 ? fsrsDictationPool[fsrsDictIdx % fsrsDictationPool.length] : null;
+  const activeFsrsSentence = activeFsrsCard
+    ? activeFsrsCard.clozeSentence.replace(/\{\{|\}\}/g, '').trim()
+    : '';
+
+  useEffect(() => {
+    return () => {
+      if (hadErrorTimerRef.current !== null) {
+        window.clearTimeout(hadErrorTimerRef.current);
+        hadErrorTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const pack = QWERTY_DICTIONARY_PACKS[packIdx];
   const currentItem = pack.items[itemIdx % pack.items.length];
   const dictTrack = SHADOWING_TRACKS[dictIdx % SHADOWING_TRACKS.length];
@@ -118,27 +168,35 @@ export const QwertyDictation: React.FC<QwertyDictationProps> = ({
 
   const handleTypingChange = (val: string) => {
     const now = Date.now();
-    if (!startTimeRef.current || (lastKeyTimeRef.current !== null && now - lastKeyTimeRef.current > 15_000)) {
+    const shouldResetRun =
+      !startTimeRef.current || (lastKeyTimeRef.current !== null && now - lastKeyTimeRef.current > 15_000);
+    if (shouldResetRun) {
       startTimeRef.current = now;
       setCorrectKeystrokes(0);
+      setTotalKeystrokes(0);
     }
     lastKeyTimeRef.current = now;
     const target = currentItem.word.toLowerCase();
     const clean = val.toLowerCase();
+    const baseCorrect = shouldResetRun ? 0 : correctKeystrokes;
 
     if (clean.length > typed.length) {
       const addedLen = clean.length - typed.length;
-      setTotalKeystrokes((n) => n + addedLen);
+      setTotalKeystrokes((n) => (shouldResetRun ? addedLen : n + addedLen));
       if (!target.startsWith(clean)) {
         if (soundEffectsEnabled) playErrorSound();
         setHadError(true);
         setTyped('');
         triggerHaptic('warning');
-        window.setTimeout(() => setHadError(false), 360);
+        if (hadErrorTimerRef.current !== null) window.clearTimeout(hadErrorTimerRef.current);
+        hadErrorTimerRef.current = window.setTimeout(() => {
+          hadErrorTimerRef.current = null;
+          setHadError(false);
+        }, 360);
         return;
       }
       if (soundEffectsEnabled) playKeyClickSound();
-      setCorrectKeystrokes((n) => n + addedLen);
+      setCorrectKeystrokes((n) => (shouldResetRun ? addedLen : n + addedLen));
     }
 
     setTyped(clean);
@@ -148,7 +206,7 @@ export const QwertyDictation: React.FC<QwertyDictationProps> = ({
       setCompletedCount(nextDone);
       const elapsedMin = Math.max(0.05, (now - (startTimeRef.current ?? now)) / 60_000);
       const addedLen = Math.max(1, clean.length - typed.length);
-      const calcWpm = Math.min(180, Math.round((correctKeystrokes + addedLen) / 5 / elapsedMin));
+      const calcWpm = Math.min(180, Math.round((baseCorrect + addedLen) / 5 / elapsedMin));
       setWpm(calcWpm);
       setWpmHistory((prev) => [...prev.slice(-11), calcWpm]);
       if (calcWpm > bestWpm) onUpdateBestWpm(calcWpm);
@@ -160,9 +218,13 @@ export const QwertyDictation: React.FC<QwertyDictationProps> = ({
   };
 
   const accuracy =
-    totalKeystrokes > 0 ? Math.round((correctKeystrokes / totalKeystrokes) * 100) : 100;
+    totalKeystrokes > 0 ? Math.min(100, Math.round((correctKeystrokes / totalKeystrokes) * 100)) : 100;
 
   const checkDictation = () => {
+    if (!dictInput.trim()) {
+      onShowToast('Hãy nghe và gõ câu trả lời trước khi kiểm tra.');
+      return;
+    }
     const aligned = alignDictationWords(dictTrack.text, dictInput);
     setDictChecked(aligned);
     onRecordDictationScore?.(aligned.matchPct);
@@ -170,17 +232,35 @@ export const QwertyDictation: React.FC<QwertyDictationProps> = ({
     onShowToast(`Độ chính xác chính tả (LCS): ${aligned.matchPct}% (+${aligned.matchPct >= 80 ? 20 : 10} XP)`);
   };
 
+  const checkFsrsDictation = () => {
+    if (!activeFsrsCard || !activeFsrsSentence) return;
+    if (!fsrsDictInput.trim()) {
+      onShowToast('Hãy nghe câu ví dụ FSRS và gõ lại trước khi kiểm tra.');
+      return;
+    }
+    const aligned = alignDictationWords(activeFsrsSentence, fsrsDictInput);
+    setFsrsDictChecked(aligned);
+    onRecordDictationScore?.(aligned.matchPct);
+    if (aligned.matchPct >= 85 && soundEffectsEnabled) playSuccessSound();
+    onShowToast(
+      `FSRS Auto Dictation ("${activeFsrsCard.word}"): ${aligned.matchPct}% (+${aligned.matchPct >= 80 ? 20 : 10} XP)`
+    );
+  };
+
   const maxWpmHist = Math.max(80, ...wpmHistory);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-        <div className="seg">
+        <div className="seg seg-wrap">
           <button type="button" className={mode === 'typing' ? 'on' : ''} onClick={() => setMode('typing')}>
             Monkeytype Speed Vocabulary (60 từ)
           </button>
           <button type="button" className={mode === 'dictation' ? 'on' : ''} onClick={() => setMode('dictation')}>
             DailyDictation Nghe Chép ({SHADOWING_TRACKS.length} bài)
+          </button>
+          <button type="button" className={mode === 'fsrs-dictation' ? 'on' : ''} onClick={() => setMode('fsrs-dictation')}>
+            FSRS Auto Dictation ({fsrsDictationPool.length} thẻ)
           </button>
         </div>
 
@@ -214,6 +294,7 @@ export const QwertyDictation: React.FC<QwertyDictationProps> = ({
                     startTimeRef.current = null;
                     lastKeyTimeRef.current = null;
                     setCorrectKeystrokes(0);
+                    setTotalKeystrokes(0);
                   }}
                 >
                   <span>{p.name}</span>
@@ -327,7 +408,7 @@ export const QwertyDictation: React.FC<QwertyDictationProps> = ({
             )}
           </div>
         </div>
-      ) : (
+      ) : mode === 'dictation' ? (
         <div className="panel" style={{ maxWidth: 800, width: '100%', margin: '0 auto', padding: 22, display: 'flex', flexDirection: 'column', gap: 14 }}>
           <div className="ph" style={{ marginBottom: 0 }}>
             <div>
@@ -355,7 +436,7 @@ export const QwertyDictation: React.FC<QwertyDictationProps> = ({
               <span>Nghe câu ({dictTrack.accent})</span>
             </button>
             <button type="button" className="gb" onClick={() => speakEnglish(dictTrack.text, { accent: dictTrack.accent, rate: 0.75 })}>
-              Nghe chậm (0.7x)
+              Nghe chậm (0.75x)
             </button>
             <button type="button" className="gb" onClick={() => setShowHint((h) => !h)}>
               {showHint ? 'Ẩn gợi ý chữ cái đầu' : 'Gợi ý chữ cái đầu'}
@@ -420,6 +501,124 @@ export const QwertyDictation: React.FC<QwertyDictationProps> = ({
                   </div>
                 ))}
               </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="panel" style={{ maxWidth: 800, width: '100%', margin: '0 auto', padding: 22, display: 'flex', flexDirection: 'column', gap: 14 }}>
+          {activeFsrsCard ? (
+            <>
+              <div className="ph" style={{ marginBottom: 0 }}>
+                <div>
+                  <b>FSRS Auto Dictation · Bộ {activeFsrsCard.deck}</b>
+                  <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+                    Ưu tiên thẻ đến hạn &amp; thẻ hay quên · Thẻ {(fsrsDictIdx % fsrsDictationPool.length) + 1}/{fsrsDictationPool.length} · CEFR {activeFsrsCard.cefr}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="gb sm"
+                  onClick={() => {
+                    setFsrsDictIdx((i) => (i + 1) % Math.max(1, fsrsDictationPool.length));
+                    setFsrsDictInput('');
+                    setFsrsDictChecked(null);
+                  }}
+                >
+                  Thẻ tiếp theo
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="pb"
+                  onClick={() => speakEnglish(activeFsrsSentence, { rate: 0.92 })}
+                >
+                  <IconVolume size={14} />
+                  <span>Nghe câu ví dụ FSRS</span>
+                </button>
+                <button
+                  type="button"
+                  className="gb"
+                  onClick={() => speakEnglish(activeFsrsSentence, { rate: 0.75 })}
+                >
+                  Nghe chậm (0.75x)
+                </button>
+                <button
+                  type="button"
+                  className="gb"
+                  onClick={() => setFsrsShowHint((h) => !h)}
+                >
+                  {fsrsShowHint ? 'Ẩn gợi ý' : 'Gợi ý chữ cái đầu & Nghĩa'}
+                </button>
+              </div>
+
+              {fsrsShowHint && (
+                <div style={{ padding: 10, borderRadius: 10, background: 'var(--raised)', border: '1px solid var(--line)', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  <div className="mono" style={{ fontSize: 12.5, color: 'var(--cyan)' }}>
+                    {buildInitialLetterHint(activeFsrsSentence)}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                    Từ khóa mục tiêu: <b>{activeFsrsCard.meaningVi}</b> ({activeFsrsCard.ipa})
+                  </div>
+                </div>
+              )}
+
+              <textarea
+                id="fsrs-dictation-input"
+                name="fsrsDictationInput"
+                aria-label="Gõ lại câu ví dụ của thẻ FSRS"
+                className="textarea-field"
+                rows={3}
+                value={fsrsDictInput}
+                onChange={(e) => setFsrsDictInput(e.target.value)}
+                placeholder="Nghe câu ví dụ chứa từ vựng FSRS của bạn và gõ lại chính xác..."
+              />
+
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+                <button type="button" className="pb" onClick={checkFsrsDictation}>
+                  Kiểm tra FSRS Dictation
+                </button>
+                {fsrsDictChecked && (
+                  <div style={{ fontSize: 13, fontWeight: 650 }}>
+                    Kết quả:{' '}
+                    <span className={fsrsDictChecked.matchPct >= 85 ? 'ok' : fsrsDictChecked.matchPct >= 60 ? 'warn' : 'low'}>
+                      {fsrsDictChecked.matchPct}% chính xác
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {fsrsDictChecked && (
+                <div style={{ padding: 12, borderRadius: 10, background: 'var(--raised)', border: '1px solid var(--line)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    {fsrsDictChecked.wordComparison.map((wc, idx) => (
+                      <span
+                        key={idx}
+                        className="tag"
+                        style={{
+                          fontSize: 12,
+                          color: wc.match ? 'var(--green)' : 'var(--rose)',
+                          background: wc.match ? 'var(--green-s)' : 'var(--rose-s)',
+                        }}
+                      >
+                        {wc.expected}
+                      </span>
+                    ))}
+                  </div>
+                  <div style={{ fontSize: 12.5 }}>
+                    Từ trọng tâm: <b>{activeFsrsCard.word}</b>{' '}
+                    <span className="mono" style={{ color: 'var(--cyan)' }}>{activeFsrsCard.ipa}</span> — {activeFsrsCard.meaningVi}
+                  </div>
+                  {activeFsrsCard.translationVi && (
+                    <div style={{ fontSize: 12, color: 'var(--muted)' }}>{activeFsrsCard.translationVi}</div>
+                  )}
+                </div>
+              )}
+            </>
+          ) : (
+            <div style={{ fontSize: 13, color: 'var(--muted)', textAlign: 'center', padding: 16 }}>
+              Chưa có thẻ FSRS nào sẵn sàng để luyện nghe chép tự động. Hãy thêm thẻ ở mục FSRS &amp; Từ vựng.
             </div>
           )}
         </div>

@@ -10,6 +10,7 @@ import {
   type SentencePronunciationResult,
 } from '../../core/phonetics/ipaScorer';
 import {
+  hasNativeMacBridge,
   speakEnglish,
   startSpeechCapture,
   stopSpeaking,
@@ -251,69 +252,102 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
     const active = () => mountedRef.current && captureActive.current && captureId.current === id;
     setIsRecording(true);
 
-    try {
-      if (navigator.mediaDevices?.getUserMedia) {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        if (!active()) {
-          stream.getTracks().forEach((t) => t.stop());
-          return;
-        }
-        streamRef.current = stream;
-        if (typeof MediaRecorder !== 'undefined') {
-          try {
-            const chunks: Blob[] = [];
-            const mimeType = ['audio/mp4', 'audio/webm;codecs=opus'].find(
-              (type) => MediaRecorder.isTypeSupported?.(type)
-            );
-            const mr = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-            mr.ondataavailable = (ev) => {
-              if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-            };
-            mr.onstop = () => {
-              if (!mountedRef.current || captureId.current !== id) return;
-              if (chunks.length > 0 && typeof URL !== 'undefined') {
-                const blob = new Blob(chunks, { type: mr.mimeType || chunks[0]?.type || '' });
-                const nextUrl = URL.createObjectURL(blob);
-                if (!mountedRef.current) { URL.revokeObjectURL(nextUrl); return; }
-                if (recordedUrlRef.current) URL.revokeObjectURL(recordedUrlRef.current);
-                recordedUrlRef.current = nextUrl;
-                setRecordedAudioUrl(nextUrl);
-                setRecordingNote('Đã lưu bản ghi Voice Mirror A/B — sẵn sàng nghe lại.');
-              }
-            };
-            mr.start();
-            mediaRecorderRef.current = mr;
-          } catch {
-            // Optional self-recording fallback
+    // On macOS native bridge, AVAudioEngine provides transcript + F0 pitch + WAV A/B playback in a single mic session (zero dual-mic conflict)
+    if (!hasNativeMacBridge()) {
+      try {
+        if (navigator.mediaDevices?.getUserMedia) {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          if (!active()) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
           }
-        }
-        const ctx = new AudioContext();
-        audioCtxRef.current = ctx;
-        const src = ctx.createMediaStreamSource(stream);
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 2048;
-        src.connect(analyser);
-        const buf = new Float32Array(analyser.fftSize);
-        // Sample F0 at ~12.5 Hz (every 80ms), capped at 240 samples to preserve battery/CPU
-        pitchTimerRef.current = window.setInterval(() => {
-          if (!streamRef.current) return;
-          analyser.getFloatTimeDomainData(buf);
-          const f0 = estimatePitchHz(buf, ctx.sampleRate);
-          if (f0) {
-            if (pitchSamplesRef.current.length >= 240) {
-              pitchSamplesRef.current.shift();
+          streamRef.current = stream;
+          if (typeof MediaRecorder !== 'undefined') {
+            try {
+              const chunks: Blob[] = [];
+              const mimeType = ['audio/mp4', 'audio/webm;codecs=opus'].find(
+                (type) => MediaRecorder.isTypeSupported?.(type)
+              );
+              const mr = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+              mr.ondataavailable = (ev) => {
+                if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+              };
+              mr.onstop = () => {
+                if (!mountedRef.current || captureId.current !== id) return;
+                if (chunks.length > 0 && typeof URL !== 'undefined') {
+                  const blob = new Blob(chunks, { type: mr.mimeType || chunks[0]?.type || '' });
+                  const nextUrl = URL.createObjectURL(blob);
+                  if (!mountedRef.current) { URL.revokeObjectURL(nextUrl); return; }
+                  if (recordedUrlRef.current) URL.revokeObjectURL(recordedUrlRef.current);
+                  recordedUrlRef.current = nextUrl;
+                  setRecordedAudioUrl(nextUrl);
+                  setRecordingNote('Đã lưu bản ghi Voice Mirror A/B — sẵn sàng nghe lại.');
+                }
+              };
+              mr.start();
+              mediaRecorderRef.current = mr;
+            } catch {
+              // Optional self-recording fallback
             }
-            pitchSamplesRef.current.push(f0);
           }
-        }, 80);
+          if (typeof AudioContext !== 'undefined') {
+            let ctx: AudioContext | null = null;
+            try {
+              ctx = new AudioContext();
+              audioCtxRef.current = ctx;
+              const src = ctx.createMediaStreamSource(stream);
+              const analyser = ctx.createAnalyser();
+              analyser.fftSize = 2048;
+              src.connect(analyser);
+              const buf = new Float32Array(analyser.fftSize);
+              // Sample F0 at ~12.5 Hz (every 80ms), capped at 240 samples to preserve battery/CPU
+              pitchTimerRef.current = window.setInterval(() => {
+                if (!streamRef.current || !ctx) return;
+                analyser.getFloatTimeDomainData(buf);
+                const f0 = estimatePitchHz(buf, ctx.sampleRate);
+                if (f0) {
+                  if (pitchSamplesRef.current.length >= 240) {
+                    pitchSamplesRef.current.shift();
+                  }
+                  pitchSamplesRef.current.push(f0);
+                }
+              }, 80);
+            } catch {
+              // Close AudioContext if constructed; only release stream when MediaRecorder is not actively capturing
+              ctx?.close().catch(() => undefined);
+              audioCtxRef.current = null;
+              if (!mediaRecorderRef.current) {
+                stream.getTracks().forEach((t) => t.stop());
+                streamRef.current = null;
+              }
+            }
+          }
+        }
+      } catch {
+        if (!active()) return;
+        if (!streamRef.current) setMicNote('Không truy cập được micro vật lý — hãy nhập câu đọc thử vào ô bên dưới để kiểm tra.');
       }
-    } catch {
-      if (!active()) return;
-      if (!streamRef.current) setMicNote('Không truy cập được micro vật lý — hãy nhập câu đọc thử vào ô bên dưới để kiểm tra.');
     }
+
+    if (!active()) return;
 
     const session = startSpeechCapture({
       onInterim: (txt) => { if (active()) setSpokenText(txt); },
+      onPitch: (f0) => {
+        if (!active()) return;
+        if (pitchSamplesRef.current.length >= 240) pitchSamplesRef.current.shift();
+        pitchSamplesRef.current.push(f0);
+      },
+      onAudioRecorded: (nextUrl) => {
+        if (!mountedRef.current || captureId.current !== id) {
+          if (typeof URL !== 'undefined') URL.revokeObjectURL(nextUrl);
+          return;
+        }
+        if (recordedUrlRef.current && typeof URL !== 'undefined') URL.revokeObjectURL(recordedUrlRef.current);
+        recordedUrlRef.current = nextUrl;
+        setRecordedAudioUrl(nextUrl);
+        setRecordingNote('Đã lưu bản ghi Voice Mirror A/B — sẵn sàng nghe lại.');
+      },
       onFinal: (txt) => {
         if (!active()) return;
         setSpokenText(txt);
@@ -324,6 +358,10 @@ export const ShadowingStudio: React.FC<ShadowingStudioProps> = ({
       },
     });
     recSessionRef.current = session;
+    if (!session && !streamRef.current) {
+      captureActive.current = false;
+      setIsRecording(false);
+    }
   };
 
   playActionRef.current = handlePlay;

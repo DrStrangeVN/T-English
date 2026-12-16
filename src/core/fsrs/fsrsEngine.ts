@@ -262,14 +262,27 @@ export function formatIntervalLabel(days: number, minutesFallback?: number): str
   return `${(days / 365).toFixed(1).replace(/\.0$/, '')}yr`;
 }
 
+export function applyDeterministicFuzz(intervalDays: number, cardId: string, reps: number): number {
+  if (intervalDays < 3) return intervalDays;
+  const maxDelta = Math.max(1, Math.min(7, Math.round(intervalDays * 0.05)));
+  let hash = reps * 31 + intervalDays * 17;
+  for (let i = 0; i < cardId.length; i += 1) {
+    hash = (hash * 33 + cardId.charCodeAt(i)) >>> 0;
+  }
+  const offset = (hash % (maxDelta * 2 + 1)) - maxDelta;
+  return Math.max(1, intervalDays + offset);
+}
+
 /**
  * Schedules a single FSRS v5 review transition for a card.
+ * Interval fuzz is opt-in & deterministic so previews match commits cleanly.
  */
 export function scheduleCard(
   card: FsrsCard,
   rating: FsrsRating,
   now = Date.now(),
-  desiredRetention = 0.9
+  desiredRetention = 0.9,
+  options?: { enableFuzz?: boolean }
 ): FsrsCard {
   const elapsedDays =
     card.lastReview !== null ? Math.max(0, (now - card.lastReview) / MS_PER_DAY) : 0;
@@ -317,17 +330,27 @@ export function scheduleCard(
       scheduledDays = 0;
       due = now + 10 * 60_000;
     } else {
-      const isSameDayShortTerm =
-        elapsedDays < 1 && (card.state === 'learning' || card.state === 'relearning');
-      nextS = isSameDayShortTerm
+      const isSameDay = elapsedDays < 1;
+      const isShortTerm = isSameDay && (card.state === 'learning' || card.state === 'relearning' || card.state === 'review');
+      nextS = isShortTerm
         ? nextShortTermStability(card.stability, rating)
         : nextRecallStability(card.difficulty, card.stability, r, rating);
       nextState = 'review';
+      const rawGoodDays = nextInterval(
+        isShortTerm ? nextShortTermStability(card.stability, 3) : nextRecallStability(card.difficulty, card.stability, r, 3),
+        desiredRetention
+      );
       scheduledDays = nextInterval(nextS, desiredRetention);
       if (rating === 2) {
-        scheduledDays = Math.max(1, Math.min(scheduledDays, Math.round(card.scheduledDays * 1.2) || 1));
+        const hardCap = Math.max(1, Math.min(rawGoodDays, Math.round(card.scheduledDays * 1.2) || 1));
+        scheduledDays = Math.max(1, Math.min(scheduledDays, hardCap));
+      } else if (rating === 3 && !isSameDay && card.scheduledDays >= 1) {
+        scheduledDays = Math.max(scheduledDays, Math.min(rawGoodDays, scheduledDays));
       } else if (rating === 4) {
-        scheduledDays = Math.max(scheduledDays + 1, Math.round(scheduledDays * 1.25));
+        scheduledDays = Math.max(rawGoodDays + 1, scheduledDays + 1, Math.round(scheduledDays * 1.25));
+      }
+      if (options?.enableFuzz) {
+        scheduledDays = applyDeterministicFuzz(scheduledDays, card.id, card.reps);
       }
       due = now + scheduledDays * MS_PER_DAY;
     }
@@ -392,12 +415,17 @@ export function forecastWorkload(cards: FsrsCard[], days = 30, now = Date.now())
     let rCount = 0;
 
     for (const c of cards) {
-      if (!isCardQueueEligible(c, now)) continue;
+      const evalTs = d === 0 ? now : dayEnd - 1;
+      if (!isCardQueueEligible(c, evalTs)) continue;
+      const wasBuriedToday = typeof c.buriedUntil === 'number' && c.buriedUntil > now;
       if (c.state === 'new') {
-        if (d === 0) dueCount += 1;
+        if (d === 0 || (wasBuriedToday && c.buriedUntil! >= dayStart && c.buriedUntil! < dayEnd)) {
+          dueCount += 1;
+        }
         continue;
       }
-      if ((d === 0 || c.due >= dayStart) && c.due < dayEnd) {
+      const effectiveDue = wasBuriedToday ? Math.max(c.due, c.buriedUntil!) : c.due;
+      if ((d === 0 || effectiveDue >= dayStart) && effectiveDue < dayEnd) {
         dueCount += 1;
       }
       const elapsed = Math.max(0, (Math.max(now, dayStart) - (c.lastReview ?? now)) / MS_PER_DAY);
@@ -421,7 +449,20 @@ export function forecastWorkload(cards: FsrsCard[], days = 30, now = Date.now())
  */
 export function exportCardsToAnkiCsv(cards: FsrsCard[]): string {
   const escape = (val: string) => `"${val.replace(/"/g, '""')}"`;
-  const header = ['Word', 'IPA', 'POS', 'Meaning_VI', 'Meaning_EN', 'Cloze', 'Collocations', 'Mnemonic', 'Deck', 'CEFR'];
+  const header = [
+    'Word',
+    'IPA',
+    'POS',
+    'Meaning_VI',
+    'Meaning_EN',
+    'Cloze',
+    'Collocations',
+    'Mnemonic',
+    'Deck',
+    'CEFR',
+    'Translation_VI',
+    'Nuance',
+  ];
   const rows = cards.map((c) =>
     [
       escape(c.word),
@@ -434,6 +475,8 @@ export function exportCardsToAnkiCsv(cards: FsrsCard[]): string {
       escape(c.mnemonic),
       escape(c.deck),
       escape(c.cefr),
+      escape(c.translationVi ?? ''),
+      escape(c.nuance ?? ''),
     ].join(',')
   );
   return [header.join(','), ...rows].join('\n');

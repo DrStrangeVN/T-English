@@ -424,7 +424,7 @@ describe('T-English v4.0 MCP Server (Core + Live Stdio JSON-RPC E2E)', () => {
       const dash0 = executeTool('get_learning_dashboard', {}, { dataDir: dir });
       expect(dash0.fsrs.total).toBe(0);
 
-      expect(MCP_TOOLS).toHaveLength(16);
+      expect(MCP_TOOLS).toHaveLength(23);
       expect(MCP_RESOURCES).toHaveLength(6);
       expect(MCP_PROMPTS).toHaveLength(4);
 
@@ -588,7 +588,7 @@ describe('T-English v4.0 MCP Server (Core + Live Stdio JSON-RPC E2E)', () => {
       const lines = run.stdout.trim().split('\n').map((l) => JSON.parse(l));
       expect(lines).toHaveLength(4); // notification produces no response
       expect(lines[0].result.serverInfo.name).toBe('t-english-mcp');
-      expect(lines[1].result.tools).toHaveLength(16);
+      expect(lines[1].result.tools).toHaveLength(23);
       const toolPayload = JSON.parse(lines[2].result.content[0].text);
       expect(toolPayload.added).toBe(true);
       expect(lines[3].error.code).toBe(-32700);

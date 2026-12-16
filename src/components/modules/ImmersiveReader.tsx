@@ -28,6 +28,7 @@ interface ImmersiveReaderProps {
   aiConfig?: AIConfig;
   customArticles?: ReaderArticle[];
   onAddCustomArticle?: (article: ReaderArticle) => void;
+  onDeleteCustomArticle?: (articleId: string) => void;
   onSetWordFamiliarity: (word: string, level: 1 | 2 | 3 | 4 | 5) => void;
   onBatchSetWordFamiliarity?: (updates: Record<string, 1 | 2 | 3 | 4 | 5>) => void;
   onMineSentence: (payload: {
@@ -50,6 +51,7 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
   aiConfig,
   customArticles = [],
   onAddCustomArticle,
+  onDeleteCustomArticle,
   onSetWordFamiliarity,
   onBatchSetWordFamiliarity,
   onMineSentence,
@@ -137,6 +139,22 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
   );
 
   const masteredSet = useMemo(() => buildMasteredCardWordSet(cards), [cards]);
+  const builtInArticleIdSet = useMemo(() => new Set(READER_ARTICLES.map((a) => a.id)), []);
+  const isCustomActiveArticle = Boolean(article && !builtInArticleIdSet.has(article.id));
+
+  const handleDeleteActiveCustomArticle = () => {
+    if (!article || !isCustomActiveArticle) return;
+    stopKaraoke();
+    const deletedId = article.id;
+    const deletedTitle = article.title;
+    setLocalAddedArticles((prev) => prev.filter((a) => a.id !== deletedId));
+    onDeleteCustomArticle?.(deletedId);
+    const fallback = articles.find((a) => a.id !== deletedId) ?? READER_ARTICLES[0];
+    setActiveId(fallback.id);
+    setActiveSentenceIdx(0);
+    setInspectedWord(null);
+    onShowToast(`Đã xóa bài đọc tùy chỉnh "${deletedTitle}"`);
+  };
   const fullArticleText = useMemo(
     () => article.sentences.map((s) => s.en).join(' '),
     [article.sentences]
@@ -434,6 +452,17 @@ export const ImmersiveReader: React.FC<ImmersiveReaderProps> = ({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+          {isCustomActiveArticle && (
+            <button
+              type="button"
+              className="gb sm"
+              style={{ color: 'var(--rose)', borderColor: 'var(--rose)' }}
+              aria-label={`Xóa bài đọc tùy chỉnh ${article.title}`}
+              onClick={handleDeleteActiveCustomArticle}
+            >
+              Xóa bài này
+            </button>
+          )}
           <button type="button" className={`gb sm ${blurVi ? 'hl' : ''}`} onClick={() => setBlurVi((v) => !v)}>
             {blurVi ? 'Hiện Việt' : 'Mờ Việt'}
           </button>

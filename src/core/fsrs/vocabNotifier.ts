@@ -101,7 +101,8 @@ export function pickNextNotificationCard(
  */
 export function buildVocabQuizChoices(
   target: FsrsCard,
-  allCards: FsrsCard[]
+  allCards: FsrsCard[],
+  salt = target.reps
 ): VocabQuizChoice[] {
   const distractors: FsrsCard[] = [];
   const usedMeanings = new Set<string>([target.meaningVi.trim().toLowerCase()]);
@@ -115,8 +116,10 @@ export function buildVocabQuizChoices(
       return scoreB - scoreA;
     });
 
-  // Deterministic pseudo-shuffle seeded by target word length + char codes so UI doesn't jitter on re-render
-  const seed = target.word.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+  // Deterministic pseudo-shuffle seeded by target word + salt so UI never jitters on re-render while rotating across reviews
+  const safeSalt = Number.isFinite(salt) ? Math.abs(Math.trunc(salt)) : 0;
+  const wordHash = target.word.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+  const seed = wordHash + safeSalt * 17;
   const rotated = rankedPool.length > 0
     ? [...rankedPool.slice(seed % rankedPool.length), ...rankedPool.slice(0, seed % rankedPool.length)]
     : [];
@@ -151,7 +154,7 @@ export function buildVocabQuizChoices(
   ];
 
   // Deterministic placement of the correct option among indices 0..3
-  const targetSlot = seed % 4;
+  const targetSlot = (wordHash + safeSalt) % 4;
   const swapped = [...rawChoices];
   const temp = swapped[targetSlot];
   swapped[targetSlot] = swapped[0];

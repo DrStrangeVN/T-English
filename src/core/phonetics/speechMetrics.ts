@@ -41,6 +41,8 @@ export interface SpokenProsodyReport {
   fillerCount: number;
   fillerRatePerMin: number;
   pauseRatioPct: number;
+  pitchSpreadHz: number | null;
+  intonationLabelVi: string;
   droppedEndings: EndingDropIssue[];
   naturalnessHits: string[];
   naturalnessScore: number;
@@ -142,6 +144,8 @@ export function analyzeSpokenProsody(input: SpokenProsodyInput): SpokenProsodyRe
       fillerCount: 0,
       fillerRatePerMin: 0,
       pauseRatioPct: 100,
+      pitchSpreadHz: null,
+      intonationLabelVi: 'Chưa có mẫu F0',
       droppedEndings: [],
       naturalnessHits: [],
       naturalnessScore: 0,
@@ -249,11 +253,23 @@ export function analyzeSpokenProsody(input: SpokenProsodyInput): SpokenProsodyRe
   const lengthBonus = Math.min(1.0, (wordCount / 75) * 1.0);
   const fluency = roundHalfBand(5.2 + paceBonus + lengthBonus - pausePenalty - fillerPenalty);
 
-  const pitchSpread =
-    input.pitchSamples && input.pitchSamples.length >= 4
-      ? Math.max(...input.pitchSamples) - Math.min(...input.pitchSamples)
-      : 35;
-  const intonationBonus = pitchSpread >= 25 ? 0.8 : 0.2;
+  const validPitch = (input.pitchSamples ?? []).filter(
+    (hz) => typeof hz === 'number' && Number.isFinite(hz) && hz >= 75 && hz <= 420
+  );
+  const pitchSpreadHz =
+    validPitch.length >= 4
+      ? Math.round(Math.max(...validPitch) - Math.min(...validPitch))
+      : null;
+  const intonationLabelVi =
+    pitchSpreadHz === null
+      ? 'Chưa đo được F0 (cần thu âm micro)'
+      : pitchSpreadHz >= 35
+        ? `Ngữ điệu giàu biểu cảm (Δ${pitchSpreadHz} Hz)`
+        : pitchSpreadHz >= 20
+          ? `Ngữ điệu tự nhiên (Δ${pitchSpreadHz} Hz)`
+          : `Hơi đều giọng (Δ${pitchSpreadHz} Hz · nên nhấn lên xuống cao độ)`;
+  const intonationBonus =
+    pitchSpreadHz === null ? 0 : pitchSpreadHz >= 25 ? 0.8 : pitchSpreadHz >= 15 ? 0.3 : -0.2;
   const pronunciation = roundHalfBand(6.2 + intonationBonus - droppedEndings.length * 0.55 - (paceBand === 'fast' ? 0.3 : 0));
 
   const lexical = roundHalfBand(
@@ -302,6 +318,8 @@ export function analyzeSpokenProsody(input: SpokenProsodyInput): SpokenProsodyRe
     fillerCount,
     fillerRatePerMin,
     pauseRatioPct,
+    pitchSpreadHz,
+    intonationLabelVi,
     droppedEndings,
     naturalnessHits,
     naturalnessScore,

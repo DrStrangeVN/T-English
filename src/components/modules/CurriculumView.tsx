@@ -15,6 +15,7 @@ interface CurriculumViewProps {
   cefrLevel: string;
   memoryLedger?: MemoryLedgerItem[];
   onResolveLedgerItem?: (id: string) => void;
+  onDeleteLedgerItem?: (id: string) => void;
   onCompleteUnit: (unitId: string) => void;
   onSavePlacementLevel: (cefr: string) => void;
   onSavePhraseToFsrs?: (input: {
@@ -63,6 +64,7 @@ export const CurriculumView: React.FC<CurriculumViewProps> = ({
   cefrLevel,
   memoryLedger = [],
   onResolveLedgerItem,
+  onDeleteLedgerItem,
   onCompleteUnit,
   onSavePlacementLevel,
   onSavePhraseToFsrs,
@@ -495,7 +497,36 @@ export const CurriculumView: React.FC<CurriculumViewProps> = ({
                         </span>
                         <span className="tag">Mục tiêu: {item.targetVocab}</span>
                       </div>
-                      <span style={{ fontSize: 11, color: 'var(--muted)' }}>{item.userGoal}</span>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 11, color: 'var(--muted)' }}>{item.userGoal}</span>
+                        {onResolveLedgerItem && (
+                          <button
+                            type="button"
+                            className="gb sm"
+                            aria-label={`Hoàn tất mục ${item.mistakePattern}`}
+                            onClick={() => {
+                              onResolveLedgerItem(item.id);
+                              onShowToast(`Đã đánh dấu khắc phục "${item.mistakePattern}"`);
+                            }}
+                          >
+                            Đánh dấu xong
+                          </button>
+                        )}
+                        {onDeleteLedgerItem && (
+                          <button
+                            type="button"
+                            className="gb sm"
+                            style={{ color: 'var(--rose)' }}
+                            aria-label={`Xóa mục lỗi ${item.mistakePattern}`}
+                            onClick={() => {
+                              onDeleteLedgerItem(item.id);
+                              onShowToast(`Đã xóa mục "${item.mistakePattern}" khỏi Memory Ledger`);
+                            }}
+                          >
+                            Xóa
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     <div style={{ fontSize: 12.5 }}>

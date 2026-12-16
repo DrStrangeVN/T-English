@@ -3,8 +3,8 @@ import { homedir, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 /**
- * T-English MCP Core Engine v5.0 (Zero-dependency Node ESM)
- * Provides 16 learning tools, 6 live resources, and 4 coaching prompts over MCP JSON-RPC 2.0,
+ * T-English MCP Core Engine v6.0 (Zero-dependency Node ESM)
+ * Provides 23 learning tools (with MCP annotations), 6 live resources, and 4 coaching prompts over MCP JSON-RPC 2.0,
  * synced two-way with T-English.app via ~/Library/Application Support/T-English/{mcp-state.json, mcp-inbox/}.
  */
 
@@ -12,7 +12,7 @@ export const SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11
 export const MCP_PROTOCOL_VERSION = '2024-11-05';
 export const MCP_SERVER_INFO = {
   name: 't-english-mcp',
-  version: '5.0.0',
+  version: '6.0.0',
 };
 
 let uniqueIdCounter = 0;
@@ -34,6 +34,39 @@ function todayIsoDate(now = Date.now()) {
   const mm = String(d.getMonth() + 1).padStart(2, '0');
   const dd = String(d.getDate()).padStart(2, '0');
   return `${yyyy}-${mm}-${dd}`;
+}
+
+function computeRealStreakDays(dailyActivityLog, now = Date.now()) {
+  if (!dailyActivityLog || typeof dailyActivityLog !== 'object') return 0;
+  const base = new Date(now);
+  base.setHours(12, 0, 0, 0);
+  const keyAtOffset = (daysBack) => {
+    const d = new Date(base);
+    d.setDate(d.getDate() - daysBack);
+    return todayIsoDate(d.getTime());
+  };
+  let offset = (dailyActivityLog[keyAtOffset(0)] || 0) > 0 ? 0 : 1;
+  let streak = 0;
+  while (offset < 3650 && (dailyActivityLog[keyAtOffset(offset)] || 0) > 0) {
+    streak += 1;
+    offset += 1;
+  }
+  return streak;
+}
+
+function csvEscapeCell(val) {
+  return `"${String(val ?? '').replace(/"/g, '""')}"`;
+}
+
+function ensureClozeSentenceMcp(word, rawCloze) {
+  const cleanWord = String(word || '').trim();
+  const trimmed = String(rawCloze || '').trim();
+  if (!trimmed) {
+    return `Using {{${cleanWord}}} naturally elevates technical and everyday fluency.`;
+  }
+  if (trimmed.includes('{{') && trimmed.includes('}}')) return trimmed;
+  const re = new RegExp(`\\b${cleanWord.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+  return re.test(trimmed) ? trimmed.replace(re, `{{${cleanWord}}}`) : `${trimmed} ({{${cleanWord}}})`;
 }
 
 const FSRS_WEIGHTS = [
@@ -123,23 +156,76 @@ export function isCardQueueEligible(card, now = Date.now()) {
 }
 
 const COLLOCATION_KB = [
-  { pattern: 'mitigate * risk', preferred: 'mitigate potential risk', freq: 96, avoid: 'reduce down risk', vi: 'Dùng "mitigate risk / mitigate the impact" chuẩn IELTS & kỹ thuật.' },
-  { pattern: 'depend on vs depend of', preferred: 'depend on', freq: 99, avoid: 'depend of', vi: 'Luôn dùng "depend on / rely on".' },
-  { pattern: 'discuss vs discuss about', preferred: 'discuss [topic]', freq: 99, avoid: 'discuss about', vi: 'Ngoại động từ "discuss" đứng trực tiếp trước tân ngữ.' },
-  { pattern: 'strike a * balance', preferred: 'strike a delicate balance', freq: 94, avoid: 'make a balance', vi: 'Thành ngữ Band 8.0 khi phân tích đánh đổi (tradeoffs).' },
-  { pattern: 'conduct * research', preferred: 'conduct empirical research', freq: 95, avoid: 'make a research', vi: 'Dùng "conduct / carry out research".' },
-  { pattern: 'iron out * issues', preferred: 'iron out minor issues', freq: 93, avoid: 'fix out issues', vi: 'Phrasal verb bản xứ dùng cho tinh chỉnh chi tiết trước khi phát hành.' },
-  { pattern: 'bridge the * gap', preferred: 'bridge the communication gap', freq: 96, avoid: 'connect the gap', vi: 'Collocation chuẩn cho việc thu hẹp khoảng cách.' },
-  { pattern: 'boil down to', preferred: 'boil down to consistency', freq: 95, avoid: 'come down into', vi: 'Quy về nguyên nhân cốt lõi — cực tự nhiên trong Speaking Part 3.' },
+  { pattern: 'mitigate * risk', preferred: 'mitigate the risk / mitigate potential risks', freq: 89, avoid: 'reduce down risk', vi: 'Đi sau "mitigate" và trước "risk" phổ biến nhất là "the" hoặc tính từ "potential / systemic / operational".' },
+  { pattern: 'depend on vs depend of', preferred: 'depend on / depend upon', freq: 99, avoid: 'depend of', vi: 'Trong tiếng Anh chuẩn, "depend" LUÔN đi với giới từ "on" hoặc "upon", tuyệt đối không dùng "depend of".' },
+  { pattern: 'discuss vs discuss about', preferred: 'discuss [something] / hold a discussion about', freq: 97, avoid: 'discuss about', vi: 'Động từ "discuss" là ngoại động từ, không thêm "about" theo sau.' },
+  { pattern: 'strike a * balance', preferred: 'strike a delicate / pragmatic / careful balance', freq: 92, avoid: 'make a balance', vi: 'Cụm C1 cực ăn điểm trong IELTS Writing & System Design: "strike a delicate/pragmatic balance between A and B".' },
+  { pattern: 'at scale vs in scale', preferred: 'at scale / on a large scale', freq: 95, avoid: 'in scale', vi: 'Khi nói "vận hành ở quy mô lớn", người bản xứ luôn dùng "operate at scale" hoặc "on a global scale".' },
+  { pattern: 'play a * role', preferred: 'play a pivotal / paramount / instrumental role', freq: 94, avoid: 'play an important role', vi: 'Nâng cấp từ B1 lên C1: "play a pivotal / instrumental / decisive role in...".' },
+  { pattern: 'on the other hand vs in the other hand', preferred: 'on the other hand', freq: 99, avoid: 'in the other hand', vi: 'Thành ngữ chuyển ý đối lập luôn dùng giới từ "on".' },
+  { pattern: 'comprise vs compose', preferred: 'comprise [parts] / be composed of [parts]', freq: 91, avoid: 'be comprised of', vi: 'Tổng thể "comprises" các phần (không dùng "of"), hoặc dùng bị động "is composed of".' },
+  { pattern: 'at * expense', preferred: 'at the expense of [something]', freq: 96, avoid: 'in the expense of', vi: 'Diễn tả sự đánh đổi "đạt được A nhưng hy sinh B".' },
+  { pattern: 'take * into account', preferred: 'take [something] into account / take into consideration', freq: 95, avoid: 'take in account', vi: 'Cụm C1 hữu ích khi phân tích đánh đổi: "cân nhắc đến yếu tố X".' },
+  { pattern: 'pose a * threat', preferred: 'pose a serious / existential / direct threat to', freq: 93, avoid: 'make a threat to', vi: 'Trong IELTS Writing & báo chí, "threat" đi chuẩn nhất với động từ "pose".' },
+  { pattern: 'shed * light on', preferred: 'shed new / fresh light on [a topic]', freq: 94, avoid: 'give light on', vi: 'Làm sáng tỏ một vấn đề phức tạp (thay cho "explain clearly").' },
+  { pattern: 'in terms of vs in term of', preferred: 'in terms of [criteria]', freq: 99, avoid: 'in term of', vi: 'Luôn dùng số nhiều "terms": "In terms of latency and battery life...".' },
+  { pattern: 'look forward to *', preferred: 'look forward to + V-ing / Noun', freq: 98, avoid: 'look forward to + V-inf', vi: '"To" ở đây là giới từ nên theo sau bằng V-ing: "I look forward to hearing from you."' },
+  { pattern: 'bridge the * gap', preferred: 'bridge the gap / narrow the widening gap', freq: 96, avoid: 'connect the gap', vi: 'Thu hẹp khoảng cách giữa lý thuyết và thực hành hoặc giữa hai nhóm đối tượng.' },
+  { pattern: 'raise * awareness', preferred: 'raise public awareness of / heighten awareness about', freq: 94, avoid: 'increase awareness', vi: 'Collocation ăn điểm Band 8.0: "raise awareness of + [issue]".' },
+  { pattern: 'effect on vs affect on', preferred: 'have a profound effect on / affect [something] directly', freq: 99, avoid: 'affect on', vi: '"Affect" là động từ đi thẳng với tân ngữ (không "on"); "Effect" là danh từ đi với "on".' },
+  { pattern: 'outweigh * drawbacks', preferred: 'far outweigh the drawbacks / outweigh the potential risks', freq: 95, avoid: 'more heavy than drawbacks', vi: 'Cụm đinh cho IELTS Advantage/Disadvantage: lợi ích vượt xa nhược điểm.' },
+  { pattern: 'conducive to *', preferred: 'conducive to deep focus / conducive to learning', freq: 97, avoid: 'conducive for', vi: 'Tính từ "conducive" luôn đi với giới từ "to" + Danh từ / V-ing.' },
+  { pattern: 'address * root cause', preferred: 'address the root cause / tackle the underlying cause', freq: 93, avoid: 'solve root cause', vi: 'Giải quyết tận gốc vấn đề thay vì chỉ xử lý triệu chứng bề mặt.' },
 ];
 
 const ROOTS_KB = [
-  { root: 'duct / duc', origin: 'Latin (to lead)', words: ['conduct', 'deduce', 'induce', 'productive', 'conducive'] },
-  { root: 'mit / miss', origin: 'Latin (to send)', words: ['mitigate', 'intermittent', 'transmit', 'dismiss', 'omission'] },
-  { root: 'struct', origin: 'Latin (to build)', words: ['infrastructure', 'constructive', 'obstruct', 'reconstruct'] },
-  { root: 'vers / vert', origin: 'Latin (to turn)', words: ['versatile', 'conversely', 'divert', 'controversy', 'revert'] },
-  { root: 'spec / spic', origin: 'Latin (to look)', words: ['perspective', 'conspicuous', 'scrutinize', 'retrospective'] },
-  { root: 'chron', origin: 'Greek (time)', words: ['asynchronous', 'chronological', 'synchronize', 'chronic'] },
+  { root: 'spect / spec', origin: 'Latin (to look, see, observe)', words: ['perspective', 'retrospect', 'circumspect', 'introspection', 'conspicuous', 'speculate'] },
+  { root: 'struct', origin: 'Latin (to build or assemble)', words: ['infrastructure', 'obstruct', 'constructive', 'restructure', 'instruct', 'deconstruct'] },
+  { root: 'mit / miss', origin: 'Latin (to send or let go)', words: ['mitigate', 'intermittent', 'transmit', 'omit', 'remit', 'emissary', 'premise'] },
+  { root: 'tract', origin: 'Latin (to pull, drag, draw)', words: ['intractable', 'protracted', 'extract', 'retract', 'detract', 'abstract'] },
+  { root: 'duct / duc', origin: 'Latin (to lead or guide)', words: ['conducive', 'deduce', 'induce', 'abduct', 'productive', 'viaduct'] },
+  { root: 'scrib / script', origin: 'Latin (to write or record)', words: ['transcribe', 'prescribe', 'proscribe', 'circumscribe', 'ascribe', 'manuscript'] },
+  { root: 'port', origin: 'Latin (to carry or bear)', words: ['comport', 'purport', 'deportment', 'portfolio', 'transportable', 'opportune'] },
+  { root: 'dict / dic', origin: 'Latin (to say, speak, declare)', words: ['contradict', 'verdict', 'indict', 'edict', 'predictable', 'diction'] },
+  { root: 'ject', origin: 'Latin (to throw or cast)', words: ['conjecture', 'trajectory', 'interject', 'dejected', 'abject', 'objective'] },
+  { root: 'vers / vert', origin: 'Latin (to turn or change direction)', words: ['versatile', 'converge', 'diverge', 'inadvertent', 'subvert', 'aversion'] },
+  { root: 'ced / ceed / cess', origin: 'Latin (to go, move, yield)', words: ['unprecedented', 'concede', 'recede', 'incessant', 'exceed', 'predecessor'] },
+  { root: 'pel / puls', origin: 'Latin (to drive, push, force)', words: ['compelling', 'propel', 'dispel', 'impulsive', 'repel', 'expulsion'] },
+];
+
+const MCP_DICTIONARY_KB = [
+  { word: 'resilient', ipa: '/rɪˈzɪl.i.ənt/', pos: 'adj', cefr: 'C1', meaningVi: 'kiên cường, phục hồi nhanh sau sự cố', collocation: 'resilient architecture' },
+  { word: 'mitigate', ipa: '/ˈmɪt.ɪ.ɡeɪt/', pos: 'verb', cefr: 'C1', meaningVi: 'giảm thiểu, làm dịu rủi ro/tác hại', collocation: 'mitigate systemic risk' },
+  { word: 'bottleneck', ipa: '/ˈbɑː.təl.nek/', pos: 'noun', cefr: 'B2', meaningVi: 'điểm nghẽn cổ chai làm chậm quy trình', collocation: 'performance bottleneck' },
+  { word: 'pragmatic', ipa: '/præɡˈmæt.ɪk/', pos: 'adj', cefr: 'C1', meaningVi: 'thực tế, thực dụng theo hướng hiệu quả', collocation: 'strike a pragmatic balance' },
+  { word: 'latency', ipa: '/ˈleɪ.tən.si/', pos: 'noun', cefr: 'C1', meaningVi: 'độ trễ phản hồi của hệ thống', collocation: 'tail latency' },
+  { word: 'ubiquitous', ipa: '/juːˈbɪk.wɪ.təs/', pos: 'adj', cefr: 'C2', meaningVi: 'có mặt khắp nơi, phổ biến rộng khắp', collocation: 'ubiquitous computing' },
+  { word: 'conducive', ipa: '/kənˈduː.sɪv/', pos: 'adj', cefr: 'C1', meaningVi: 'tạo điều kiện thuận lợi cho (đi với to)', collocation: 'conducive to deep focus' },
+  { word: 'unprecedented', ipa: '/ʌnˈpres.ɪ.den.tɪd/', pos: 'adj', cefr: 'C1', meaningVi: 'chưa từng có tiền lệ', collocation: 'unprecedented scale' },
+  { word: 'compelling', ipa: '/kəmˈpel.ɪŋ/', pos: 'adj', cefr: 'C1', meaningVi: 'đầy sức thuyết phục, lôi cuốn', collocation: 'compelling argument' },
+  { word: 'intermittent', ipa: '/ˌɪn.tərˈmɪt.ənt/', pos: 'adj', cefr: 'C1', meaningVi: 'chập chờn, gián đoạn từng đợt', collocation: 'intermittent timeout' },
+  { word: 'paramount', ipa: '/ˈpær.ə.maʊnt/', pos: 'adj', cefr: 'C2', meaningVi: 'tối quan trọng, đặt lên hàng đầu', collocation: 'of paramount importance' },
+  { word: 'pivotal', ipa: '/ˈpɪv.ə.təl/', pos: 'adj', cefr: 'C1', meaningVi: 'then chốt, mang tính bước ngoặt', collocation: 'play a pivotal role' },
+  { word: 'substantiate', ipa: '/səbˈstæn.ʃi.eɪt/', pos: 'verb', cefr: 'C2', meaningVi: 'chứng minh bằng bằng chứng cụ thể', collocation: 'substantiate a claim' },
+  { word: 'corroborate', ipa: '/kəˈrɑː.bə.reɪt/', pos: 'verb', cefr: 'C2', meaningVi: 'củng cố, xác nhận thêm cho giả thuyết', collocation: 'corroborate findings' },
+  { word: 'discrepancy', ipa: '/dɪˈskrep.ən.si/', pos: 'noun', cefr: 'C1', meaningVi: 'sự sai lệch, bất nhất giữa hai số liệu', collocation: 'resolve a discrepancy' },
+  { word: 'idempotent', ipa: '/ˌaɪ.demˈpoʊ.tənt/', pos: 'adj', cefr: 'C2', meaningVi: 'lũy đẳng (chạy lặp lại vẫn cho cùng kết quả)', collocation: 'idempotent API retry' },
+  { word: 'throughput', ipa: '/ˈθruː.pʊt/', pos: 'noun', cefr: 'C1', meaningVi: 'thông lượng xử lý trên đơn vị thời gian', collocation: 'peak throughput' },
+  { word: 'consensus', ipa: '/kənˈsen.səs/', pos: 'noun', cefr: 'C1', meaningVi: 'sự đồng thuận chung', collocation: 'reach a consensus' },
+  { word: 'tradeoff', ipa: '/ˈtreɪd.ɔːf/', pos: 'noun', cefr: 'B2', meaningVi: 'sự đánh đổi giữa hai yếu tố cạnh tranh', collocation: 'architectural tradeoff' },
+  { word: 'retention', ipa: '/rɪˈten.ʃən/', pos: 'noun', cefr: 'B2', meaningVi: 'khả năng ghi nhớ lâu dài / giữ chân', collocation: 'long-term retention' },
+  { word: 'articulate', ipa: '/ɑːrˈtɪk.jə.leɪt/', pos: 'verb', cefr: 'C1', meaningVi: 'diễn đạt mạch lạc, rõ ràng ý tưởng', collocation: 'articulate a vision' },
+  { word: 'cohesive', ipa: '/koʊˈhiː.sɪv/', pos: 'adj', cefr: 'C1', meaningVi: 'gắn kết chặt chẽ, mạch lạc', collocation: 'cohesive strategy' },
+  { word: 'nuance', ipa: '/ˈnuː.ɑːns/', pos: 'noun', cefr: 'C1', meaningVi: 'sắc thái tinh tế trong nghĩa hoặc giọng điệu', collocation: 'subtle nuance' },
+  { word: 'versatile', ipa: '/ˈvɜːr.sə.təl/', pos: 'adj', cefr: 'C1', meaningVi: 'đa năng, linh hoạt trong nhiều tình huống', collocation: 'versatile framework' },
+  { word: 'scrutinize', ipa: '/ˈskruː.tə.naɪz/', pos: 'verb', cefr: 'C1', meaningVi: 'xem xét kỹ lưỡng từng chi tiết', collocation: 'scrutinize the metrics' },
+  { word: 'intractable', ipa: '/ɪnˈtræk.tə.bəl/', pos: 'adj', cefr: 'C2', meaningVi: 'nan giải, cực kỳ khó giải quyết', collocation: 'intractable problem' },
+  { word: 'exacerbate', ipa: '/ɪɡˈzæs.ər.beɪt/', pos: 'verb', cefr: 'C2', meaningVi: 'làm trầm trọng thêm tình hình xấu', collocation: 'exacerbate inequality' },
+  { word: 'alleviate', ipa: '/əˈliː.vi.eɪt/', pos: 'verb', cefr: 'C1', meaningVi: 'làm giảm bớt áp lực, đau đớn hay gánh nặng', collocation: 'alleviate congestion' },
+  { word: 'trajectory', ipa: '/trəˈdʒek.tər.i/', pos: 'noun', cefr: 'C1', meaningVi: 'quỹ đạo, đà phát triển theo thời gian', collocation: 'upward trajectory' },
+  { word: 'concede', ipa: '/kənˈsiːd/', pos: 'verb', cefr: 'C1', meaningVi: 'thừa nhận một phần lập luận đối phương', collocation: 'concede a valid point' },
+  { word: 'dispel', ipa: '/dɪˈspel/', pos: 'verb', cefr: 'C1', meaningVi: 'xua tan hiểu lầm, nghi ngờ hoặc nỗi sợ', collocation: 'dispel misconceptions' },
+  { word: 'subtle', ipa: '/ˈsʌt.əl/', pos: 'adj', cefr: 'C1', meaningVi: 'tinh tế, kín đáo khó nhận ra ngay', collocation: 'subtle distinction' },
 ];
 
 export function resolveDataDir(overrideDir, deps = {}) {
@@ -516,16 +602,15 @@ function buildMcpFlashcardObject(raw, now, defaultDeck = 'MCP Mined Deck') {
   const word = String(raw.word || '').trim();
   const meaningVi = String(raw.meaningVi || '').trim();
   const ipa = String(raw.ipa || '').trim() || estimateRoughIpa(word);
-  const rawCloze = String(raw.clozeSentence || '').trim();
-  const clozeSentence = rawCloze
-    ? rawCloze.includes('{{')
-      ? rawCloze
-      : rawCloze.replace(new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i'), `{{${word}}}`)
-    : `Using {{${word}}} naturally elevates technical and everyday fluency.`;
+  const clozeSentence = ensureClozeSentenceMcp(word, raw.clozeSentence);
   const deck = String(raw.deck || defaultDeck).trim() || defaultDeck;
   const cefr = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'].includes(String(raw.cefr || '').toUpperCase())
     ? String(raw.cefr).toUpperCase()
     : 'B2';
+  const collocations =
+    Array.isArray(raw.collocations) && raw.collocations.length > 0
+      ? raw.collocations.map((s) => String(s).trim()).filter(Boolean)
+      : [`${word} in context`];
   return {
     id: `mcp-card-${now}-${nextUniqueSuffix()}`,
     word,
@@ -537,8 +622,8 @@ function buildMcpFlashcardObject(raw, now, defaultDeck = 'MCP Mined Deck') {
     clozeAnswer: word,
     translationVi: String(raw.translationVi || meaningVi),
     wordFamily: [word],
-    collocations: [`${word} in context`],
-    nuance: 'Thẻ được tạo tự động qua giao thức MCP.',
+    collocations: collocations.length > 0 ? collocations : [`${word} in context`],
+    nuance: String(raw.nuance || 'Thẻ được tạo tự động qua giao thức MCP.').trim() || 'Thẻ được tạo tự động qua giao thức MCP.',
     mnemonic: String(raw.mnemonic || `Gắn "${word}" với ngữ cảnh: ${clozeSentence.replace(/\{\{|\}\}/g, '')}`),
     deck,
     cefr,
@@ -588,7 +673,7 @@ function parseSimpleCsvOrTsvForMcp(rawText, defaultDeck = 'MCP Anki Import') {
     inHeaderComments = false;
     bodyLines.push(line);
   }
-  if (bodyLines.length === 0) return [];
+  if (bodyLines.length === 0) return { items: [], truncatedCount: 0 };
   const text = bodyLines.join('\n');
 
   const firstSample = bodyLines.filter((l) => l.trim()).slice(0, 5).join('\n');
@@ -647,7 +732,7 @@ function parseSimpleCsvOrTsvForMcp(rawText, defaultDeck = 'MCP Anki Import') {
     row.push(stripHtmlSafelyMcp(field));
     if (row.some((c) => c.length > 0)) rows.push(row);
   }
-  if (rows.length === 0) return [];
+  if (rows.length === 0) return { items: [], truncatedCount: 0 };
 
   const headerLower = rows[0].map((c) => c.toLowerCase());
   const isNamedHeader =
@@ -671,47 +756,86 @@ function parseSimpleCsvOrTsvForMcp(rawText, defaultDeck = 'MCP Anki Import') {
   const iMeaningVi = colIndex('meaning_vi', 'meaning', 'back', 'vietnamese', 'translation');
   const iMeaningEn = colIndex('meaning_en', 'definition');
   const iCloze = colIndex('cloze', 'clozesentence', 'example', 'sentence');
+  const iTranslationVi = colIndex('translation_vi', 'translationvi', 'example_vi');
+  const iCollocations = colIndex('collocations', 'collocation');
   const iMnemonic = colIndex('mnemonic', 'note');
+  const iNuance = colIndex('nuance', 'usage_note');
   const iDeck = colIndex('deck');
   const iCefr = colIndex('cefr', 'level');
 
-  return dataRows
-    .filter((cols) => cols[iWord] && cols[iWord].length <= 100)
-    .slice(0, 50)
-    .map((cols) => {
-      const word = cols[iWord];
-      if (isNamedHeader) {
-        return {
-          word,
-          ipa: iIpa >= 0 ? cols[iIpa] || '' : '',
-          pos: iPos >= 0 ? cols[iPos] || 'vocab' : 'vocab',
-          meaningVi: (iMeaningVi >= 0 ? cols[iMeaningVi] : cols[1]) || `Từ nhập MCP (${word})`,
-          meaningEn: iMeaningEn >= 0 ? cols[iMeaningEn] || '' : '',
-          clozeSentence: (iCloze >= 0 ? cols[iCloze] : '') || '',
-          mnemonic: iMnemonic >= 0 ? cols[iMnemonic] || '' : '',
-          deck: (iDeck >= 0 ? cols[iDeck] : '') || defaultDeck,
-          cefr: (iCefr >= 0 ? cols[iCefr] : '') || 'B2',
-        };
-      }
+  const validRows = dataRows.filter((cols) => cols[iWord] && cols[iWord].length <= 100);
+  const parsed = validRows.slice(0, 50).map((cols) => {
+    const word = cols[iWord];
+    if (isNamedHeader) {
+      const rawCol = iCollocations >= 0 ? cols[iCollocations] || '' : '';
+      const collocations = rawCol
+        ? rawCol.split(/[;|]/).map((s) => s.trim()).filter(Boolean)
+        : [];
       return {
         word,
-        meaningVi: cols[1] || `Từ nhập MCP (${word})`,
-        clozeSentence: cols[2] || '',
-        deck: defaultDeck,
-        cefr: 'B2',
+        ipa: iIpa >= 0 ? cols[iIpa] || '' : '',
+        pos: iPos >= 0 ? cols[iPos] || 'vocab' : 'vocab',
+        meaningVi: (iMeaningVi >= 0 ? cols[iMeaningVi] : cols[1]) || `Từ nhập MCP (${word})`,
+        meaningEn: iMeaningEn >= 0 ? cols[iMeaningEn] || '' : '',
+        clozeSentence: (iCloze >= 0 ? cols[iCloze] : '') || '',
+        translationVi: iTranslationVi >= 0 ? cols[iTranslationVi] || '' : '',
+        collocations,
+        mnemonic: iMnemonic >= 0 ? cols[iMnemonic] || '' : '',
+        nuance: iNuance >= 0 ? cols[iNuance] || '' : '',
+        deck: (iDeck >= 0 ? cols[iDeck] : '') || defaultDeck,
+        cefr: (iCefr >= 0 ? cols[iCefr] : '') || 'B2',
       };
-    });
+    }
+    return {
+      word,
+      meaningVi: cols[1] || `Từ nhập MCP (${word})`,
+      clozeSentence: cols[2] || '',
+      deck: defaultDeck,
+      cefr: 'B2',
+    };
+  });
+  return { items: parsed, truncatedCount: Math.max(0, validRows.length - 50) };
 }
+
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+const MUTATING_NON_DESTRUCTIVE = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false,
+};
+
+const MUTATING_IDEMPOTENT = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+const DESTRUCTIVE_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: true,
+  openWorldHint: false,
+};
 
 export const MCP_TOOLS = [
   {
     name: 'get_learning_dashboard',
     description: 'Get a complete snapshot of the learner\'s T-English progress: CEFR level, streak, XP, immersion hours, FSRS deck status, weakest IPA phonemes, and unresolved AI Memory Ledger mistakes.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'list_due_cards',
     description: 'List FSRS v5 vocabulary flashcards filtered by status (due, new, weak, all), deck name, CEFR level, or search query, including live retrievability R(t, S).',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -726,6 +850,7 @@ export const MCP_TOOLS = [
   {
     name: 'add_flashcard',
     description: 'Add a new vocabulary flashcard to T-English FSRS v5 deck and immediately sync it into the running macOS app.',
+    annotations: MUTATING_NON_DESTRUCTIVE,
     inputSchema: {
       type: 'object',
       required: ['word', 'meaningVi'],
@@ -738,12 +863,48 @@ export const MCP_TOOLS = [
         deck: { type: 'string', default: 'MCP Mined Deck' },
         cefr: { type: 'string', enum: ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'], default: 'B2' },
         mnemonic: { type: 'string', description: 'Optional Vietnamese memory tip' },
+        nuance: { type: 'string', description: 'Optional usage nuance note' },
+      },
+    },
+  },
+  {
+    name: 'edit_flashcard',
+    description: 'Edit fields of an existing FSRS v5 flashcard by cardId or word (word, ipa, meaningVi, meaningEn, clozeSentence, translationVi, deck, cefr, mnemonic, nuance) and sync two-way with T-English.app.',
+    annotations: MUTATING_IDEMPOTENT,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cardId: { type: 'string', description: 'Card ID to edit' },
+        wordMatch: { type: 'string', description: 'Existing card word to match (alternative to cardId)' },
+        word: { type: 'string', description: 'New word value' },
+        ipa: { type: 'string' },
+        meaningVi: { type: 'string' },
+        meaningEn: { type: 'string' },
+        clozeSentence: { type: 'string' },
+        translationVi: { type: 'string' },
+        deck: { type: 'string' },
+        cefr: { type: 'string', enum: ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'] },
+        mnemonic: { type: 'string' },
+        nuance: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'delete_flashcard',
+    description: 'Permanently delete a flashcard by cardId or word from T-English FSRS deck and sync deletion to T-English.app.',
+    annotations: DESTRUCTIVE_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cardId: { type: 'string', description: 'Card ID to delete' },
+        word: { type: 'string', description: 'Card word to delete (alternative to cardId)' },
       },
     },
   },
   {
     name: 'review_flashcard',
-    description: 'Record an FSRS v5 review rating (1=Again, 2=Hard, 3=Good, 4=Easy) for a card by id or word, updating stability, due date, and syncing with T-English.app.',
+    description: 'Record an FSRS v5 review rating (1=Again, 2=Hard, 3=Good, 4=Easy) for a card by id or word, updating stability, streak, due date, and syncing with T-English.app.',
+    annotations: MUTATING_NON_DESTRUCTIVE,
     inputSchema: {
       type: 'object',
       required: ['rating'],
@@ -755,8 +916,75 @@ export const MCP_TOOLS = [
     },
   },
   {
+    name: 'export_anki_csv',
+    description: 'Export T-English FSRS flashcards (all or filtered by deck/CEFR) as a lossless 12-column RFC-4180 Anki CSV including Translation_VI and Nuance.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deck: { type: 'string', description: 'Optional deck filter' },
+        cefr: { type: 'string', enum: ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'] },
+      },
+    },
+  },
+  {
+    name: 'list_decks',
+    description: 'List every FSRS vocabulary deck with per-deck counts (total, due, new, mastered, leeches, suspended, buried) and average memory stability.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'search_dictionary',
+    description: 'Search across synced T-English FSRS cards, built-in B1-C2 academic/tech lexicon, irregular IPA map, and word roots.',
+    annotations: READ_ONLY_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      required: ['query'],
+      properties: {
+        query: { type: 'string', description: 'English word, prefix, or Vietnamese meaning' },
+        limit: { type: 'number', minimum: 1, maximum: 50, default: 15 },
+      },
+    },
+  },
+  {
+    name: 'speak_text',
+    description: 'Speak English or Vietnamese text live through T-English.app Hybrid TTS / VieNeu 48kHz engine via mcp-inbox.',
+    annotations: MUTATING_NON_DESTRUCTIVE,
+    inputSchema: {
+      type: 'object',
+      required: ['text'],
+      properties: {
+        text: { type: 'string', description: 'Text to speak aloud' },
+        lang: { type: 'string', enum: ['en', 'vi'], default: 'en' },
+        accent: { type: 'string', enum: ['US General', 'UK RP', 'AUS'], default: 'US General' },
+        rate: { type: 'number', minimum: 0.5, maximum: 1.8, default: 1.0 },
+      },
+    },
+  },
+  {
+    name: 'update_vocab_notifications',
+    description: 'Update T-English smart vocabulary notification settings (interval, style, quiet hours, daily cap, native HUD, auto-speak) and sync two-way with T-English.app.',
+    annotations: MUTATING_IDEMPOTENT,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        enabled: { type: 'boolean' },
+        intervalMinutes: { type: 'number', enum: [5, 10, 15, 30, 45, 60] },
+        source: { type: 'string', enum: ['due', 'weak', 'all', 'deck'] },
+        deckFilter: { type: 'string' },
+        style: { type: 'string', enum: ['flash', 'quiz'] },
+        autoSpeak: { type: 'boolean' },
+        useNativeHud: { type: 'boolean' },
+        quietStartHour: { type: 'number', minimum: 0, maximum: 23 },
+        quietEndHour: { type: 'number', minimum: 0, maximum: 23 },
+        dailyCap: { type: 'number', minimum: 1, maximum: 100 },
+      },
+    },
+  },
+  {
     name: 'trigger_vocab_hud',
     description: 'Push an immediate floating Minimal Liquid Glass Vocabulary Notification HUD onto the macOS desktop via T-English.app.',
+    annotations: MUTATING_NON_DESTRUCTIVE,
     inputSchema: {
       type: 'object',
       properties: {
@@ -768,6 +996,7 @@ export const MCP_TOOLS = [
   {
     name: 'analyze_english_text',
     description: 'Analyze an English sentence or paragraph for Vietnamese-English interference grammar mistakes, C1 lexical upgrades, syntactic clauses, and extracted study vocabulary.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       required: ['text'],
@@ -779,6 +1008,7 @@ export const MCP_TOOLS = [
   {
     name: 'grade_ielts_writing',
     description: 'Grade an English essay or technical RFC across the 4 IELTS criteria (Task Response, Coherence & Cohesion, Lexical Resource, Grammatical Range) with actionable inline diffs.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       required: ['essay'],
@@ -790,7 +1020,8 @@ export const MCP_TOOLS = [
   },
   {
     name: 'lookup_collocations_and_roots',
-    description: 'Search T-English Ludwig collocation patterns (supports * wildcards and vs comparisons) and Membean Latin/Greek word roots.',
+    description: 'Search T-English Ludwig collocation patterns (20 patterns supporting * wildcards and vs comparisons) and 12 Membean Latin/Greek word roots.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       required: ['query'],
@@ -802,6 +1033,7 @@ export const MCP_TOOLS = [
   {
     name: 'generate_study_plan',
     description: 'Generate a personalized English study session plan based on the learner\'s live due FSRS cards, weakest IPA phonemes, and unresolved Memory Ledger patterns.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -813,6 +1045,7 @@ export const MCP_TOOLS = [
   {
     name: 'import_reading_article',
     description: 'Import an English article, technical doc, or transcript directly into T-English Engoo 5-Step Dual-Sub Reader.',
+    annotations: MUTATING_NON_DESTRUCTIVE,
     inputSchema: {
       type: 'object',
       required: ['title', 'body'],
@@ -826,7 +1059,8 @@ export const MCP_TOOLS = [
   },
   {
     name: 'batch_add_flashcards',
-    description: 'Batch-add up to 50 flashcards from a JSON array or Anki CSV/TSV string under a single atomic state lock, syncing immediately to T-English.app.',
+    description: 'Batch-add up to 50 flashcards from a JSON array or Anki CSV/TSV string under a single atomic state lock, preserving collocations/translationVi/nuance and reporting truncatedCount.',
+    annotations: MUTATING_NON_DESTRUCTIVE,
     inputSchema: {
       type: 'object',
       properties: {
@@ -841,6 +1075,9 @@ export const MCP_TOOLS = [
               meaningVi: { type: 'string' },
               ipa: { type: 'string' },
               clozeSentence: { type: 'string' },
+              translationVi: { type: 'string' },
+              collocations: { type: 'array', items: { type: 'string' } },
+              nuance: { type: 'string' },
               deck: { type: 'string' },
               cefr: { type: 'string', enum: ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'] },
             },
@@ -853,7 +1090,8 @@ export const MCP_TOOLS = [
   },
   {
     name: 'get_retention_analytics',
-    description: 'Compute FSRS v5 True Retention analytics (Young <21d vs Mature >=21d, desired retention delta, Hard-vs-Again calibration, 30-day due forecast, leeches, and suspended count).',
+    description: 'Compute FSRS v5 True Retention analytics (Young <21d vs Mature >=21d, desired retention delta, Hard-vs-Again calibration, 30-day due forecast incl. buried cards, leeches, and suspended count).',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       properties: {
@@ -863,7 +1101,8 @@ export const MCP_TOOLS = [
   },
   {
     name: 'analyze_speaking_transcript',
-    description: 'Run 5-pillar spoken prosody analysis (WPM, pace band, filler-word rate, pause ratio, Vietnamese ending-consonant drop audit, collocations, 40 grammar rules, and 4-band IELTS Speaking estimate).',
+    description: 'Run 5-pillar spoken prosody analysis (WPM, pace band, filler-word rate, pause ratio, Vietnamese ending-consonant drop audit, collocations, 40+ grammar rules, and 4-band IELTS Speaking estimate).',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: {
       type: 'object',
       required: ['transcript'],
@@ -878,17 +1117,19 @@ export const MCP_TOOLS = [
   {
     name: 'get_known_words_stats',
     description: 'Return LingQ-style Known/Learning/New word counts and CEFR vocabulary distribution across tracked words and mastered FSRS cards.',
+    annotations: READ_ONLY_ANNOTATIONS,
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
     name: 'manage_memory_ledger',
-    description: 'List, add, or resolve recurring mistake items in the AI Long-Term Memory Ledger (synced two-way via mcp-inbox).',
+    description: 'List, add, resolve, or delete recurring mistake items in the AI Long-Term Memory Ledger (synced two-way via mcp-inbox).',
+    annotations: MUTATING_NON_DESTRUCTIVE,
     inputSchema: {
       type: 'object',
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['list', 'add', 'resolve'] },
-        id: { type: 'string', description: 'Ledger item ID (for resolve)' },
+        action: { type: 'string', enum: ['list', 'add', 'resolve', 'delete'] },
+        id: { type: 'string', description: 'Ledger item ID (for resolve/delete)' },
         mistakePattern: { type: 'string', description: 'Pattern like "discuss about -> discuss" (for add)' },
         targetVocab: { type: 'string', description: 'Target vocabulary word (for add)' },
         userGoal: { type: 'string', description: 'Learning goal (for add)' },
@@ -898,6 +1139,7 @@ export const MCP_TOOLS = [
   {
     name: 'suspend_or_bury_card',
     description: 'Suspend, unsuspend, bury (for 24h), or unbury an FSRS flashcard by cardId or word (synced two-way via mcp-inbox).',
+    annotations: MUTATING_IDEMPOTENT,
     inputSchema: {
       type: 'object',
       required: ['action'],
@@ -1061,12 +1303,7 @@ export function executeTool(name, args = {}, options = {}) {
         throw new Error('Both "word" and "meaningVi" are required.');
       }
       const ipa = String(args.ipa || '').trim() || estimateRoughIpa(word);
-      const rawCloze = String(args.clozeSentence || '').trim();
-      const clozeSentence = rawCloze
-        ? rawCloze.includes('{{')
-          ? rawCloze
-          : rawCloze.replace(new RegExp(`\\b${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i'), `{{${word}}}`)
-        : `Using {{${word}}} naturally elevates technical and everyday fluency.`;
+      const clozeSentence = ensureClozeSentenceMcp(word, args.clozeSentence);
       const deck = String(args.deck || 'MCP Mined Deck').trim() || 'MCP Mined Deck';
       const cefr = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'].includes(args.cefr) ? args.cefr : 'B2';
       return withStateLock(dataDir, () => {
@@ -1075,36 +1312,101 @@ export function executeTool(name, args = {}, options = {}) {
         if (duplicate) {
           return { added: false, duplicate: true, message: `Card "${word}" already exists in deck "${duplicate.deck}".`, card: duplicate };
         }
-        const newCard = {
-          id: `mcp-card-${now}-${nextUniqueSuffix()}`,
-          word,
-          ipa,
-          pos: 'vocab',
-          meaningVi,
-          meaningEn: 'Captured via T-English MCP',
-          clozeSentence,
-          clozeAnswer: word,
-          translationVi: String(args.translationVi || meaningVi),
-          wordFamily: [word],
-          collocations: [`${word} in context`],
-          nuance: 'Thẻ được tạo tự động qua giao thức MCP.',
-          mnemonic: String(args.mnemonic || `Gắn "${word}" với ngữ cảnh: ${clozeSentence.replace(/\{\{|\}\}/g, '')}`),
-          deck,
-          cefr,
-          state: 'new',
-          stability: 0,
-          difficulty: 0,
-          elapsedDays: 0,
-          scheduledDays: 0,
-          reps: 0,
-          lapses: 0,
-          lastReview: null,
-          due: now - 1000,
-        };
+        const newCard = buildMcpFlashcardObject(
+          {
+            word,
+            ipa,
+            meaningVi,
+            clozeSentence,
+            translationVi: args.translationVi,
+            mnemonic: args.mnemonic,
+            nuance: args.nuance,
+            deck,
+            cefr,
+          },
+          now,
+          deck
+        );
         const nextState = { ...state, updatedAt: Math.max(now, (state.updatedAt || 0) + 1), cards: [newCard, ...state.cards] };
         atomicWriteJson(join(dataDir, 'mcp-state.json'), nextState);
         enqueueMcpCommand(dataDir, { type: 'add_flashcard', payload: newCard }, now);
         return { added: true, syncedToInbox: true, card: newCard };
+      });
+    }
+
+    case 'edit_flashcard': {
+      const targetId = String(args.cardId || '').trim();
+      const wordMatch = String(args.wordMatch || '').trim().toLowerCase();
+      if (!targetId && !wordMatch) {
+        throw new Error('Provide "cardId" or "wordMatch" to identify the flashcard to edit.');
+      }
+      return withStateLock(dataDir, () => {
+        const state = readMcpState(dataDir);
+        const target = state.cards.find(
+          (c) => (targetId && c.id === targetId) || (!targetId && wordMatch && String(c.word || '').toLowerCase() === wordMatch)
+        );
+        if (!target) throw new Error('Flashcard not found in synced T-English state.');
+        const patch = {};
+        if (typeof args.word === 'string' && args.word.trim()) {
+          patch.word = args.word.trim();
+          patch.clozeAnswer = patch.word;
+        }
+        if (typeof args.ipa === 'string' && args.ipa.trim()) patch.ipa = args.ipa.trim();
+        if (typeof args.meaningVi === 'string' && args.meaningVi.trim()) patch.meaningVi = args.meaningVi.trim();
+        if (typeof args.meaningEn === 'string' && args.meaningEn.trim()) patch.meaningEn = args.meaningEn.trim();
+        if (typeof args.clozeSentence === 'string' && args.clozeSentence.trim()) {
+          patch.clozeSentence = ensureClozeSentenceMcp(patch.word || target.word, args.clozeSentence);
+        }
+        if (typeof args.translationVi === 'string' && args.translationVi.trim()) patch.translationVi = args.translationVi.trim();
+        if (typeof args.deck === 'string' && args.deck.trim()) patch.deck = args.deck.trim();
+        if (typeof args.mnemonic === 'string' && args.mnemonic.trim()) patch.mnemonic = args.mnemonic.trim();
+        if (typeof args.nuance === 'string' && args.nuance.trim()) patch.nuance = args.nuance.trim();
+        if (typeof args.cefr === 'string' && ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'].includes(args.cefr.toUpperCase())) {
+          patch.cefr = args.cefr.toUpperCase();
+        }
+        if (Object.keys(patch).length === 0) {
+          throw new Error('Provide at least one editable field to update.');
+        }
+        const updatedCard = { ...target, ...patch };
+        const nextState = {
+          ...state,
+          updatedAt: Math.max(now, (state.updatedAt || 0) + 1),
+          cards: state.cards.map((c) => (c.id === target.id ? updatedCard : c)),
+        };
+        atomicWriteJson(join(dataDir, 'mcp-state.json'), nextState);
+        enqueueMcpCommand(
+          dataDir,
+          { type: 'edit_flashcard', payload: { cardId: target.id, wordMatch: target.word, patch } },
+          now
+        );
+        return { edited: true, cardId: target.id, updatedFields: Object.keys(patch), card: updatedCard, syncedToInbox: true };
+      });
+    }
+
+    case 'delete_flashcard': {
+      const targetId = String(args.cardId || '').trim();
+      const targetWord = String(args.word || '').trim().toLowerCase();
+      if (!targetId && !targetWord) {
+        throw new Error('Provide "cardId" or "word" to delete.');
+      }
+      return withStateLock(dataDir, () => {
+        const state = readMcpState(dataDir);
+        const target = state.cards.find(
+          (c) => (targetId && c.id === targetId) || (!targetId && targetWord && String(c.word || '').toLowerCase() === targetWord)
+        );
+        if (!target) throw new Error('Flashcard not found in synced T-English state.');
+        const nextState = {
+          ...state,
+          updatedAt: Math.max(now, (state.updatedAt || 0) + 1),
+          cards: state.cards.filter((c) => c.id !== target.id),
+        };
+        atomicWriteJson(join(dataDir, 'mcp-state.json'), nextState);
+        enqueueMcpCommand(
+          dataDir,
+          { type: 'delete_flashcard', payload: { cardId: target.id, word: target.word } },
+          now
+        );
+        return { deleted: true, cardId: target.id, word: target.word, remainingCards: nextState.cards.length, syncedToInbox: true };
       });
     }
 
@@ -1114,6 +1416,7 @@ export function executeTool(name, args = {}, options = {}) {
         throw new Error('rating must be an integer 1, 2, 3, or 4.');
       }
       const rating = rawRating;
+      const reviewedAt = Number.isFinite(Number(now)) && Number(now) > 0 ? Number(now) : Date.now();
       return withStateLock(dataDir, () => {
         const state = readMcpState(dataDir);
         const target = state.cards.find(
@@ -1122,36 +1425,41 @@ export function executeTool(name, args = {}, options = {}) {
             (args.word && String(c.word || '').toLowerCase() === String(args.word).trim().toLowerCase())
         );
         if (!target) throw new Error('Flashcard not found in synced T-English state.');
-        const updated = scheduleFsrsCard(target, rating, now, state.settings.desiredRetention || 0.9);
-        const todayKey = todayIsoDate(now);
+        const updated = scheduleFsrsCard(target, rating, reviewedAt, state.settings.desiredRetention || 0.9);
+        const todayKey = todayIsoDate(reviewedAt);
+        const isSameDay = state.stats.lastActiveDate === todayKey;
+        const baseDailyMins = isSameDay ? Number(state.stats.dailyMinutesDone || 0) : 0;
         const nextLog = {
           ...(state.stats.dailyActivityLog || {}),
           [todayKey]: Number(state.stats.dailyActivityLog?.[todayKey] || 0) + 1,
         };
+        const nextStreakDays = computeRealStreakDays(nextLog, reviewedAt);
         const reviewEntry = {
-          id: `rev-${now}-${nextUniqueSuffix()}`,
+          id: `rev-${reviewedAt}-${nextUniqueSuffix()}`,
           cardId: target.id,
           rating,
-          reviewedAt: now,
+          reviewedAt,
           stabilityBefore: Number(target.stability || 0),
           stateBefore: target.state || 'new',
         };
         const nextState = {
           ...state,
-          updatedAt: Math.max(now, (state.updatedAt || 0) + 1),
+          updatedAt: Math.max(reviewedAt, (state.updatedAt || 0) + 1),
           cards: state.cards.map((c) => (c.id === target.id ? updated : c)),
           reviewHistory: [...(state.reviewHistory || []), reviewEntry].slice(-1000),
           stats: {
             ...state.stats,
-            dailyMinutesDone: Number(state.stats.dailyMinutesDone || 0) + 1,
+            dailyMinutesDone: baseDailyMins + 1,
             immersionMinutes: Number(state.stats.immersionMinutes || 0) + 1,
             xpTotal: Number(state.stats.xpTotal || 0) + (rating >= 3 ? 15 : 5),
             lastActiveDate: todayKey,
             dailyActivityLog: nextLog,
+            streakDays: nextStreakDays,
+            completedDailySteps: isSameDay ? state.stats.completedDailySteps || [] : [],
           },
         };
         atomicWriteJson(join(dataDir, 'mcp-state.json'), nextState);
-        enqueueMcpCommand(dataDir, { type: 'review_flashcard', payload: { cardId: target.id, rating } }, now);
+        enqueueMcpCommand(dataDir, { type: 'review_flashcard', payload: { cardId: target.id, rating } }, reviewedAt);
         return {
           reviewed: true,
           word: updated.word,
@@ -1159,8 +1467,219 @@ export function executeTool(name, args = {}, options = {}) {
           newState: updated.state,
           stabilityDays: updated.stability,
           scheduledDays: updated.scheduledDays,
+          streakDays: nextStreakDays,
+          dailyMinutesDone: baseDailyMins + 1,
+          reviewedAt,
           nextDueIso: new Date(updated.due).toISOString(),
         };
+      });
+    }
+
+    case 'export_anki_csv': {
+      const state = readMcpState(dataDir);
+      let pool = state.cards;
+      if (args.deck) pool = pool.filter((c) => c.deck === args.deck);
+      if (args.cefr) pool = pool.filter((c) => c.cefr === args.cefr);
+      const header = 'Word,IPA,POS,Meaning_VI,Meaning_EN,Cloze,Translation_VI,Collocations,Mnemonic,Nuance,Deck,CEFR';
+      const rows = pool.map((c) =>
+        [
+          c.word,
+          c.ipa,
+          c.pos,
+          c.meaningVi,
+          c.meaningEn,
+          c.clozeSentence,
+          c.translationVi ?? c.meaningVi,
+          Array.isArray(c.collocations) ? c.collocations.join('; ') : '',
+          c.mnemonic,
+          c.nuance ?? '',
+          c.deck,
+          c.cefr,
+        ]
+          .map(csvEscapeCell)
+          .join(',')
+      );
+      return {
+        exportedCount: pool.length,
+        csv: [header, ...rows].join('\n'),
+      };
+    }
+
+    case 'list_decks': {
+      const state = readMcpState(dataDir);
+      const deckMap = new Map();
+      for (const c of state.cards) {
+        const name = String(c.deck || 'Uncategorized');
+        if (!deckMap.has(name)) {
+          deckMap.set(name, {
+            deck: name,
+            total: 0,
+            due: 0,
+            newCount: 0,
+            mastered: 0,
+            leeches: 0,
+            suspended: 0,
+            buried: 0,
+            stabilitySum: 0,
+            reviewedCount: 0,
+          });
+        }
+        const entry = deckMap.get(name);
+        entry.total += 1;
+        if (c.suspended) entry.suspended += 1;
+        if (typeof c.buriedUntil === 'number' && c.buriedUntil > now) entry.buried += 1;
+        if (Number(c.lapses || 0) >= 6) entry.leeches += 1;
+        if (isCardQueueEligible(c, now)) {
+          if (c.state === 'new') entry.newCount += 1;
+          else if (c.due <= now) entry.due += 1;
+        }
+        if (c.state === 'review' && Number(c.stability || 0) >= 7) entry.mastered += 1;
+        if (c.state !== 'new' && Number(c.stability || 0) > 0) {
+          entry.stabilitySum += Number(c.stability || 0);
+          entry.reviewedCount += 1;
+        }
+      }
+      const decks = [...deckMap.values()]
+        .map((d) => ({
+          deck: d.deck,
+          total: d.total,
+          due: d.due,
+          newCount: d.newCount,
+          mastered: d.mastered,
+          leeches: d.leeches,
+          suspended: d.suspended,
+          buried: d.buried,
+          avgStabilityDays: d.reviewedCount > 0 ? Number((d.stabilitySum / d.reviewedCount).toFixed(2)) : 0,
+        }))
+        .sort((a, b) => b.due + b.newCount - (a.due + a.newCount) || b.total - a.total);
+      return { totalDecks: decks.length, totalCards: state.cards.length, decks };
+    }
+
+    case 'search_dictionary': {
+      const q = String(args.query || '').trim().toLowerCase();
+      if (!q) throw new Error('query is required.');
+      const limit = Math.trunc(safeFiniteNumber(args.limit, 15, 1, 50));
+      const state = readMcpState(dataDir);
+      const seen = new Set();
+      const results = [];
+
+      for (const c of state.cards) {
+        const w = String(c.word || '').trim();
+        const m = String(c.meaningVi || '');
+        if (w.toLowerCase().includes(q) || m.toLowerCase().includes(q)) {
+          seen.add(w.toLowerCase());
+          results.push({
+            word: w,
+            ipa: c.ipa || estimateRoughIpa(w),
+            pos: c.pos || 'vocab',
+            cefr: c.cefr || 'B2',
+            meaningVi: m,
+            collocation: Array.isArray(c.collocations) && c.collocations[0] ? c.collocations[0] : `${w} in context`,
+            source: 'fsrs-deck',
+            deck: c.deck,
+          });
+        }
+      }
+      for (const item of MCP_DICTIONARY_KB) {
+        if (seen.has(item.word.toLowerCase())) continue;
+        if (
+          item.word.toLowerCase().includes(q) ||
+          item.meaningVi.toLowerCase().includes(q) ||
+          item.collocation.toLowerCase().includes(q)
+        ) {
+          seen.add(item.word.toLowerCase());
+          results.push({ ...item, source: 'core-lexicon' });
+        }
+      }
+      for (const [irrWord, irrIpa] of Object.entries(IRREGULAR_IPA_MAP)) {
+        if (seen.has(irrWord.toLowerCase())) continue;
+        if (irrWord.toLowerCase().includes(q)) {
+          seen.add(irrWord.toLowerCase());
+          results.push({
+            word: irrWord,
+            ipa: irrIpa,
+            pos: 'vocab',
+            cefr: 'B2',
+            meaningVi: `Từ có phát âm đặc biệt (${irrIpa})`,
+            collocation: `${irrWord} in context`,
+            source: 'irregular-ipa',
+          });
+        }
+      }
+      return {
+        query: args.query,
+        totalMatches: results.length,
+        entries: results.slice(0, limit),
+      };
+    }
+
+    case 'speak_text': {
+      const text = String(args.text || '').trim();
+      if (!text) throw new Error('text is required.');
+      const lang = args.lang === 'vi' ? 'vi' : 'en';
+      const accent = ['US General', 'UK RP', 'AUS'].includes(args.accent) ? args.accent : 'US General';
+      const rate = safeFiniteNumber(args.rate, 1.0, 0.5, 1.8);
+      enqueueMcpCommand(
+        dataDir,
+        { type: 'speak_text', payload: { text: text.slice(0, 1200), lang, accent, rate } },
+        now
+      );
+      return {
+        queued: true,
+        lang,
+        accent,
+        rate,
+        textPreview: text.slice(0, 120),
+        message: 'Queued live speech command for T-English.app TTS engine.',
+      };
+    }
+
+    case 'update_vocab_notifications': {
+      const patch = {};
+      if (typeof args.enabled === 'boolean') patch.enabled = args.enabled;
+      if (args.intervalMinutes !== undefined && [5, 10, 15, 30, 45, 60].includes(Number(args.intervalMinutes))) {
+        patch.intervalMinutes = Number(args.intervalMinutes);
+      }
+      if (typeof args.source === 'string' && ['due', 'weak', 'all', 'deck'].includes(args.source)) {
+        patch.source = args.source;
+      }
+      if (typeof args.deckFilter === 'string' && args.deckFilter.trim()) {
+        patch.deckFilter = args.deckFilter.trim();
+      }
+      if (typeof args.style === 'string' && ['flash', 'quiz'].includes(args.style)) {
+        patch.style = args.style;
+      }
+      if (typeof args.autoSpeak === 'boolean') patch.autoSpeak = args.autoSpeak;
+      if (typeof args.useNativeHud === 'boolean') patch.useNativeHud = args.useNativeHud;
+      if (args.quietStartHour !== undefined) {
+        patch.quietStartHour = Math.trunc(safeFiniteNumber(args.quietStartHour, 22, 0, 23));
+      }
+      if (args.quietEndHour !== undefined) {
+        patch.quietEndHour = Math.trunc(safeFiniteNumber(args.quietEndHour, 7, 0, 23));
+      }
+      if (args.dailyCap !== undefined) {
+        patch.dailyCap = Math.trunc(safeFiniteNumber(args.dailyCap, 24, 1, 100));
+      }
+      if (Object.keys(patch).length === 0) {
+        throw new Error('Provide at least one valid vocabNotifications setting to update.');
+      }
+      return withStateLock(dataDir, () => {
+        const state = readMcpState(dataDir);
+        const nextNotif = {
+          ...(state.settings?.vocabNotifications || {}),
+          ...patch,
+        };
+        const nextState = {
+          ...state,
+          updatedAt: Math.max(now, (state.updatedAt || 0) + 1),
+          settings: {
+            ...(state.settings || {}),
+            vocabNotifications: nextNotif,
+          },
+        };
+        atomicWriteJson(join(dataDir, 'mcp-state.json'), nextState);
+        enqueueMcpCommand(dataDir, { type: 'update_vocab_notifications', payload: { patch } }, now);
+        return { updated: true, vocabNotifications: nextNotif, syncedToInbox: true };
       });
     }
 
@@ -1325,11 +1844,16 @@ export function executeTool(name, args = {}, options = {}) {
 
     case 'batch_add_flashcards': {
       const defaultDeck = String(args.defaultDeck || 'MCP Batch Deck').trim() || 'MCP Batch Deck';
-      const incomingRaw = Array.isArray(args.cards)
-        ? args.cards.slice(0, 50)
-        : typeof args.csvText === 'string' && args.csvText.trim()
-          ? parseSimpleCsvOrTsvForMcp(args.csvText, defaultDeck)
-          : [];
+      let incomingRaw = [];
+      let truncatedCount = 0;
+      if (Array.isArray(args.cards)) {
+        truncatedCount = Math.max(0, args.cards.length - 50);
+        incomingRaw = args.cards.slice(0, 50);
+      } else if (typeof args.csvText === 'string' && args.csvText.trim()) {
+        const parsed = parseSimpleCsvOrTsvForMcp(args.csvText, defaultDeck);
+        incomingRaw = parsed.items;
+        truncatedCount = parsed.truncatedCount;
+      }
       if (incomingRaw.length === 0) {
         throw new Error('Provide non-empty "cards" array (max 50) or "csvText".');
       }
@@ -1360,6 +1884,7 @@ export function executeTool(name, args = {}, options = {}) {
         return {
           addedCount: freshCards.length,
           skippedCount: skipped,
+          truncatedCount,
           syncedToInbox: freshCards.length > 0,
           cards: freshCards.map((c) => ({ id: c.id, word: c.word, ipa: c.ipa, deck: c.deck })),
         };
@@ -1381,8 +1906,13 @@ export function executeTool(name, args = {}, options = {}) {
       const hardCount = recent.filter((h) => h.rating === 2).length;
       const hardRatioPct = recent.length ? Math.round((hardCount / recent.length) * 1000) / 10 : 0;
 
-      const eligible = state.cards.filter((c) => isCardQueueEligible(c, now));
-      const dueIn30Days = eligible.filter((c) => c.state === 'new' || c.due <= now + 30 * MS_PER_DAY).length;
+      const horizonTs = now + 30 * MS_PER_DAY;
+      const dueIn30Days = state.cards.filter(
+        (c) =>
+          !c.suspended &&
+          (!(typeof c.buriedUntil === 'number') || c.buriedUntil <= horizonTs) &&
+          (c.state === 'new' || c.due <= horizonTs)
+      ).length;
       const leeches = state.cards
         .filter((c) => Number(c.lapses || 0) >= 6)
         .sort((a, b) => Number(b.lapses || 0) - Number(a.lapses || 0))
@@ -1453,10 +1983,8 @@ export function executeTool(name, args = {}, options = {}) {
         }
       }
       const fillerRatePerMin = Math.round((fillerCount / Math.max(durationSec / 60, 0.1)) * 10) / 10;
-      const pauseRatioPct =
-        args.pauseRatio !== undefined
-          ? Math.round(clamp(Number(args.pauseRatio), 0, 1) * 100)
-          : Math.round(Math.min(0.65, 0.12 + fillerCount * 0.04 + (wpm < 95 ? 0.12 : 0)) * 100);
+      const fallbackPauseRatio = Math.min(0.65, 0.12 + fillerCount * 0.04 + (wpm < 95 ? 0.12 : 0));
+      const pauseRatioPct = Math.round(safeFiniteNumber(args.pauseRatio, fallbackPauseRatio, 0, 1) * 100);
 
       const spokenLower = words.map((w) => w.toLowerCase());
       const droppedEndings = [];
@@ -1548,8 +2076,8 @@ export function executeTool(name, args = {}, options = {}) {
 
     case 'manage_memory_ledger': {
       const action = String(args.action || '').trim();
-      if (!['list', 'add', 'resolve'].includes(action)) {
-        throw new Error('action must be "list", "add", or "resolve".');
+      if (!['list', 'add', 'resolve', 'delete'].includes(action)) {
+        throw new Error('action must be "list", "add", "resolve", or "delete".');
       }
       if (action === 'list') {
         const state = readMcpState(dataDir);
@@ -1583,9 +2111,20 @@ export function executeTool(name, args = {}, options = {}) {
           return { ok: true, action: 'add', item, syncedToInbox: true };
         }
         const id = String(args.id || '').trim();
-        if (!id) throw new Error('id is required for action="resolve".');
+        if (!id) throw new Error(`id is required for action="${action}".`);
         const found = state.memoryLedger.find((m) => m.id === id);
         if (!found) throw new Error(`Memory ledger item "${id}" not found.`);
+        if (action === 'delete') {
+          const nextLedger = state.memoryLedger.filter((m) => m.id !== id);
+          const nextState = {
+            ...state,
+            updatedAt: Math.max(now, (state.updatedAt || 0) + 1),
+            memoryLedger: nextLedger,
+          };
+          atomicWriteJson(join(dataDir, 'mcp-state.json'), nextState);
+          enqueueMcpCommand(dataDir, { type: 'manage_memory_ledger', payload: { action: 'delete', id } }, now);
+          return { ok: true, action: 'delete', id, remaining: nextLedger.length, syncedToInbox: true };
+        }
         const nextLedger = state.memoryLedger.map((m) =>
           m.id === id ? { ...m, resolved: true, lastPracticedAt: now } : m
         );

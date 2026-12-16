@@ -1,4 +1,4 @@
-import { hasNativeMacBridge, nativeHttpRequest } from '../phonetics/speechIO';
+import { hasNativeMacBridge, nativeHttpRequest, nativeHttpStreamRequest } from '../phonetics/speechIO';
 import { wordToIpa } from '../phonetics/ipaScorer';
 import { lookupCoreLexicon } from '../../data/coreLexicon';
 
@@ -88,26 +88,105 @@ export interface AIModelDiscoveryResult {
   message: string;
 }
 
+function extractBalancedJsonCandidates(input: string): string[] {
+  const candidates: string[] = [];
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let startIdx = -1;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) startIdx = i;
+      depth += 1;
+    } else if (ch === '}' && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && startIdx !== -1) {
+        candidates.push(input.slice(startIdx, i + 1));
+        startIdx = -1;
+      }
+    }
+  }
+  return candidates;
+}
+
 export function parseJsonSafe<T extends Record<string, unknown>>(raw: string): T | null {
   if (!raw || typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   try {
-    return JSON.parse(trimmed) as T;
+    const direct = JSON.parse(trimmed) as unknown;
+    if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
+      return direct as T;
+    }
   } catch {
-    // Strip markdown code fences (```json ... ```) or locate outer JSON object
-    const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    const candidate = fenceMatch ? fenceMatch[1].trim() : trimmed;
-    const firstBrace = candidate.indexOf('{');
-    const lastBrace = candidate.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
+    // Fall through to fenced / balanced-brace extraction
+  }
+
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const sources = fenceMatch ? [fenceMatch[1].trim(), trimmed] : [trimmed];
+  for (const src of sources) {
+    for (const candidate of extractBalancedJsonCandidates(src)) {
       try {
-        return JSON.parse(candidate.slice(firstBrace, lastBrace + 1)) as T;
+        const parsed = JSON.parse(candidate) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as T;
+        }
       } catch {
-        return null;
+        // try next balanced JSON object
       }
     }
-    return null;
   }
+  return null;
+}
+
+function extractStreamingJsonStringField(rawJson: string, fieldName: string): string | null {
+  const markerRe = new RegExp(`"${fieldName}"\\s*:\\s*"`);
+  const m = markerRe.exec(rawJson);
+  if (!m) return null;
+  let i = m.index + m[0].length;
+  let out = '';
+  let escaped = false;
+  while (i < rawJson.length) {
+    const ch = rawJson[i];
+    if (escaped) {
+      if (ch === 'n') out += '\n';
+      else if (ch === 't') out += '\t';
+      else if (ch === 'r') out += '\r';
+      else if (ch === 'u' && i + 4 < rawJson.length) {
+        const hex = rawJson.slice(i + 1, i + 5);
+        if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+          out += String.fromCharCode(parseInt(hex, 16));
+          i += 4;
+        }
+      } else {
+        out += ch;
+      }
+      escaped = false;
+    } else if (ch === '\\') {
+      escaped = true;
+    } else if (ch === '"') {
+      break;
+    } else {
+      out += ch;
+    }
+    i += 1;
+  }
+  return out;
 }
 
 export const GRAMMAR_RULES: Array<{
@@ -642,7 +721,7 @@ export async function callAIJsonCompletion(params: {
         'https://api.openai.com/v1/chat/completions',
         { Authorization: `Bearer ${config.apiKey.trim()}` },
         {
-          model: config.model || 'gpt-4o-mini',
+          model: config.model || 'gpt-4.1-mini',
           temperature,
           response_format: { type: 'json_object' },
           messages: [{ role: 'system', content: systemPrompt }, ...messages],
@@ -679,7 +758,7 @@ export async function callAIJsonCompletion(params: {
 
     if (config.provider === 'gemini') {
       if (!config.apiKey.trim()) return { ok: false, reason: 'Chưa nhập Gemini API Key' };
-      const model = config.model || 'gemini-2.0-flash';
+      const model = config.model || 'gemini-2.5-flash';
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
       const normalized = normalizeConversationMessages(messages);
       const resp = await postJson(
@@ -708,15 +787,19 @@ export async function callAIJsonCompletion(params: {
     if (config.provider === 'claude') {
       if (!config.apiKey.trim()) return { ok: false, reason: 'Chưa nhập Anthropic Claude API Key' };
       const normalized = normalizeConversationMessages(messages);
+      const claudeHeaders: Record<string, string> = {
+        'x-api-key': config.apiKey.trim(),
+        'anthropic-version': '2023-06-01',
+      };
+      if (!hasNativeMacBridge()) {
+        claudeHeaders['anthropic-dangerous-direct-browser-access'] = 'true';
+      }
       const resp = await postJson(
         'https://api.anthropic.com/v1/messages',
+        claudeHeaders,
         {
-          'x-api-key': config.apiKey.trim(),
-          'anthropic-version': '2023-06-01',
-        },
-        {
-          model: config.model || 'claude-3-5-sonnet-latest',
-          max_tokens: 900,
+          model: config.model || 'claude-sonnet-4-6',
+          max_tokens: 2400,
           temperature,
           system: `${systemPrompt}${normalized.leadingContext} Always return valid JSON only with no extra text.`,
           messages: normalized.messages,
@@ -760,6 +843,203 @@ export async function callAIJsonCompletion(params: {
   } finally {
     clearTimeout(timeoutId);
   }
+}
+
+/**
+ * Real-Time Streaming AI Completion (SSE / NDJSON) across OpenAI, OpenAI-Compatible, Gemini, Claude & Ollama.
+ * Uses NSURLSessionDataDelegate via native macOS bridge when available, or browser fetch ReadableStream fallback.
+ */
+export async function callAIStreamCompletion(params: {
+  config: AIConfig;
+  systemPrompt: string;
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  temperature?: number;
+  timeoutMs?: number;
+  jsonMode?: boolean;
+  signal?: AbortSignal;
+  onToken: (delta: string, fullText: string) => void;
+}): Promise<{ ok: true; text: string } | { ok: false; aborted?: boolean; reason: string }> {
+  const {
+    config,
+    systemPrompt,
+    messages,
+    temperature = 0.35,
+    timeoutMs = 35_000,
+    jsonMode = false,
+    signal,
+    onToken,
+  } = params;
+
+  if (config.provider === 'builtin') {
+    return { ok: false, reason: 'Đang dùng Built-in Offline Engine' };
+  }
+
+  let url = '';
+  const headers: Record<string, string> = {};
+  let bodyObj: Record<string, unknown> = {};
+  let mode: 'sse-openai' | 'sse-claude' | 'sse-gemini' | 'ndjson-ollama' = 'sse-openai';
+
+  if (config.provider === 'openai') {
+    if (!config.apiKey.trim()) return { ok: false, reason: 'Chưa nhập OpenAI API Key' };
+    url = 'https://api.openai.com/v1/chat/completions';
+    headers.Authorization = `Bearer ${config.apiKey.trim()}`;
+    bodyObj = {
+      model: config.model || 'gpt-4.1-mini',
+      temperature,
+      stream: true,
+      ...(jsonMode ? { response_format: { type: 'json_object' } } : {}),
+      messages: [{ role: 'system', content: systemPrompt }, ...messages],
+    };
+    mode = 'sse-openai';
+  } else if (config.provider === 'openai-compatible') {
+    const base = normalizeOpenAiCompatibleBase(config.baseUrl);
+    if (!base) return { ok: false, reason: 'Chưa cấu hình Base URL (VD: http://127.0.0.1:24180/v1)' };
+    url = `${base}/chat/completions`;
+    if (config.apiKey.trim()) headers.Authorization = `Bearer ${config.apiKey.trim()}`;
+    bodyObj = {
+      model: config.model || 'codex-gpt-6.1-terra',
+      temperature,
+      stream: true,
+      messages: [{ role: 'system', content: systemPrompt }, ...messages],
+    };
+    mode = 'sse-openai';
+  } else if (config.provider === 'gemini') {
+    if (!config.apiKey.trim()) return { ok: false, reason: 'Chưa nhập Gemini API Key' };
+    const model = config.model || 'gemini-2.5-flash';
+    url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+    headers['x-goog-api-key'] = config.apiKey.trim();
+    const normalized = normalizeConversationMessages(messages);
+    bodyObj = {
+      system_instruction: { parts: [{ text: `${systemPrompt}${normalized.leadingContext}` }] },
+      contents: normalized.messages.map((m) => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }],
+      })),
+      ...(jsonMode ? { generationConfig: { responseMimeType: 'application/json' } } : {}),
+    };
+    mode = 'sse-gemini';
+  } else if (config.provider === 'claude') {
+    if (!config.apiKey.trim()) return { ok: false, reason: 'Chưa nhập Anthropic Claude API Key' };
+    url = 'https://api.anthropic.com/v1/messages';
+    headers['x-api-key'] = config.apiKey.trim();
+    headers['anthropic-version'] = '2023-06-01';
+    if (!hasNativeMacBridge()) {
+      headers['anthropic-dangerous-direct-browser-access'] = 'true';
+    }
+    const normalized = normalizeConversationMessages(messages);
+    bodyObj = {
+      model: config.model || 'claude-sonnet-4-6',
+      max_tokens: 2400,
+      temperature,
+      stream: true,
+      system: `${systemPrompt}${normalized.leadingContext}`,
+      messages: normalized.messages,
+    };
+    mode = 'sse-claude';
+  } else if (config.provider === 'ollama') {
+    const base = normalizeOllamaBase(config.ollamaUrl);
+    if (!base) return { ok: false, reason: 'Chưa cấu hình Ollama URL' };
+    url = `${base}/api/chat`;
+    bodyObj = {
+      model: config.model || 'llama3.2',
+      stream: true,
+      ...(jsonMode ? { format: 'json' } : {}),
+      messages: [{ role: 'system', content: systemPrompt }, ...messages],
+    };
+    mode = 'ndjson-ollama';
+  } else {
+    return { ok: false, reason: 'AI Provider không được hỗ trợ' };
+  }
+
+  let lineBuf = '';
+  let fullText = '';
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line) return;
+    if (mode === 'ndjson-ollama') {
+      try {
+        const obj = JSON.parse(line) as { message?: { content?: string } };
+        const delta = obj.message?.content ?? '';
+        if (delta) {
+          fullText += delta;
+          onToken(delta, fullText);
+        }
+      } catch {
+        // ignore partial/malformed line
+      }
+      return;
+    }
+
+    if (!line.startsWith('data:')) return;
+    const payloadStr = line.slice(5).trim();
+    if (!payloadStr || payloadStr === '[DONE]') return;
+    try {
+      const parsed = JSON.parse(payloadStr) as Record<string, unknown>;
+      let delta = '';
+      if (mode === 'sse-openai') {
+        const choices = parsed.choices as Array<{ delta?: { content?: string }; message?: { content?: string } }> | undefined;
+        delta = choices?.[0]?.delta?.content ?? choices?.[0]?.message?.content ?? '';
+      } else if (mode === 'sse-claude') {
+        const deltaObj = parsed.delta as { text?: string } | undefined;
+        if (parsed.type === 'content_block_delta' && typeof deltaObj?.text === 'string') {
+          delta = deltaObj.text;
+        }
+      } else if (mode === 'sse-gemini') {
+        const candidates = parsed.candidates as Array<{ content?: { parts?: Array<{ text?: string }> } }> | undefined;
+        delta = candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+      }
+      if (delta) {
+        fullText += delta;
+        onToken(delta, fullText);
+      }
+    } catch {
+      // ignore non-JSON SSE keepalive lines
+    }
+  };
+
+  const resp = await nativeHttpStreamRequest({
+    url,
+    method: 'POST',
+    headers,
+    body: JSON.stringify(bodyObj),
+    timeoutMs,
+    signal,
+    onChunk: (chunk) => {
+      lineBuf += chunk;
+      const lines = lineBuf.split(/\r?\n/);
+      lineBuf = lines.pop() ?? '';
+      for (const l of lines) processLine(l);
+    },
+  });
+
+  if (lineBuf.trim()) processLine(lineBuf);
+
+  if (resp.aborted) {
+    return { ok: false, aborted: true, reason: 'Đã dừng phản hồi AI' };
+  }
+  if (!resp.ok) {
+    return { ok: false, reason: resp.error || `${config.provider.toUpperCase()} HTTP ${resp.status}` };
+  }
+
+  // Handle providers/mocks that returned a single non-SSE JSON body instead of SSE chunks
+  if (!fullText && resp.text.trim()) {
+    const fallbackObj = parseJsonSafe<Record<string, unknown>>(resp.text);
+    const extracted =
+      (fallbackObj?.choices as Array<{ message?: { content?: string } }> | undefined)?.[0]?.message?.content ??
+      (fallbackObj?.content as Array<{ text?: string }> | undefined)?.[0]?.text ??
+      (fallbackObj?.candidates as Array<{ content?: { parts?: Array<{ text?: string }> } }> | undefined)?.[0]?.content?.parts?.[0]?.text ??
+      (fallbackObj?.message as { content?: string } | undefined)?.content ??
+      '';
+    if (extracted) {
+      fullText = extracted;
+      onToken(extracted, fullText);
+    }
+  }
+
+  return fullText
+    ? { ok: true, text: fullText }
+    : { ok: false, reason: `${config.provider.toUpperCase()} không trả về nội dung stream` };
 }
 
 export async function testAIConnection(config: AIConfig): Promise<AIConnectionTestResult> {
@@ -862,6 +1142,9 @@ export async function fetchAvailableAiModels(config: AIConfig): Promise<AIModelD
     url = 'https://api.anthropic.com/v1/models';
     headers['x-api-key'] = config.apiKey.trim();
     headers['anthropic-version'] = '2023-06-01';
+    if (!hasNativeMacBridge()) {
+      headers['anthropic-dangerous-direct-browser-access'] = 'true';
+    }
     label = 'Claude';
   } else {
     return { ok: false, models: [], message: 'AI Provider không được hỗ trợ' };
@@ -1204,6 +1487,8 @@ export async function generateTutorReply(params: {
   scenarioMissions?: Array<{ id: string; labelVi: string; checkKeywords: string[] }>;
   completedMissions?: string[];
   targetVocab?: string[];
+  onStreamToken?: (partialAiText: string) => void;
+  signal?: AbortSignal;
 }): Promise<TutorReply> {
   const {
     scenarioTitle,
@@ -1215,6 +1500,8 @@ export async function generateTutorReply(params: {
     scenarioMissions = [],
     completedMissions = [],
     targetVocab = [],
+    onStreamToken,
+    signal,
   } = params;
   const localCorrection = analyzeUtteranceLocally(userText);
 
@@ -1224,10 +1511,21 @@ export async function generateTutorReply(params: {
     : '';
 
   const recentHistory = history.slice(-8);
+  const remainingMissions = scenarioMissions.filter((m) => !completedMissions.includes(m.id));
+  const missionCtx =
+    remainingMissions.length > 0
+      ? ` Active uncompleted learner missions to guide toward: ${remainingMissions.map((m) => m.labelVi).join(' | ')}.`
+      : '';
+  const vocabCtx =
+    targetVocab.length > 0
+      ? ` Target scenario vocabulary to encourage: ${targetVocab.join(', ')}.`
+      : '';
   const systemPrompt =
-    `You are T-English AI Tutor in scenario "${scenarioTitle}" (${scenarioPrompt}). ` +
-    `Return strict JSON with keys: aiText, aiTextVi, corrected, c1Upgrade, explainVi, score (0-100). ` +
-    (activeMemory ? `Remind learner to reuse target word "${activeMemory.targetVocab}".` : '');
+    `You are T-English AI Tutor in scenario "${scenarioTitle}" (${scenarioPrompt}).` +
+    missionCtx +
+    vocabCtx +
+    ` Return strict JSON with keys: aiText (first key), aiTextVi, corrected, c1Upgrade, explainVi, score (integer 0-100).` +
+    (activeMemory ? ` Remind learner to reuse target word "${activeMemory.targetVocab}".` : '');
 
   let fallbackReason: string | undefined;
 
@@ -1240,17 +1538,63 @@ export async function generateTutorReply(params: {
       { role: 'user', content: userText },
     ];
 
-    const completion = await callAIJsonCompletion({
-      config,
-      systemPrompt,
-      messages,
-      temperature: 0.4,
-      timeoutMs: 15_000,
-    });
+    let completion: { ok: true; data: Record<string, unknown> } | { ok: false; reason: string };
+    if (onStreamToken) {
+      let lastEmitted = '';
+      const streamRes = await callAIStreamCompletion({
+        config,
+        systemPrompt,
+        messages,
+        temperature: 0.4,
+        timeoutMs: 25_000,
+        jsonMode: true,
+        signal,
+        onToken: (_delta, fullRaw) => {
+          const partial = extractStreamingJsonStringField(fullRaw, 'aiText');
+          if (partial && partial !== lastEmitted) {
+            lastEmitted = partial;
+            onStreamToken(partial);
+          }
+        },
+      });
+      if (streamRes.ok) {
+        const parsedStream = parseJsonSafe<Record<string, unknown>>(streamRes.text);
+        if (parsedStream) {
+          completion = { ok: true, data: parsedStream };
+        } else {
+          completion = {
+            ok: true,
+            data: { aiText: streamRes.text.trim() },
+          };
+        }
+      } else if (streamRes.aborted) {
+        completion = { ok: false, reason: streamRes.reason };
+      } else {
+        completion = await callAIJsonCompletion({
+          config,
+          systemPrompt,
+          messages,
+          temperature: 0.4,
+          timeoutMs: 15_000,
+        });
+      }
+    } else {
+      completion = await callAIJsonCompletion({
+        config,
+        systemPrompt,
+        messages,
+        temperature: 0.4,
+        timeoutMs: 15_000,
+      });
+    }
 
     if (completion.ok) {
       const parsed = completion.data;
       if (typeof parsed.aiText === 'string' && parsed.aiText.trim()) {
+        const safeScore =
+          typeof parsed.score === 'number' && Number.isFinite(parsed.score)
+            ? Math.min(100, Math.max(0, Math.round(parsed.score)))
+            : localCorrection.score;
         return {
           aiText: parsed.aiText,
           aiTextVi:
@@ -1271,7 +1615,7 @@ export async function generateTutorReply(params: {
               typeof parsed.explainVi === 'string' && parsed.explainVi.trim()
                 ? parsed.explainVi
                 : localCorrection.explainVi,
-            score: typeof parsed.score === 'number' ? parsed.score : localCorrection.score,
+            score: safeScore,
           },
           memoryTriggered: activeMemory?.targetVocab,
           source: 'live',

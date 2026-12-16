@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
-import type { FsrsCard } from '../../core/fsrs/fsrsEngine';
-import { speakBilingual, speakEnglish, stopSpeaking } from '../../core/phonetics/speechIO';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { isCardQueueEligible, type FsrsCard } from '../../core/fsrs/fsrsEngine';
+import { speakBilingual, speakEnglish, speakVietnamese, stopSpeaking } from '../../core/phonetics/speechIO';
 import { IconClock, IconHeadphones, IconPlay, IconRepeat, IconVolume } from '../icons/Icons';
 
 interface FloatingMiniDockProps {
@@ -14,47 +14,92 @@ export const FloatingMiniDock: React.FC<FloatingMiniDockProps> = ({
   onAddStudyMinutes,
   onShowToast,
 }) => {
-  const cardsRef = useRef(cards);
-  cardsRef.current = cards;
+  const eligibleCards = useMemo(() => {
+    const now = Date.now();
+    const eligible = cards.filter((c) => isCardQueueEligible(c, now));
+    const dueFirst = eligible.filter((c) => c.state === 'new' || c.due <= now);
+    const rest = eligible.filter((c) => c.state !== 'new' && c.due > now);
+    return [...dueFirst, ...rest];
+  }, [cards]);
+  const eligibleCardsRef = useRef(eligibleCards);
+  eligibleCardsRef.current = eligibleCards;
+
   const [secondsLeft, setSecondsLeft] = useState(25 * 60);
   const [timerRunning, setTimerRunning] = useState(false);
   const [audioLooping, setAudioLooping] = useState(false);
   const [bilingualLoop, setBilingualLoop] = useState(true);
+  const [commuteMode, setCommuteMode] = useState(false);
   const [loopIndex, setLoopIndex] = useState(0);
+  const wasLoopingRef = useRef(false);
 
+  // Pure countdown tick (zero side effects inside state updater)
   useEffect(() => {
     if (!timerRunning) return;
     const id = window.setInterval(() => {
-      setSecondsLeft((s) => {
-        if (s <= 1) {
-          setTimerRunning(false);
-          onAddStudyMinutes(25);
-          onShowToast('Hoàn thành phiên Pomodoro 25 phút (+25m & +250 XP)');
-          return 25 * 60;
-        }
-        return s - 1;
-      });
+      setSecondsLeft((s) => (s > 0 ? s - 1 : 0));
     }, 1000);
     return () => window.clearInterval(id);
-  }, [timerRunning, onAddStudyMinutes, onShowToast]);
+  }, [timerRunning]);
 
   useEffect(() => {
-    const currentCards = cardsRef.current;
-    if (!audioLooping || currentCards.length === 0) return;
+    if (!timerRunning || secondsLeft > 0) return;
+    setTimerRunning(false);
+    setSecondsLeft(25 * 60);
+    onAddStudyMinutes(25);
+    onShowToast('Hoàn thành phiên Pomodoro 25 phút (+25m & +250 XP)');
+  }, [timerRunning, secondsLeft, onAddStudyMinutes, onShowToast]);
+
+  // Hands-free FSRS Audio Loop & Bilingual Audio Commute Mode (EN word -> pause -> EN example -> VI meaning -> auto-advance)
+  useEffect(() => {
+    const currentCards = eligibleCardsRef.current;
+    if (!audioLooping || currentCards.length === 0) {
+      if (wasLoopingRef.current) {
+        wasLoopingRef.current = false;
+        stopSpeaking();
+      }
+      return;
+    }
+    wasLoopingRef.current = true;
     const card = currentCards[loopIndex % currentCards.length];
     let cancelled = false;
-    let nextTimer: number | undefined;
+    const timers: number[] = [];
+
+    const after = (ms: number, fn: () => void) => {
+      const t = window.setTimeout(() => {
+        if (!cancelled) fn();
+      }, ms);
+      timers.push(t);
+    };
 
     const cleanSentence = card.clozeSentence.replace(/\{\{|\}\}/g, '');
     const scheduleNext = () => {
-      if (!cancelled) {
-        nextTimer = window.setTimeout(() => {
-          if (!cancelled) setLoopIndex((i) => i + 1);
-        }, 900);
-      }
+      after(commuteMode ? 1200 : 900, () => {
+        setLoopIndex((i) => i + 1);
+      });
     };
 
-    if (bilingualLoop) {
+    if (commuteMode) {
+      // Bilingual Audio Commute Sequence: EN word -> 650ms pause -> EN example -> 500ms pause -> VI meaning -> auto-advance
+      speakEnglish(card.word, {
+        rate: 0.92,
+        onEnd: () => {
+          if (cancelled) return;
+          after(650, () => {
+            speakEnglish(cleanSentence, {
+              rate: 0.94,
+              onEnd: () => {
+                if (cancelled) return;
+                after(500, () => {
+                  speakVietnamese(card.meaningVi, {
+                    onEnd: scheduleNext,
+                  });
+                });
+              },
+            });
+          });
+        },
+      });
+    } else if (bilingualLoop) {
       speakBilingual(`${card.word}. ${cleanSentence}`, card.meaningVi, {
         rate: 0.94,
         onEnd: scheduleNext,
@@ -68,14 +113,16 @@ export const FloatingMiniDock: React.FC<FloatingMiniDockProps> = ({
 
     return () => {
       cancelled = true;
-      window.clearTimeout(nextTimer);
-      stopSpeaking();
+      timers.forEach((t) => window.clearTimeout(t));
+      if (wasLoopingRef.current) {
+        stopSpeaking();
+      }
     };
-  }, [audioLooping, bilingualLoop, loopIndex]);
+  }, [audioLooping, bilingualLoop, commuteMode, loopIndex]);
 
   const mm = String(Math.floor(secondsLeft / 60)).padStart(2, '0');
   const ss = String(secondsLeft % 60).padStart(2, '0');
-  const currentCard = cards[loopIndex % Math.max(1, cards.length)];
+  const currentCard = eligibleCards[loopIndex % Math.max(1, eligibleCards.length)];
 
   return (
     <div className="floating-mini-dock hide-mobile">
@@ -94,14 +141,31 @@ export const FloatingMiniDock: React.FC<FloatingMiniDockProps> = ({
       <button
         type="button"
         className={`gb sm ${audioLooping ? 'hl' : ''}`}
+        disabled={eligibleCards.length === 0}
         onClick={() => {
           if (audioLooping) stopSpeaking();
           setAudioLooping((v) => !v);
         }}
-        title="Nghe lặp thụ động từ vựng FSRS"
+        title={commuteMode ? 'Nghe rảnh tay Commute (Từ EN → Câu ví dụ → Nghĩa VI)' : 'Nghe lặp thụ động từ vựng FSRS'}
       >
         {audioLooping ? <IconRepeat size={12} /> : <IconPlay size={12} />}
-        <span>{audioLooping && currentCard ? currentCard.word : 'Audio Loop'}</span>
+        <span>{audioLooping && currentCard ? currentCard.word : commuteMode ? 'Commute' : 'Audio Loop'}</span>
+      </button>
+
+      <button
+        type="button"
+        className={`gb sm ${commuteMode ? 'hl' : ''}`}
+        onClick={() => {
+          const next = !commuteMode;
+          setCommuteMode(next);
+          if (next) {
+            setBilingualLoop(true);
+            onShowToast('Chế độ Bilingual Audio Commute: Từ EN → Nghỉ → Ví dụ EN → Nghĩa VI → Tự chuyển');
+          }
+        }}
+        title="Bật/tắt Chế độ Audio Commute song ngữ (EN từ → nghỉ → EN ví dụ → VI nghĩa)"
+      >
+        <span>Commute</span>
       </button>
 
       <button
@@ -120,6 +184,7 @@ export const FloatingMiniDock: React.FC<FloatingMiniDockProps> = ({
           className="ib sm"
           onClick={() => speakEnglish(currentCard.word)}
           title="Đọc từ hiện tại"
+          aria-label={`Đọc từ ${currentCard.word}`}
         >
           <IconVolume size={13} />
         </button>

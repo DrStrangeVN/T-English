@@ -1,7 +1,7 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import type { NavTab } from '../../App';
 import type { SpeechEngine, ThemeMode, ViewportPreview } from '../../core/storage/db';
-import type { SpeechRuntimeState } from '../../core/phonetics/speechIO';
+import { subscribeSpeechState, type SpeechRuntimeState } from '../../core/phonetics/speechIO';
 import {
   IconBell,
   IconBellRing,
@@ -54,7 +54,18 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   vocabNotifyEnabled = false,
   onTriggerVocabNotify,
 }) => {
-  const isSpeaking = speechRuntime && speechRuntime.status !== 'idle';
+  const [internalSpeech, setInternalSpeech] = useState<SpeechRuntimeState>({
+    status: 'idle',
+    text: '',
+    lang: 'en-US',
+    engineUsed: 'system',
+  });
+  useEffect(() => {
+    if (speechRuntime) return;
+    return subscribeSpeechState(setInternalSpeech);
+  }, [speechRuntime]);
+  const activeSpeech = speechRuntime ?? internalSpeech;
+  const isSpeaking = activeSpeech.status !== 'idle';
   const ttsLabel =
     ttsEngine === 'hybrid'
       ? 'Hybrid EN+VieNeu'
@@ -93,7 +104,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
             title="Dừng phát giọng đọc hiện tại"
           >
             <span className="audio-dot" />
-            <span>{speechRuntime.status === 'loading' ? 'Đang tạo giọng...' : 'Đang đọc'}</span>
+            <span>{activeSpeech.status === 'loading' ? 'Đang tạo giọng...' : 'Đang đọc'}</span>
             <IconStop size={11} />
           </button>
         )}

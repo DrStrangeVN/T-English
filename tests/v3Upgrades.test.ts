@@ -413,8 +413,12 @@ static void check(BOOL condition, const char *message) {
 }
 int main() {
   @autoreleasepool {
-    for (NSString *host in @[@"127.0.0.1", @"localhost", @"[::1]", @"100.64.0.0", @"100.127.255.255", @"api.openai.com", @"generativelanguage.googleapis.com"]) {
-      check(IsAllowedNativeURL([NSURL URLWithString:[@"http://" stringByAppendingString:host]]), "allowlisted host rejected");
+    for (NSString *host in @[@"127.0.0.1", @"localhost", @"[::1]", @"100.64.0.0", @"100.127.255.255"]) {
+      check(IsAllowedNativeURL([NSURL URLWithString:[@"http://" stringByAppendingString:host]]), "allowlisted local/tailscale host rejected");
+    }
+    for (NSString *host in @[@"api.openai.com", @"generativelanguage.googleapis.com", @"api.anthropic.com"]) {
+      check(IsAllowedNativeURL([NSURL URLWithString:[@"https://" stringByAppendingString:host]]), "allowlisted https cloud host rejected");
+      check(!IsAllowedNativeURL([NSURL URLWithString:[@"http://" stringByAppendingString:host]]), "insecure http cloud host accepted");
     }
     for (NSString *url in @[@"https://evil.test", @"https://api.openai.com.evil.test", @"http://100.63.255.255", @"http://100.128.0.0", @"http://192.168.1.1", @"file:///etc/passwd", @"http://user:password@localhost", @"http://127.0.0.2"]) {
       check(!IsAllowedNativeURL([NSURL URLWithString:url]), "forbidden host accepted");

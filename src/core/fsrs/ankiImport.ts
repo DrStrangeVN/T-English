@@ -14,6 +14,7 @@ export interface AnkiImportedCard {
   meaningEn: string;
   clozeSentence: string;
   translationVi: string;
+  nuance: string;
   collocations: string[];
   mnemonic: string;
   deck: string;
@@ -226,6 +227,8 @@ export function parseAnkiCsvOrTsv(
         `Gắn "${word}" với ngữ cảnh: ${clozeSentence.replace(/\{\{|\}\}/g, '')}`;
       const deck = idx('deck', 8) || defaultDeck;
       const cefr = normalizeCefr(idx('cefr', 9));
+      const translationVi = idx('translation_vi', 10) || meaningVi;
+      const nuance = idx('nuance', 11) || 'Thẻ được nhập từ bộ Anki CSV.';
 
       cards.push({
         word,
@@ -234,7 +237,8 @@ export function parseAnkiCsvOrTsv(
         meaningVi,
         meaningEn,
         clozeSentence,
-        translationVi: meaningVi,
+        translationVi,
+        nuance,
         collocations,
         mnemonic,
         deck,
@@ -276,6 +280,7 @@ export function parseAnkiCsvOrTsv(
         meaningEn: lex?.meaningEn ?? `Imported from Anki: ${word}`,
         clozeSentence,
         translationVi: meaningVi,
+        nuance: 'Thẻ được nhập từ Anki TSV/CSV.',
         collocations: lex ? [lex.collocation] : [`${word} in context`],
         mnemonic: `Gắn "${word}" với ngữ cảnh: ${clozeSentence.replace(/\{\{|\}\}/g, '')}`,
         deck,

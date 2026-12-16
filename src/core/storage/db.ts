@@ -74,6 +74,7 @@ export interface AppSettings {
   glass: GlassIntensity;
   reduceTransparency: boolean;
   soundEffectsEnabled: boolean;
+  globalHotkeyEnabled?: boolean;
   desiredRetention: number;
   dailyGoalMinutes: number;
   aiConfig: AIConfig;
@@ -299,12 +300,13 @@ export function createDefaultState(): TEnglishState {
       glass: 'balanced',
       reduceTransparency: false,
       soundEffectsEnabled: true,
+      globalHotkeyEnabled: true,
       desiredRetention: 0.9,
       dailyGoalMinutes: 25,
       aiConfig: {
         provider: 'builtin',
         apiKey: '',
-        model: 'gpt-4o-mini',
+        model: 'gpt-4.1-mini',
         ollamaUrl: 'http://127.0.0.1:11434',
         baseUrl: 'http://127.0.0.1:24180/v1',
       },
@@ -517,7 +519,19 @@ export async function saveState(state: TEnglishState): Promise<boolean> {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (raw && JSON.parse(raw).updatedAt > snapshot.updatedAt) return true;
+      if (raw) {
+        let existingUpdatedAt = 0;
+        try {
+          const parsedExisting = JSON.parse(raw) as { updatedAt?: unknown };
+          if (parsedExisting && typeof parsedExisting === 'object' && Number.isFinite(parsedExisting.updatedAt)) {
+            existingUpdatedAt = Number(parsedExisting.updatedAt);
+          }
+        } catch {
+          // Corrupted localStorage JSON — proceed to overwrite & self-heal
+          existingUpdatedAt = 0;
+        }
+        if (existingUpdatedAt > snapshot.updatedAt) return true;
+      }
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
       localSaved = true;
     }
@@ -546,6 +560,23 @@ export function exportStateBackup(state: TEnglishState, includeSecrets = false):
   return JSON.stringify({ version: 3, exportedAt: new Date().toISOString(), data: sanitized }, null, 2);
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isSafeHttpOrEmptyUrl(value: unknown): boolean {
+  if (value === undefined || value === null || value === '') return true;
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export function importStateBackup(rawJson: string): TEnglishState {
   const parsed = JSON.parse(rawJson) as { version?: number; data?: Partial<TEnglishState> } | Partial<TEnglishState>;
   const candidate =
@@ -553,21 +584,32 @@ export function importStateBackup(rawJson: string): TEnglishState {
       ? parsed.data
       : (parsed as Partial<TEnglishState>);
 
-  if (!candidate || typeof candidate !== 'object' || !Array.isArray(candidate.cards)) {
+  if (!isPlainObject(candidate) || !Array.isArray(candidate.cards)) {
     throw new Error('Tệp backup JSON không hợp lệ hoặc thiếu danh sách thẻ FSRS.');
   }
   const stats = candidate.stats;
   const notifications = candidate.settings?.vocabNotifications;
+  const aiCfg = candidate.settings?.aiConfig;
+  const ttsCfg = candidate.settings?.ttsConfig;
   const invalidNumbers = (values: unknown[]) => values.some((n) => n !== undefined && !Number.isFinite(n));
   if (invalidNumbers([stats?.immersionMinutes, stats?.dailyMinutesDone, stats?.typingWpmBest, stats?.xpTotal,
+      stats?.streakFreezesLeft,
       candidate.settings?.desiredRetention, candidate.settings?.dailyGoalMinutes, notifications?.intervalMinutes,
       notifications?.dailyCap, notifications?.quietStartHour, notifications?.quietEndHour]) ||
+      (stats?.streakFreezesLeft !== undefined && (stats.streakFreezesLeft < 0 || stats.streakFreezesLeft > 14)) ||
       [stats?.completedDailySteps, stats?.completedUnitIds].some((list) =>
         list !== undefined && (!Array.isArray(list) || list.some((id) => typeof id !== 'string'))) ||
       [stats?.pronunciationScores, stats?.dictationScores, stats?.writingBandHistory].some((list) =>
         list !== undefined && (!Array.isArray(list) || invalidNumbers(list))) ||
+      (stats?.speakingMetricsHistory !== undefined && (!Array.isArray(stats.speakingMetricsHistory) ||
+        stats.speakingMetricsHistory.some((m) =>
+          !isPlainObject(m) || typeof m.date !== 'string' ||
+          ![m.wpm, m.fillerRate, m.overallBand].every(Number.isFinite)))) ||
       [stats?.dailyActivityLog, stats?.phonemeMastery, stats?.wordFamiliarity].some((map) =>
-        map !== undefined && (!map || typeof map !== 'object' || Array.isArray(map) || invalidNumbers(Object.values(map))))) {
+        map !== undefined && (!isPlainObject(map) || invalidNumbers(Object.values(map)))) ||
+      !isSafeHttpOrEmptyUrl(aiCfg?.baseUrl) ||
+      !isSafeHttpOrEmptyUrl(aiCfg?.ollamaUrl) ||
+      !isSafeHttpOrEmptyUrl(ttsCfg?.vieneuUrl)) {
     throw new Error('Tiến độ hoặc cài đặt học không hợp lệ.');
   }
   const ids = new Set<string>();
@@ -583,12 +625,32 @@ export function importStateBackup(rawJson: string): TEnglishState {
     }
     ids.add(card.id);
   }
-  if (candidate.reviewHistory?.some((r) => !r || !Number.isFinite(r.reviewedAt) || ![1,2,3,4].includes(r.rating)) ||
-      candidate.notificationHistory?.some((n) => !n || !Number.isFinite(n.notifiedAt)) ||
-      candidate.customArticles?.some((a) => !a || !Array.isArray(a.sentences) || !Array.isArray(a.vocabPreview)) ||
-      candidate.customScenarios?.some((s) => !s || !Array.isArray(s.missions) || !Array.isArray(s.targetVocab)) ||
-      Object.values(candidate.tutorSessions ?? {}).some((s) => !s || !Array.isArray(s.turns) || !Array.isArray(s.completedMissions)) ||
-      Object.values(candidate.writingDrafts ?? {}).some((d) => typeof d !== 'string')) {
+  if ((candidate.memoryLedger !== undefined && (!Array.isArray(candidate.memoryLedger) ||
+        candidate.memoryLedger.some((m) =>
+          !isPlainObject(m) ||
+          ![m.id, m.mistakePattern, m.targetVocab, m.userGoal].every((s) => typeof s === 'string') ||
+          !Number.isFinite(m.lastPracticedAt) ||
+          typeof m.resolved !== 'boolean'))) ||
+      (candidate.writingDrafts !== undefined && (!isPlainObject(candidate.writingDrafts) ||
+        Object.values(candidate.writingDrafts).some((d) => typeof d !== 'string'))) ||
+      (candidate.writingHistory !== undefined && (!isPlainObject(candidate.writingHistory) ||
+        Object.values(candidate.writingHistory).some((list) =>
+          !Array.isArray(list) ||
+          list.some((snap) =>
+            !isPlainObject(snap) ||
+            typeof snap.id !== 'string' ||
+            typeof snap.text !== 'string' ||
+            ![snap.timestamp, snap.overallBand, snap.wordCount].every(Number.isFinite))))) ||
+      (candidate.tutorSessions !== undefined && (!isPlainObject(candidate.tutorSessions) ||
+        Object.values(candidate.tutorSessions).some((s) => !isPlainObject(s) || !Array.isArray(s.turns) || !Array.isArray(s.completedMissions)))) ||
+      (candidate.reviewHistory !== undefined && (!Array.isArray(candidate.reviewHistory) ||
+        candidate.reviewHistory.some((r) => !isPlainObject(r) || !Number.isFinite(r.reviewedAt) || ![1,2,3,4].includes(r.rating)))) ||
+      (candidate.notificationHistory !== undefined && (!Array.isArray(candidate.notificationHistory) ||
+        candidate.notificationHistory.some((n) => !isPlainObject(n) || !Number.isFinite(n.notifiedAt)))) ||
+      (candidate.customArticles !== undefined && (!Array.isArray(candidate.customArticles) ||
+        candidate.customArticles.some((a) => !isPlainObject(a) || !Array.isArray(a.sentences) || !Array.isArray(a.vocabPreview)))) ||
+      (candidate.customScenarios !== undefined && (!Array.isArray(candidate.customScenarios) ||
+        candidate.customScenarios.some((s) => !isPlainObject(s) || !Array.isArray(s.missions) || !Array.isArray(s.targetVocab))))) {
     throw new Error('Lịch sử học hoặc nội dung tùy chỉnh không hợp lệ.');
   }
   return hydrateState(candidate);

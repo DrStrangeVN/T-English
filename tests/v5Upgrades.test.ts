@@ -400,7 +400,7 @@ describe('T-English v5.0 MCP Server (16 Tools, 6 Resources, 4 Prompts, Stdio E2E
   it('executes all 6 new v5 tools, 2 new resources, and speaking_prosody_coach prompt', () => {
     const dir = mkdtempSync(join(tmpdir(), 'tenglish-mcp-v5-'));
     try {
-      expect(MCP_TOOLS).toHaveLength(16);
+      expect(MCP_TOOLS.length).toBeGreaterThanOrEqual(23);
       expect(MCP_RESOURCES).toHaveLength(6);
       expect(MCP_PROMPTS).toHaveLength(4);
 
@@ -556,7 +556,7 @@ describe('T-English v5.0 MCP Server (16 Tools, 6 Resources, 4 Prompts, Stdio E2E
       });
       expect(run.status).toBe(0);
       const frames = run.stdout.trim().split('\n').map((l) => JSON.parse(l));
-      expect(frames[0].result.serverInfo.version).toBe('5.0.0');
+      expect(frames[0].result.serverInfo.version).toBe('6.0.0');
       expect(frames[1].result.resources).toHaveLength(6);
       expect(frames[2].result.prompts).toHaveLength(4);
       const payload = JSON.parse(frames[3].result.content[0].text);

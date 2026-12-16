@@ -12,7 +12,7 @@ import { mapScoreToIeltsBand } from '../../core/phonetics/ipaScorer';
 import type { SavedChatTurn, SavedTutorSession } from '../../core/storage/db';
 import { speakEnglish, speakVietnamese, startSpeechCapture, triggerHaptic, type SpeechRecognitionSession } from '../../core/phonetics/speechIO';
 import { playErrorSound, playSuccessSound } from '../../core/phonetics/soundEffects';
-import { IconCheck, IconMic, IconPlus, IconSend, IconSparkles, IconVolume } from '../icons/Icons';
+import { IconCheck, IconMic, IconPlus, IconSend, IconSparkles, IconStop, IconVolume, IconX } from '../icons/Icons';
 
 interface AITutorViewProps {
   aiConfig: AIConfig;
@@ -20,7 +20,11 @@ interface AITutorViewProps {
   savedSessions: Record<string, SavedTutorSession>;
   customScenarios?: RoleplayScenario[];
   initialTopicPrompt?: string | null;
+  onConsumeTopicPrompt?: () => void;
   onAddCustomScenario?: (scenario: RoleplayScenario) => void;
+  onDeleteCustomScenario?: (scenarioId: string) => void;
+  onResolveLedgerItem?: (id: string) => void;
+  onDeleteLedgerItem?: (id: string) => void;
   onSaveSession: (scenarioId: string, session: SavedTutorSession) => void;
   onTutorOutcome: (payload: { usedText: string; detectedMistakePattern?: string }) => void;
   onSaveWordToFsrs: (word: string, contextSentence: string) => void;
@@ -48,7 +52,11 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   savedSessions,
   customScenarios = [],
   initialTopicPrompt,
+  onConsumeTopicPrompt,
   onAddCustomScenario,
+  onDeleteCustomScenario,
+  onResolveLedgerItem,
+  onDeleteLedgerItem,
   onSaveSession,
   onTutorOutcome,
   onSaveWordToFsrs,
@@ -56,6 +64,7 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   onShowToast,
 }) => {
   const allScenarios = [...customScenarios, ...ROLEPLAY_SCENARIOS];
+  const customScenarioIds = useMemo(() => new Set(customScenarios.map((s) => s.id)), [customScenarios]);
   const [tutorMode, setTutorMode] = useState<'roleplay' | 'drills'>('roleplay');
   const [scenario, setScenario] = useState<RoleplayScenario>(allScenarios[0]);
   const [showCustomBuilder, setShowCustomBuilder] = useState(false);
@@ -69,6 +78,7 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
 
   const [draft, setDraft] = useState('');
   const [loading, setLoading] = useState(false);
+  const [streamingAiText, setStreamingAiText] = useState('');
   const [expandedExplainId, setExpandedExplainId] = useState<string | null>(null);
   const [showScorecard, setShowScorecard] = useState(false);
 
@@ -86,10 +96,17 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   const [drillFeedback, setDrillFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
 
   const recognitionRef = useRef<SpeechRecognitionSession | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   const sendSeqRef = useRef(0);
   const activeScenarioIdRef = useRef(scenario.id);
   activeScenarioIdRef.current = scenario.id;
+  const scenarioRef = useRef(scenario);
+  scenarioRef.current = scenario;
+  const currentSessionRef = useRef(currentSession);
+  currentSessionRef.current = currentSession;
+  const handleSendRef = useRef<(overrideText?: string) => Promise<void>>(async () => undefined);
+  const handleVoiceMicRef = useRef<() => void>(() => undefined);
 
   const [listening, setListening] = useState(false);
   const [handsFreeCall, setHandsFreeCall] = useState(false);
@@ -103,6 +120,8 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     return () => {
       mountedRef.current = false;
       sendSeqRef.current += 1;
+      streamAbortRef.current?.abort();
+      streamAbortRef.current = null;
       recognitionRef.current?.stop();
       recognitionRef.current = null;
     };
@@ -111,8 +130,9 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
   useEffect(() => {
     if (initialTopicPrompt) {
       setDraft(initialTopicPrompt);
+      onConsumeTopicPrompt?.();
     }
-  }, [initialTopicPrompt]);
+  }, [initialTopicPrompt, onConsumeTopicPrompt]);
 
   useEffect(() => {
     if (!timerRunning) return;
@@ -122,9 +142,19 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     return () => window.clearInterval(id);
   }, [timerRunning]);
 
+  useEffect(() => {
+    if (timerRunning && ieltsSeconds === 0) {
+      setTimerRunning(false);
+      onShowToast('Hết giờ đồng hồ IELTS Part 2 (00:00)!');
+    }
+  }, [timerRunning, ieltsSeconds, onShowToast]);
+
   const handleSelectScenario = (sc: RoleplayScenario) => {
     sendSeqRef.current += 1;
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
     setLoading(false);
+    setStreamingAiText('');
     setScenario(sc);
     setExpandedExplainId(null);
     setShowScorecard(false);
@@ -134,7 +164,10 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
 
   const handleResetScenario = () => {
     sendSeqRef.current += 1;
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
     setLoading(false);
+    setStreamingAiText('');
     onSaveSession(scenario.id, defaultSessionFor(scenario));
     setExpandedExplainId(null);
     setShowScorecard(false);
@@ -158,7 +191,7 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
         setListening(false);
         setDraft(txt);
         if (handsFreeRef.current && txt.trim()) {
-          void handleSend(txt);
+          void handleSendRef.current(txt);
         }
       },
       onError: (err) => {
@@ -174,18 +207,25 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     });
     if (!recognitionRef.current) setListening(false);
   };
+  handleVoiceMicRef.current = handleVoiceMic;
 
   const handleSend = async (overrideText?: string) => {
     const content = (overrideText ?? draft).trim();
     if (!content || loading) return;
 
     const requestSeq = ++sendSeqRef.current;
-    const capturedScenario = scenario;
-    const capturedTurns = turns;
-    const capturedMissions = completedMissions;
+    const capturedScenario = scenarioRef.current;
+    const latestSession = currentSessionRef.current;
+    const capturedTurns = latestSession.turns;
+    const capturedMissions = latestSession.completedMissions;
+
+    streamAbortRef.current?.abort();
+    const abortCtrl = new AbortController();
+    streamAbortRef.current = abortCtrl;
 
     setDraft('');
     setLoading(true);
+    setStreamingAiText('');
     const userTurnId = `u-${Date.now()}`;
 
     const lowerContent = content.toLowerCase();
@@ -216,11 +256,21 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
       scenarioMissions: capturedScenario.missions,
       completedMissions: updatedMissions,
       targetVocab: capturedScenario.targetVocab,
+      signal: abortCtrl.signal,
+      onStreamToken: (partial) => {
+        if (mountedRef.current && requestSeq === sendSeqRef.current) {
+          setStreamingAiText(partial);
+        }
+      },
     });
 
     if (!mountedRef.current || requestSeq !== sendSeqRef.current || activeScenarioIdRef.current !== capturedScenario.id) {
       return;
     }
+    if (streamAbortRef.current === abortCtrl) {
+      streamAbortRef.current = null;
+    }
+    setStreamingAiText('');
 
     if (reply.source === 'fallback' && reply.fallbackReason) {
       onShowToast(`AI fallback (${reply.fallbackReason})`);
@@ -243,10 +293,12 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
       fallbackReason: reply.fallbackReason,
     };
 
-    onSaveSession(capturedScenario.id, {
+    const nextSession: SavedTutorSession = {
       turns: [...capturedTurns, userTurn, aiTurn].slice(-30),
       completedMissions: updatedMissions,
-    });
+    };
+    currentSessionRef.current = nextSession;
+    onSaveSession(capturedScenario.id, nextSession);
     onTutorOutcome({
       usedText: content,
       detectedMistakePattern: reply.correction.detectedMistakePattern,
@@ -257,12 +309,13 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     speakEnglish(reply.aiText, {
       onEnd: () => {
         if (mountedRef.current && handsFreeRef.current && activeScenarioIdRef.current === capturedScenario.id) {
-          handleVoiceMic();
+          handleVoiceMicRef.current();
         }
       },
     });
     triggerHaptic('light');
   };
+  handleSendRef.current = handleSend;
 
   const handleRunRescue = async () => {
     if (!rescueInput.trim() || rescueLoading) return;
@@ -307,7 +360,7 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
     const clean = drillInput.trim().toLowerCase();
     if (!clean) return;
     const hits = activeDrillStep.requiredChunks.filter((chunk) => clean.includes(chunk.toLowerCase()));
-    const passed = hits.length >= Math.max(1, activeDrillStep.requiredChunks.length - (drillStepIdx === 2 ? 0 : 0)) && clean.split(/\s+/).length >= 4;
+    const passed = hits.length >= Math.max(1, activeDrillStep.requiredChunks.length) && clean.split(/\s+/).length >= 4;
     if (passed) {
       playSuccessSound();
       setDrillCombo((c) => c + 1);
@@ -442,7 +495,7 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
                     return;
                   }
                   setListening(true);
-                  recognitionRef.current = startSpeechCapture({
+                  const session = startSpeechCapture({
                     onInterim: (txt) => { if (mountedRef.current) setDrillInput(txt); },
                     onFinal: (txt) => {
                       if (!mountedRef.current) return;
@@ -451,11 +504,19 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
                       recognitionRef.current = null;
                     },
                     onError: (e) => {
-                      if (mountedRef.current) onShowToast(`Voice: ${e}`);
-                      setListening(false);
+                      recognitionRef.current = null;
+                      if (mountedRef.current) {
+                        onShowToast(`Voice: ${e}`);
+                        setListening(false);
+                      }
                     },
-                    onEnd: () => { if (mountedRef.current) setListening(false); },
+                    onEnd: () => {
+                      recognitionRef.current = null;
+                      if (mountedRef.current) setListening(false);
+                    },
                   });
+                  recognitionRef.current = session;
+                  if (!session) setListening(false);
                 }}
               >
                 <IconMic size={15} />
@@ -915,6 +976,39 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
               )}
             </div>
           ))}
+          {loading && streamingAiText && (
+            <div
+              style={{
+                alignSelf: 'flex-start',
+                maxWidth: '92%',
+                padding: '10px 13px',
+                borderRadius: 13,
+                border: '1px solid var(--cyan)',
+                background: 'var(--raised)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 4 }}>
+                <span style={{ fontSize: 10.5, fontWeight: 650, color: 'var(--cyan)' }}>
+                  {scenario.roleAi} · Đang phản hồi trực tiếp...
+                </span>
+                <button
+                  type="button"
+                  className="gb sm"
+                  onClick={() => {
+                    streamAbortRef.current?.abort();
+                    streamAbortRef.current = null;
+                    sendSeqRef.current += 1;
+                    setLoading(false);
+                    setStreamingAiText('');
+                  }}
+                >
+                  <IconStop size={11} />
+                  <span>Dừng</span>
+                </button>
+              </div>
+              <div style={{ fontSize: 13 }}>{streamingAiText}</div>
+            </div>
+          )}
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, borderTop: '1px solid var(--line)', paddingTop: 10 }}>
@@ -1082,31 +1176,59 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
               .filter((sc) => scenarioFilter === 'All' || sc.category === scenarioFilter)
               .map((sc) => {
               const active = sc.id === scenario.id;
+              const isCustom = customScenarioIds.has(sc.id);
               return (
-                <button
+                <div
                   key={sc.id}
-                  type="button"
-                  onClick={() => handleSelectScenario(sc)}
                   style={{
-                    textAlign: 'left',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
                     padding: '9px 11px',
                     borderRadius: 11,
                     border: `1px solid ${active ? 'var(--cyan)' : 'var(--line)'}`,
                     background: active ? 'var(--sel)' : 'var(--raised)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
                   }}
                 >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontWeight: 620, fontSize: 12.5 }}>{sc.title}</div>
-                    <div style={{ fontSize: 11, color: 'var(--muted)' }}>
-                      {sc.category} · {sc.roleAi}
+                  <button
+                    type="button"
+                    onClick={() => handleSelectScenario(sc)}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      textAlign: 'left',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 620, fontSize: 12.5 }}>{sc.title}</div>
+                      <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+                        {sc.category} · {sc.roleAi}
+                      </div>
                     </div>
-                  </div>
-                  <span className="tag">{sc.level}</span>
-                </button>
+                    <span className="tag">{sc.level}</span>
+                  </button>
+                  {isCustom && onDeleteCustomScenario && (
+                    <button
+                      type="button"
+                      className="ib sm"
+                      aria-label={`Xóa kịch bản ${sc.title}`}
+                      title="Xóa kịch bản tự tạo"
+                      onClick={() => {
+                        onDeleteCustomScenario(sc.id);
+                        if (active) {
+                          const nextSc = ROLEPLAY_SCENARIOS[0];
+                          if (nextSc) handleSelectScenario(nextSc);
+                        }
+                      }}
+                    >
+                      <IconX size={12} />
+                    </button>
+                  )}
+                </div>
               );
             })}
           </div>
@@ -1117,33 +1239,62 @@ export const AITutorView: React.FC<AITutorViewProps> = ({
             <div>
               <b>AI Long-Term Memory Ledger</b>
               <div style={{ fontSize: 11, color: 'var(--muted)' }}>
-                Tự động ghi nhận lỗi sai &amp; đánh dấu hoàn thành khi bạn dùng đúng từ
+                Tự động ghi nhận lỗi sai &amp; cho phép đánh dấu hoặc xóa trực tiếp
               </div>
             </div>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {memoryLedger.map((m) => (
-              <div
-                key={m.id}
-                style={{
-                  padding: '9px 11px',
-                  borderRadius: 10,
-                  border: '1px solid var(--line)',
-                  background: 'var(--raised)',
-                }}
-              >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontWeight: 620, fontSize: 12 }}>Mục tiêu: {m.targetVocab}</span>
-                  <span className="tag" style={{ color: m.resolved ? 'var(--green)' : 'var(--amber)' }}>
-                    {m.resolved ? 'Đã khắc phục' : 'Đang theo dõi'}
-                  </span>
-                </div>
-                <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 3 }}>
-                  Mẫu lỗi cần tránh: <span className="mono">{m.mistakePattern}</span>
-                </div>
-                <div style={{ fontSize: 10.5, color: 'var(--dim)', marginTop: 2 }}>{m.userGoal}</div>
+            {memoryLedger.length === 0 ? (
+              <div style={{ fontSize: 12, color: 'var(--muted)' }}>
+                Chưa có mục lỗi nào trong Memory Ledger.
               </div>
-            ))}
+            ) : (
+              memoryLedger.map((m) => (
+                <div
+                  key={m.id}
+                  style={{
+                    padding: '9px 11px',
+                    borderRadius: 10,
+                    border: '1px solid var(--line)',
+                    background: 'var(--raised)',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span style={{ fontWeight: 620, fontSize: 12 }}>Mục tiêu: {m.targetVocab}</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                      <span className="tag" style={{ color: m.resolved ? 'var(--green)' : 'var(--amber)' }}>
+                        {m.resolved ? 'Đã khắc phục' : 'Đang theo dõi'}
+                      </span>
+                      {!m.resolved && onResolveLedgerItem && (
+                        <button
+                          type="button"
+                          className="gb sm"
+                          aria-label={`Đánh dấu đã khắc phục ${m.mistakePattern}`}
+                          onClick={() => onResolveLedgerItem(m.id)}
+                        >
+                          <IconCheck size={11} />
+                        </button>
+                      )}
+                      {onDeleteLedgerItem && (
+                        <button
+                          type="button"
+                          className="ib sm"
+                          aria-label={`Xóa mục ${m.mistakePattern}`}
+                          title="Xóa khỏi Memory Ledger"
+                          onClick={() => onDeleteLedgerItem(m.id)}
+                        >
+                          <IconX size={12} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 3 }}>
+                    Mẫu lỗi cần tránh: <span className="mono">{m.mistakePattern}</span>
+                  </div>
+                  <div style={{ fontSize: 10.5, color: 'var(--dim)', marginTop: 2 }}>{m.userGoal}</div>
+                </div>
+              ))
+            )}
           </div>
         </div>
       </div>

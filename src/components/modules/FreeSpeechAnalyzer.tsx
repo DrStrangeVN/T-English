@@ -3,7 +3,9 @@ import {
   analyzeSpokenProsody,
   type SpokenProsodyReport,
 } from '../../core/phonetics/speechMetrics';
+import { estimatePitchHz } from '../../core/phonetics/ipaScorer';
 import {
+  hasNativeMacBridge,
   startSpeechCapture,
   triggerHaptic,
   type SpeechRecognitionSession,
@@ -84,11 +86,20 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
   const [transcript, setTranscript] = useState('');
   const [rmsLevel, setRmsLevel] = useState(0);
   const [livePauseRatio, setLivePauseRatio] = useState<number | undefined>(undefined);
+  const [recordedAudioUrl, setRecordedAudioUrl] = useState<string | null>(null);
   const [micMessage, setMicMessage] = useState('');
   const [report, setReport] = useState<SpokenProsodyReport | null>(null);
 
   const mountedRef = useRef(true);
   const sessionRef = useRef<SpeechRecognitionSession | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const pitchTimerRef = useRef<number | null>(null);
+  const pitchSamplesRef = useRef<number[]>([]);
+  const recordedUrlRef = useRef<string | null>(null);
+  const finalizedRef = useRef(false);
+  const captureIdRef = useRef(0);
   const startMsRef = useRef<number>(0);
   const timerRef = useRef<number | null>(null);
   const transcriptRef = useRef(transcript);
@@ -98,13 +109,46 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
 
   const prompt = FREE_SPEECH_PROMPTS[promptIdx] ?? FREE_SPEECH_PROMPTS[0];
 
+  const stopBrowserAudioCapture = () => {
+    if (pitchTimerRef.current) {
+      window.clearInterval(pitchTimerRef.current);
+      pitchTimerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    mediaRecorderRef.current = null;
+    if (audioCtxRef.current) {
+      try {
+        void audioCtxRef.current.close();
+      } catch {
+        // ignore
+      }
+      audioCtxRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+  };
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      captureIdRef.current += 1;
       if (timerRef.current) window.clearInterval(timerRef.current);
+      stopBrowserAudioCapture();
       sessionRef.current?.stop();
       sessionRef.current = null;
+      if (recordedUrlRef.current && typeof URL !== 'undefined') {
+        URL.revokeObjectURL(recordedUrlRef.current);
+        recordedUrlRef.current = null;
+      }
     };
   }, []);
 
@@ -122,6 +166,7 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
       transcript: clean,
       durationSec: dur,
       pauseRatio: pauseOverride ?? pauseRatioRef.current,
+      pitchSamples: pitchSamplesRef.current.length > 0 ? [...pitchSamplesRef.current] : undefined,
     });
     setReport(res);
     const score100 = Math.min(99, Math.max(45, Math.round((res.ieltsBreakdown.overall / 9) * 100)));
@@ -143,8 +188,10 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
-    sessionRef.current?.stop();
+    stopBrowserAudioCapture();
+    const activeSession = sessionRef.current;
     sessionRef.current = null;
+    activeSession?.stop();
     setIsRecording(false);
     setRmsLevel(0);
 
@@ -152,22 +199,94 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
       startMsRef.current > 0 ? Math.max(1, Math.round((Date.now() - startMsRef.current) / 1000)) : elapsedSec;
     if (measuredSec > 0) setElapsedSec(measuredSec);
     const text = (finalText ?? transcriptRef.current).trim();
-    if (text) {
+    if (text && !finalizedRef.current) {
+      finalizedRef.current = true;
       finalizeAnalysis(text, measuredSec, pauseFromSession ?? pauseRatioRef.current);
     }
   };
 
-  const handleToggleRecord = () => {
+  const handleToggleRecord = async () => {
     if (isRecording) {
       stopRecording();
       return;
     }
+    const capId = ++captureIdRef.current;
+    const stillActive = () => mountedRef.current && captureIdRef.current === capId;
+
     setMicMessage('');
     setReport(null);
     setElapsedSec(0);
+    setTranscript('');
+    transcriptRef.current = '';
     setLivePauseRatio(undefined);
+    pauseRatioRef.current = undefined;
+    pitchSamplesRef.current = [];
+    finalizedRef.current = false;
+    if (recordedUrlRef.current && typeof URL !== 'undefined') {
+      URL.revokeObjectURL(recordedUrlRef.current);
+      recordedUrlRef.current = null;
+    }
+    setRecordedAudioUrl(null);
     startMsRef.current = Date.now();
     setIsRecording(true);
+
+    // On Web/Browser (non-macOS bridge), sample F0 pitch & A/B audio via getUserMedia; on macOS native AVAudioEngine supplies both without dual-mic conflict!
+    if (!hasNativeMacBridge() && typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (!stillActive()) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        streamRef.current = stream;
+        if (typeof MediaRecorder !== 'undefined') {
+          try {
+            const chunks: Blob[] = [];
+            const mr = new MediaRecorder(stream);
+            mr.ondataavailable = (ev) => {
+              if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+            };
+            mr.onstop = () => {
+              if (!mountedRef.current || captureIdRef.current !== capId) return;
+              if (chunks.length > 0 && typeof URL !== 'undefined') {
+                const url = URL.createObjectURL(new Blob(chunks, { type: mr.mimeType || 'audio/webm' }));
+                if (recordedUrlRef.current) URL.revokeObjectURL(recordedUrlRef.current);
+                recordedUrlRef.current = url;
+                setRecordedAudioUrl(url);
+              }
+            };
+            mr.start();
+            mediaRecorderRef.current = mr;
+          } catch {
+            // Optional A/B recording fallback
+          }
+        }
+        try {
+          const ctx = new AudioContext();
+          audioCtxRef.current = ctx;
+          const src = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 2048;
+          src.connect(analyser);
+          const buf = new Float32Array(analyser.fftSize);
+          pitchTimerRef.current = window.setInterval(() => {
+            if (!streamRef.current) return;
+            analyser.getFloatTimeDomainData(buf);
+            const f0 = estimatePitchHz(buf, ctx.sampleRate);
+            if (f0 && f0 >= 75 && f0 <= 420) {
+              if (pitchSamplesRef.current.length >= 240) pitchSamplesRef.current.shift();
+              pitchSamplesRef.current.push(f0);
+            }
+          }, 100);
+        } catch {
+          stopBrowserAudioCapture();
+        }
+      } catch {
+        // Proceed to speech capture even if MediaRecorder is unavailable
+      }
+    }
+
+    if (!stillActive()) return;
 
     timerRef.current = window.setInterval(() => {
       if (!mountedRef.current) return;
@@ -180,6 +299,7 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
 
     const session = startSpeechCapture({
       locale: 'en-US',
+      continuous: true,
       onInterim: (txt) => {
         if (!mountedRef.current) return;
         transcriptRef.current = txt;
@@ -190,6 +310,22 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
         setRmsLevel(rms);
         pauseRatioRef.current = pause;
         setLivePauseRatio(pause);
+      },
+      onPitch: (pitchHz) => {
+        if (!mountedRef.current) return;
+        if (pitchSamplesRef.current.length >= 240) pitchSamplesRef.current.shift();
+        pitchSamplesRef.current.push(pitchHz);
+      },
+      onAudioRecorded: (url) => {
+        if (!mountedRef.current || captureIdRef.current !== capId) {
+          if (typeof URL !== 'undefined') URL.revokeObjectURL(url);
+          return;
+        }
+        if (recordedUrlRef.current && typeof URL !== 'undefined') {
+          URL.revokeObjectURL(recordedUrlRef.current);
+        }
+        recordedUrlRef.current = url;
+        setRecordedAudioUrl(url);
       },
       onFinal: (txt, meta) => {
         if (!mountedRef.current) return;
@@ -210,15 +346,24 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
           window.clearInterval(timerRef.current);
           timerRef.current = null;
         }
+        stopBrowserAudioCapture();
         sessionRef.current = null;
         if (mountedRef.current) {
           setIsRecording(false);
           setRmsLevel(0);
+          const captured = transcriptRef.current.trim();
+          const measuredSec =
+            startMsRef.current > 0 ? Math.max(1, Math.round((Date.now() - startMsRef.current) / 1000)) : elapsedSec;
+          if (measuredSec > 0) setElapsedSec(measuredSec);
+          if (captured && !finalizedRef.current) {
+            finalizedRef.current = true;
+            finalizeAnalysis(captured, measuredSec, pauseRatioRef.current);
+          }
         }
       },
     });
     sessionRef.current = session;
-    if (!session) {
+    if (!session && !streamRef.current) {
       if (timerRef.current) {
         window.clearInterval(timerRef.current);
         timerRef.current = null;
@@ -385,6 +530,25 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
 
           {micMessage && <div style={{ fontSize: 11.5, color: 'var(--amber)' }}>{micMessage}</div>}
 
+          {recordedAudioUrl && (
+            <div
+              style={{
+                padding: '9px 12px',
+                borderRadius: 11,
+                background: 'var(--raised)',
+                border: '1px solid var(--line)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 6,
+              }}
+            >
+              <div style={{ fontSize: 11, fontWeight: 620, color: 'var(--cyan)' }}>
+                Bản ghi âm A/B của bạn (nghe lại nhịp &amp; ngữ điệu):
+              </div>
+              <audio controls src={recordedAudioUrl} style={{ width: '100%', height: 32 }} />
+            </div>
+          )}
+
           <textarea
             id="free-speech-transcript"
             name="freeSpeechTranscript"
@@ -424,6 +588,9 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
                   <span className="pill-stat cyan mono">
                     Overall {report.ieltsBreakdown.overall.toFixed(1)}
                   </span>
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                  Ngữ điệu F0: <b style={{ color: 'var(--text)' }}>{report.intonationLabelVi}</b>
                 </div>
                 <div className="u-box" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(110px, 1fr))' }}>
                   <div className="u-col">

@@ -4,6 +4,7 @@ import { searchLudwigCorpus } from '../../data/ludwigCorpus';
 import {
   evaluateWriting,
   evaluateWritingWithAI,
+  streamBand85Rewrite,
   type WritingEvaluationResult,
   type WritingTone,
 } from '../../core/ai/writingEvaluator';
@@ -51,6 +52,8 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
   const [evaluation, setEvaluation] = useState<WritingEvaluationResult | null>(null);
   const [preRewriteEssay, setPreRewriteEssay] = useState<string | null>(null);
   const [isGrading, setIsGrading] = useState(false);
+  const [isStreamingRewrite, setIsStreamingRewrite] = useState(false);
+  const [streamedRewrite, setStreamedRewrite] = useState('');
   const [showModels, setShowModels] = useState(false);
   const [timerActive, setTimerActive] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState(initialPrompt.timeLimitMin * 60);
@@ -58,6 +61,8 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
 
   const mountedRef = useRef(true);
   const gradeSeqRef = useRef(0);
+  const lastGradedSigRef = useRef<string | null>(null);
+  const rewriteAbortRef = useRef<AbortController | null>(null);
   const prompt: WritingPrompt = WRITING_PROMPTS[promptIdx] ?? WRITING_PROMPTS[0];
   const activePromptIdRef = useRef(prompt.id);
   activePromptIdRef.current = prompt.id;
@@ -67,16 +72,22 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
     return () => {
       mountedRef.current = false;
       gradeSeqRef.current += 1;
+      rewriteAbortRef.current?.abort();
     };
   }, []);
 
   useEffect(() => {
     if (!timerActive) return;
+    if (secondsLeft <= 0) {
+      setTimerActive(false);
+      onShowToast('Hết thời gian làm bài Writing!');
+      return;
+    }
     const id = window.setInterval(() => {
-      setSecondsLeft((s) => (s > 0 ? s - 1 : 0));
+      setSecondsLeft((s) => (s > 1 ? s - 1 : 0));
     }, 1000);
     return () => window.clearInterval(id);
-  }, [timerActive]);
+  }, [timerActive, secondsLeft, onShowToast]);
 
   const updateEssayText = (nextText: string, targetPromptId: string = prompt.id) => {
     setEssay(nextText);
@@ -85,6 +96,9 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
 
   const handleSelectPrompt = (idx: number) => {
     gradeSeqRef.current += 1;
+    rewriteAbortRef.current?.abort();
+    setIsStreamingRewrite(false);
+    setStreamedRewrite('');
     setIsGrading(false);
     setPromptIdx(idx);
     const next = WRITING_PROMPTS[idx] ?? WRITING_PROMPTS[0];
@@ -113,6 +127,8 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
     const capturedPrompt = prompt;
     const capturedEssay = essay;
     const capturedTone = tone;
+    const draftSignature = `${capturedPrompt.id}|${capturedTone}|${capturedEssay.trim()}`;
+    const isDuplicateDraft = lastGradedSigRef.current === draftSignature;
     setIsGrading(true);
     try {
       const res = aiConfig
@@ -122,22 +138,69 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
         return;
       }
       setEvaluation(res);
-      onRecordWritingResult?.(capturedPrompt.id, {
-        id: `rev-${Date.now()}`,
-        timestamp: Date.now(),
-        tone: capturedTone,
-        overallBand: res.overallBand,
-        wordCount: res.wordCount,
-        text: capturedEssay,
-      });
-      onRecordWritingMinutes(4);
-      playSuccessSound();
-      onShowToast(
-        `Điểm Writing (${res.source === 'live' ? 'Live AI' : 'Offline Rubric'}): Band ${res.overallBand.toFixed(1)}`
-      );
+      if (!isDuplicateDraft) {
+        lastGradedSigRef.current = draftSignature;
+        onRecordWritingResult?.(capturedPrompt.id, {
+          id: `rev-${Date.now()}`,
+          timestamp: Date.now(),
+          tone: capturedTone,
+          overallBand: res.overallBand,
+          wordCount: res.wordCount,
+          text: capturedEssay,
+        });
+        onRecordWritingMinutes(4);
+        playSuccessSound();
+        onShowToast(
+          `Điểm Writing (${res.source === 'live' ? 'Live AI' : 'Offline Rubric'}): Band ${res.overallBand.toFixed(1)}`
+        );
+      } else {
+        onShowToast(`Đã chấm lại bản nháp hiện tại: Band ${res.overallBand.toFixed(1)} (không cộng trùng XP)`);
+      }
     } finally {
       if (mountedRef.current && seq === gradeSeqRef.current) {
         setIsGrading(false);
+      }
+    }
+  };
+
+  const handleStreamRewrite = async () => {
+    if (wordCount === 0 || isStreamingRewrite) return;
+    if (!aiConfig || aiConfig.provider === 'builtin') {
+      onShowToast('Hãy chọn Live AI Provider trong Cài đặt để dùng Stream Band 8.5 Rewrite.');
+      return;
+    }
+    rewriteAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    rewriteAbortRef.current = ctrl;
+    const capturedPrompt = prompt;
+    setIsStreamingRewrite(true);
+    setStreamedRewrite('');
+    try {
+      const res = await streamBand85Rewrite({
+        text: essay,
+        prompt: capturedPrompt,
+        config: aiConfig,
+        tone,
+        signal: ctrl.signal,
+        onToken: (_delta, full) => {
+          if (mountedRef.current && activePromptIdRef.current === capturedPrompt.id) {
+            setStreamedRewrite(full);
+          }
+        },
+      });
+      if (!mountedRef.current || activePromptIdRef.current !== capturedPrompt.id) return;
+      if (res.ok && res.text.trim()) {
+        setStreamedRewrite(res.text.trim());
+        onShowToast('Đã hoàn thành bản nâng cấp Band 8.5 (SSE Streaming)!');
+      } else if (!res.ok && !res.aborted && !ctrl.signal.aborted) {
+        onShowToast(res.reason || 'Không thể stream bản nâng cấp Band 8.5.');
+      }
+    } finally {
+      if (rewriteAbortRef.current === ctrl) {
+        rewriteAbortRef.current = null;
+      }
+      if (mountedRef.current) {
+        setIsStreamingRewrite(false);
       }
     }
   };
@@ -551,16 +614,91 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
                   ? 'Hãy nhập nội dung bài viết để mở khóa nút chấm điểm.'
                   : 'Thử giữ câu mẫu có lỗi ("I am agree", "discuss about") để xem In-Line Diff.'}
               </span>
-              <button
-                type="button"
-                className="pb"
-                disabled={wordCount === 0 || isGrading}
-                onClick={handleEvaluate}
-              >
-                <IconSparkChat size={14} />
-                <span>{isGrading ? 'Đang chấm điểm...' : 'Chấm điểm IELTS & Diff'}</span>
-              </button>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                {isStreamingRewrite ? (
+                  <button
+                    type="button"
+                    className="gb"
+                    style={{ color: 'var(--rose)', borderColor: 'var(--rose)' }}
+                    onClick={() => {
+                      rewriteAbortRef.current?.abort();
+                      setIsStreamingRewrite(false);
+                    }}
+                  >
+                    Dừng Stream
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="gb"
+                    disabled={wordCount === 0 || isGrading}
+                    onClick={() => void handleStreamRewrite()}
+                  >
+                    Stream Band 8.5 Rewrite
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="pb"
+                  disabled={wordCount === 0 || isGrading}
+                  onClick={handleEvaluate}
+                >
+                  <IconSparkChat size={14} />
+                  <span>{isGrading ? 'Đang chấm điểm...' : 'Chấm điểm IELTS & Diff'}</span>
+                </button>
+              </div>
             </div>
+
+            {(isStreamingRewrite || streamedRewrite) && (
+              <div
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: 12,
+                  background: 'var(--raised)',
+                  border: '1px solid var(--cyan)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 6,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <b style={{ fontSize: 12, color: 'var(--cyan)' }}>
+                    {isStreamingRewrite ? 'Đang stream bản nâng cấp Band 8.5…' : 'Bản nâng cấp Band 8.5 (Live Stream)'}
+                  </b>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    {preRewriteEssay !== null && (
+                      <button
+                        type="button"
+                        className="gb sm"
+                        onClick={() => {
+                          updateEssayText(preRewriteEssay);
+                          setPreRewriteEssay(null);
+                          onShowToast('Đã hoàn tác về bản viết gốc của bạn');
+                        }}
+                      >
+                        Hoàn tác bản gốc
+                      </button>
+                    )}
+                    {!isStreamingRewrite && streamedRewrite && (
+                      <button
+                        type="button"
+                        className="gb sm hl"
+                        onClick={() => {
+                          if (preRewriteEssay === null) setPreRewriteEssay(essay);
+                          updateEssayText(streamedRewrite);
+                          onShowToast('Đã áp dụng bản nâng cấp Band 8.5 vào bài viết');
+                        }}
+                      >
+                        Áp dụng vào bài
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div style={{ fontSize: 12.5, lineHeight: 1.55, whiteSpace: 'pre-wrap' }}>
+                  {streamedRewrite || 'Đang nhận token đầu tiên từ AI Examiner...'}
+                </div>
+              </div>
+            )}
           </div>
 
           {evaluation && (

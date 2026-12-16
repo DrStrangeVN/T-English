@@ -20,14 +20,16 @@ import {
   notifyMacNativeHost,
   notifyMacStateSync,
   readClipboardText,
+  setMacGlobalHotkey,
   showNativeVocabNotification,
   signalMcpReadyToMacHost,
   speakBilingual,
+  speakEnglish,
+  speakVietnamese,
   stopSpeaking,
-  subscribeSpeechState,
   syncMcpStateToMacHost,
-  type SpeechRuntimeState,
 } from './core/phonetics/speechIO';
+import { setSoundEffectsEnabled } from './core/phonetics/soundEffects';
 import {
   STORAGE_KEY,
   applyStreakFreeze,
@@ -119,8 +121,8 @@ const TAB_META: Record<
   dashboard: {
     label: 'Dashboard',
     title: 'Learning Studio',
-    subtitle: 'Phiên học hôm nay · 6 kỹ năng · Known Words · MCP v5',
-    badge: 'v5.1',
+    subtitle: 'Phiên học hôm nay · 6 kỹ năng · Known Words · MCP v6',
+    badge: 'v6.0',
   },
   curriculum: {
     label: 'Lộ trình CEFR',
@@ -167,8 +169,8 @@ const TAB_META: Record<
   settings: {
     label: 'Cài đặt',
     title: 'Cài đặt',
-    subtitle: 'Liquid Glass · 12 AI Hosts · MCP v5 (16 Tools) · VieNeu',
-    badge: 'MCP v5',
+    subtitle: 'Liquid Glass · 12 AI Hosts · MCP v6 (23 Tools) · VieNeu',
+    badge: 'MCP v6',
   },
 };
 
@@ -285,6 +287,8 @@ export const App: React.FC = () => {
     });
   }, []);
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const activeTabRef = useRef<NavTab>('dashboard');
+  activeTabRef.current = activeTab;
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -294,12 +298,6 @@ export const App: React.FC = () => {
   const [preview, setPreview] = useState<ViewportPreview>('auto');
   const [tutorSeedPrompt, setTutorSeedPrompt] = useState<string | null>(null);
   const [openAddFormNonce, setOpenAddFormNonce] = useState(0);
-  const [speechRuntime, setSpeechRuntime] = useState<SpeechRuntimeState>({
-    status: 'idle',
-    text: '',
-    lang: 'en-US',
-    engineUsed: 'system',
-  });
   const [activeNotifCard, setActiveNotifCard] = useState<FsrsCard | null>(null);
   const [activeNotifStyleOverride, setActiveNotifStyleOverride] = useState<VocabNotifyStyle | undefined>(undefined);
   const [activeNotifNonce, setActiveNotifNonce] = useState(0);
@@ -308,6 +306,16 @@ export const App: React.FC = () => {
   const saveTimerRef = useRef<number | null>(null);
   const mcpSyncTimerRef = useRef<number | null>(null);
   const lastMcpStructuralDigestRef = useRef<string>('');
+  const lastMcpSliceRefs = useRef<{
+    cards: TEnglishState['cards'];
+    stats: TEnglishState['stats'];
+    memoryLedger: TEnglishState['memoryLedger'];
+    customArticles: TEnglishState['customArticles'];
+    reviewHistory: TEnglishState['reviewHistory'];
+    writingHistory: TEnglishState['writingHistory'];
+    notificationHistory: TEnglishState['notificationHistory'];
+    settings: TEnglishState['settings'];
+  } | null>(null);
   const lastNotifyAtRef = useRef<number>(state.notificationHistory[0]?.notifiedAt ?? Date.now());
   const [saveFailed, setSaveFailed] = useState(false);
   const [queueEpoch, setQueueEpoch] = useState(0);
@@ -330,8 +338,14 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  // Subscribe to global TTS playback runtime state
-  useEffect(() => subscribeSpeechState(setSpeechRuntime), []);
+  // Sync global Web Audio sound effects mute flag and macOS Global Hotkey (⌥⌘T)
+  useEffect(() => {
+    setSoundEffectsEnabled(state.settings.soundEffectsEnabled);
+  }, [state.settings.soundEffectsEnabled]);
+
+  useEffect(() => {
+    setMacGlobalHotkey(state.settings.globalHotkeyEnabled !== false);
+  }, [state.settings.globalHotkeyEnabled]);
 
   // Never persist the synchronous fallback before the durable snapshot is loaded.
   useEffect(() => {
@@ -400,12 +414,37 @@ export const App: React.FC = () => {
   // Separate MCP host sync: 1,200ms for structural changes, 3,000ms idle for writingDrafts-only churn, disabled in MenuBarPopover
   useEffect(() => {
     if (!hydrated || isMenuBarUrlMode) return;
-    const digest = buildStructuralMcpDigest(state);
-    const isStructural = digest !== lastMcpStructuralDigestRef.current;
+    const prevSlices = lastMcpSliceRefs.current;
+    const nonDraftSliceChanged =
+      !prevSlices ||
+      prevSlices.cards !== state.cards ||
+      prevSlices.stats !== state.stats ||
+      prevSlices.memoryLedger !== state.memoryLedger ||
+      prevSlices.customArticles !== state.customArticles ||
+      prevSlices.reviewHistory !== state.reviewHistory ||
+      prevSlices.writingHistory !== state.writingHistory ||
+      prevSlices.notificationHistory !== state.notificationHistory ||
+      prevSlices.settings !== state.settings;
+    let isStructural = false;
+    let nextDigest = lastMcpStructuralDigestRef.current;
+    if (nonDraftSliceChanged) {
+      lastMcpSliceRefs.current = {
+        cards: state.cards,
+        stats: state.stats,
+        memoryLedger: state.memoryLedger,
+        customArticles: state.customArticles,
+        reviewHistory: state.reviewHistory,
+        writingHistory: state.writingHistory,
+        notificationHistory: state.notificationHistory,
+        settings: state.settings,
+      };
+      nextDigest = buildStructuralMcpDigest(state);
+      isStructural = nextDigest !== lastMcpStructuralDigestRef.current;
+    }
     const delayMs = isStructural ? 1200 : 3000;
     if (mcpSyncTimerRef.current) window.clearTimeout(mcpSyncTimerRef.current);
     mcpSyncTimerRef.current = window.setTimeout(() => {
-      lastMcpStructuralDigestRef.current = digest;
+      lastMcpStructuralDigestRef.current = nextDigest;
       syncMcpStateToMacHost(exportStateBackup(stateRef.current, false));
     }, delayMs);
     return () => {
@@ -413,16 +452,22 @@ export const App: React.FC = () => {
     };
   }, [state, hydrated, isMenuBarUrlMode]);
 
-  // Ensure immediate flush on unload
+  // Ensure immediate flush (localStorage + MCP host sync) on unload / pagehide
   useEffect(() => {
-    const flush = () => { if (hydratedRef.current) saveState(stateRef.current); };
+    const flush = () => {
+      if (!hydratedRef.current) return;
+      saveState(stateRef.current);
+      if (!isMenuBarUrlMode) {
+        syncMcpStateToMacHost(exportStateBackup(stateRef.current, false));
+      }
+    };
     window.addEventListener('beforeunload', flush);
     window.addEventListener('pagehide', flush);
     return () => {
       window.removeEventListener('beforeunload', flush);
       window.removeEventListener('pagehide', flush);
     };
-  }, []);
+  }, [isMenuBarUrlMode]);
 
   useEffect(() => {
     let mounted = true;
@@ -625,12 +670,19 @@ export const App: React.FC = () => {
 
   // Trigger a Smart Vocabulary Notification (Native macOS Desktop HUD OR In-App Floating Card — never double-popup!)
   const triggerVocabNotification = useCallback(
-    (manual = false, cardId?: string, styleOverride?: VocabNotifyStyle, excludeCardId?: string) => {
+    (
+      manual: boolean | 'snooze' = false,
+      cardId?: string,
+      styleOverride?: VocabNotifyStyle,
+      excludeCardId?: string
+    ) => {
       const cur = stateRef.current;
       const cfg = cur.settings.vocabNotifications;
       const now = Date.now();
-      if (!manual) {
-        if (!cfg.enabled) return;
+      if (manual !== true) {
+        // Snoozed reminders from manual popups may wake when cfg.enabled is false,
+        // but still strictly honor quiet hours and daily cap.
+        if (manual !== 'snooze' && !cfg.enabled) return;
         if (isWithinQuietHours(cfg, now)) return;
         if (countNotificationsToday(cur.notificationHistory, now) >= cfg.dailyCap) return;
       }
@@ -684,7 +736,7 @@ export const App: React.FC = () => {
           example: card.clozeSentence.replace(/\{\{|\}\}/g, ''),
           cefr: card.cefr,
           hideMeaning: effectiveStyle === 'quiz',
-          quizChoices: effectiveStyle === 'quiz' ? buildVocabQuizChoices(card, cur.cards) : undefined,
+          quizChoices: effectiveStyle === 'quiz' ? buildVocabQuizChoices(card, cur.cards, card.reps) : undefined,
         });
       }
 
@@ -705,26 +757,42 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (isMenuBarUrlMode || !hydrated) return;
     const cfg = state.settings.vocabNotifications;
-    if (!cfg.enabled) return;
-    let timer: number;
-    const check = () => {
+    if (!cfg.enabled && !state.snooze) return;
+    let timer = 0;
+    const schedule = () => {
+      window.clearTimeout(timer);
       const cur = stateRef.current;
+      const liveCfg = cur.settings.vocabNotifications;
+      if (!liveCfg.enabled && !cur.snooze) return;
       const now = Date.now();
-      const next = cur.snooze?.until ?? (lastNotifyAtRef.current + Math.max(1, cfg.intervalMinutes) * 60_000);
+      const next = cur.snooze?.until ?? (lastNotifyAtRef.current + Math.max(1, liveCfg.intervalMinutes) * 60_000);
       if (now < next) {
-        timer = window.setTimeout(check, Math.min(next - now, 2_147_483_647));
+        timer = window.setTimeout(schedule, Math.min(next - now, 2_147_483_647));
         return;
       }
       if (cur.snooze && !cur.cards.some((c) => c.id === cur.snooze?.cardId && isCardQueueEligible(c, now))) {
         setState((prev) => ({ ...prev, snooze: undefined }));
         return;
       }
-      triggerVocabNotification(false, cur.snooze?.cardId);
-      // Retry blocked reminders at the next minute boundary while quiet hours or the cap apply.
-      timer = window.setTimeout(check, 60_000 - now % 60_000);
+      const triggerMode: boolean | 'snooze' = cur.snooze ? 'snooze' : false;
+      triggerVocabNotification(triggerMode, cur.snooze?.cardId);
+      if (liveCfg.enabled || cur.snooze) {
+        // Retry blocked reminders at the next minute boundary while quiet hours or the cap apply.
+        timer = window.setTimeout(schedule, 60_000 - (now % 60_000));
+      }
     };
-    timer = window.setTimeout(check, Math.max(0, Math.min(1000, (state.snooze?.until ?? Infinity) - Date.now())));
-    return () => window.clearTimeout(timer);
+    const onWake = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      schedule();
+    };
+    timer = window.setTimeout(schedule, Math.max(0, Math.min(1000, (state.snooze?.until ?? Infinity) - Date.now())));
+    document.addEventListener('visibilitychange', onWake);
+    window.addEventListener('focus', onWake);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onWake);
+      window.removeEventListener('focus', onWake);
+    };
   }, [isMenuBarUrlMode, hydrated, triggerVocabNotification, state.snooze, state.settings.vocabNotifications, state.notificationHistory, setState]);
 
   // Listen for actions clicked inside the Native macOS Floating Glass Vocab HUD (full 1..4 ratings, quiz outcomes & next chaining)
@@ -770,6 +838,17 @@ export const App: React.FC = () => {
       } else if (detail.type === 'snooze' && card) {
         snoozeCard(card.id);
       } else if (detail.type === 'dismiss') {
+        const dismissedCardId = detail.cardId;
+        if (dismissedCardId) {
+          setState((prev) => ({
+            ...prev,
+            notificationHistory: prev.notificationHistory.map((item, i) =>
+              i === 0 && item.cardId === dismissedCardId && item.outcome === 'pending'
+                ? { ...item, outcome: 'dismissed' as const }
+                : item
+            ),
+          }));
+        }
         setActiveNotifCard(null);
       }
     };
@@ -872,7 +951,70 @@ export const App: React.FC = () => {
             ),
           }));
           showToast('MCP đã đánh dấu khắc phục 1 mục trong Memory Ledger');
+        } else if (action === 'delete' && typeof payload.id === 'string') {
+          const targetId = payload.id;
+          setState((prev) => ({
+            ...prev,
+            memoryLedger: prev.memoryLedger.filter((m) => m.id !== targetId),
+          }));
+          showToast('MCP đã xóa 1 mục khỏi Memory Ledger');
         }
+      } else if (cmd.type === 'edit_flashcard') {
+        const targetId = typeof payload.cardId === 'string' ? payload.cardId : '';
+        const targetWord = typeof payload.wordMatch === 'string' ? payload.wordMatch.toLowerCase() : '';
+        const patch = (payload.patch && typeof payload.patch === 'object' ? payload.patch : {}) as Partial<FsrsCard>;
+        const applyEdit = (list: FsrsCard[]) =>
+          list.map((c) => {
+            const matched = targetId ? c.id === targetId : targetWord && c.word.toLowerCase() === targetWord;
+            return matched ? { ...c, ...patch } : c;
+          });
+        stateRef.current = { ...stateRef.current, cards: applyEdit(stateRef.current.cards) };
+        setState((prev) => ({ ...prev, cards: applyEdit(prev.cards) }));
+        showToast('MCP đã chỉnh sửa nội dung thẻ FSRS');
+      } else if (cmd.type === 'delete_flashcard') {
+        const targetId = typeof payload.cardId === 'string' ? payload.cardId : '';
+        const targetWord = typeof payload.word === 'string' ? payload.word.toLowerCase() : '';
+        const removedIds = new Set<string>();
+        for (const c of stateRef.current.cards) {
+          if ((targetId && c.id === targetId) || (!targetId && targetWord && c.word.toLowerCase() === targetWord)) {
+            removedIds.add(c.id);
+          }
+        }
+        if (removedIds.size > 0) {
+          stateRef.current = {
+            ...stateRef.current,
+            cards: stateRef.current.cards.filter((c) => !removedIds.has(c.id)),
+          };
+          setState((prev) => ({
+            ...prev,
+            cards: prev.cards.filter((c) => !removedIds.has(c.id)),
+          }));
+          setLastRatedSnapshot((snap) => (snap && removedIds.has(snap.card.id) ? null : snap));
+          showToast('MCP đã xóa thẻ khỏi FSRS Deck');
+        }
+      } else if (cmd.type === 'speak_text' && typeof payload.text === 'string' && payload.text.trim()) {
+        const text = payload.text.trim();
+        const lang = typeof payload.lang === 'string' ? payload.lang : 'en';
+        const rate = typeof payload.rate === 'number' && Number.isFinite(payload.rate) ? payload.rate : undefined;
+        if (lang.toLowerCase().startsWith('vi')) {
+          speakVietnamese(text, { rate });
+        } else {
+          const accent =
+            payload.accent === 'UK RP' || payload.accent === 'AUS' || payload.accent === 'US General'
+              ? payload.accent
+              : undefined;
+          speakEnglish(text, { accent, rate });
+        }
+      } else if (cmd.type === 'update_vocab_notifications' && payload.patch && typeof payload.patch === 'object') {
+        const patch = payload.patch as Partial<AppSettings['vocabNotifications']>;
+        setState((prev) => ({
+          ...prev,
+          settings: {
+            ...prev.settings,
+            vocabNotifications: { ...prev.settings.vocabNotifications, ...patch },
+          },
+        }));
+        showToast('MCP đã cập nhật cấu hình Nhắc từ vựng');
       } else if (cmd.type === 'suspend_or_bury_card' && typeof payload.cardId === 'string') {
         const targetId = payload.cardId;
         const action = String(payload.action ?? '');
@@ -1000,6 +1142,7 @@ export const App: React.FC = () => {
     meaningEn?: string;
     collocations?: string[];
     mnemonic?: string;
+    nuance?: string;
     cefr?: FsrsCard['cefr'];
   }): FsrsCard => {
     const cleanWord = input.word.trim();
@@ -1021,7 +1164,7 @@ export const App: React.FC = () => {
         Array.isArray(input.collocations) && input.collocations.length > 0
           ? input.collocations
           : [`${cleanWord} in context`],
-      nuance: 'Thẻ được trích xuất trực tiếp từ quá trình luyện tập thực tế.',
+      nuance: input.nuance?.trim() || 'Thẻ được trích xuất trực tiếp từ quá trình luyện tập thực tế.',
       mnemonic: input.mnemonic?.trim() || `Gắn với ngữ cảnh: ${cloze.replace(/\{\{|\}\}/g, '')}`,
       deck: input.deck.trim() || 'Custom Mined Deck',
       cefr,
@@ -1070,6 +1213,7 @@ export const App: React.FC = () => {
     meaningEn?: string;
     collocations?: string[];
     mnemonic?: string;
+    nuance?: string;
     cefr?: FsrsCard['cefr'];
   }): boolean => {
     const cleanWord = input.word.trim();
@@ -1105,6 +1249,7 @@ export const App: React.FC = () => {
       meaningEn?: string;
       collocations?: string[];
       mnemonic?: string;
+      nuance?: string;
       cefr?: FsrsCard['cefr'];
     }>
   ) => {
@@ -1250,13 +1395,128 @@ export const App: React.FC = () => {
     });
   }, []);
 
-  const navigateTo = (tab: NavTab) => {
-    if (tab !== activeTab) {
+  const navigateTo = useCallback((tab: NavTab) => {
+    if (tab !== activeTabRef.current) {
       stopSpeaking();
     }
+    activeTabRef.current = tab;
     setActiveTab(tab);
     setMobileDrawerOpen(false);
-  };
+  }, []);
+
+  const handleDashboardQuickRate = useCallback(
+    (id: string, r: FsrsRating) => {
+      handleRateCard(id, r);
+    },
+    [handleRateCard]
+  );
+
+  const handleDashboardTriggerNotify = useCallback(() => {
+    triggerVocabNotification(true);
+  }, [triggerVocabNotification]);
+
+  const handleUseStreakFreeze = useCallback(() => {
+    const before = stateRef.current.stats;
+    const after = applyStreakFreeze(before);
+    if (after === before) {
+      showToast('Chuỗi học hôm nay đã an toàn — không cần tiêu hao Khiên.');
+      return;
+    }
+    setState((prev) => ({
+      ...prev,
+      stats: applyStreakFreeze(prev.stats),
+    }));
+    showToast('Đã kích hoạt Khiên bảo vệ chuỗi học hôm nay!');
+  }, [setState, showToast]);
+
+  const handleToggleDailyStep = useCallback(
+    (stepId: string) => {
+      setState((prev) => {
+        const exists = prev.stats.completedDailySteps.includes(stepId);
+        const nextSteps = exists
+          ? prev.stats.completedDailySteps.filter((s) => s !== stepId)
+          : [...prev.stats.completedDailySteps, stepId];
+        return {
+          ...prev,
+          stats: { ...prev.stats, completedDailySteps: nextSteps },
+        };
+      });
+    },
+    [setState]
+  );
+
+  const handleAddCardRef = useRef(handleAddCard);
+  handleAddCardRef.current = handleAddCard;
+
+  // Listen for macOS custom URL scheme deep links (tenglish://lookup?word=..., tenglish://review, tenglish://add?word=...&meaning=...)
+  useEffect(() => {
+    if (isMenuBarUrlMode) return;
+    const onDeepLink = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        action?: string;
+        word?: string;
+        meaning?: string;
+        deck?: string;
+        sentence?: string;
+      }>).detail;
+      if (!detail?.action) return;
+      if (detail.action === 'review') {
+        navigateTo('fsrs');
+        showToast('Đã mở hàng đợi ôn tập FSRS từ tenglish://review');
+      } else if (detail.action === 'lookup' && detail.word?.trim()) {
+        const w = detail.word.trim();
+        const existing = stateRef.current.cards.find((c) => c.word.toLowerCase() === w.toLowerCase());
+        const lex = lookupCoreLexicon(w.toLowerCase());
+        speakEnglish(w);
+        if (existing) {
+          showToast(`${existing.word} ${existing.ipa} — ${existing.meaningVi}`);
+        } else if (lex) {
+          showToast(`${w} ${lex.ipa} — ${lex.meaningVi}`);
+        } else {
+          showToast(`Đang tra từ "${w}" — mở bảng tìm kiếm nhanh`);
+          setPaletteOpen(true);
+        }
+        navigateTo('fsrs');
+      } else if (detail.action === 'add' && detail.word?.trim()) {
+        const w = detail.word.trim();
+        const lex = lookupCoreLexicon(w.toLowerCase());
+        handleAddCardRef.current({
+          word: w,
+          ipa: lex?.ipa ?? `/${wordToIpa(w)}/`,
+          meaningVi: detail.meaning?.trim() || lex?.meaningVi || `Từ lưu từ URL (${w})`,
+          clozeSentence:
+            detail.sentence?.trim() ||
+            (lex ? `We naturally use {{${w}}} in "${lex.collocation}".` : `Let us practice {{${w}}} in context.`),
+          deck: detail.deck?.trim() || 'Deep Link Deck',
+        });
+        navigateTo('fsrs');
+      }
+    };
+    const onVieneuDiscovered = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ url?: string; port?: number }>).detail;
+      if (!detail?.url) return;
+      const currentUrl = stateRef.current.settings.ttsConfig.vieneuUrl.trim().replace(/\/+$/, '');
+      if (currentUrl === 'http://127.0.0.1:8766' && detail.url !== currentUrl) {
+        setState((prev) => ({
+          ...prev,
+          settings: {
+            ...prev.settings,
+            ttsConfig: {
+              ...prev.settings.ttsConfig,
+              vieneuUrl: detail.url!,
+              vieneuMode: detail.port === 8765 ? 'coordinator' : 'auto',
+            },
+          },
+        }));
+      }
+    };
+    window.addEventListener('tenglish-deep-link', onDeepLink);
+    window.addEventListener('tenglish-vieneu-discovered', onVieneuDiscovered);
+    return () => {
+      window.removeEventListener('tenglish-deep-link', onDeepLink);
+      window.removeEventListener('tenglish-vieneu-discovered', onVieneuDiscovered);
+    };
+  }, [isMenuBarUrlMode, navigateTo, setState, showToast]);
 
   const toggleSidebarOrDrawer = () => {
     const isNarrow =
@@ -1346,7 +1606,7 @@ export const App: React.FC = () => {
             <IconLogo size={28} />
           </div>
           <b>T-English</b>
-          <span className="ver-pill">v5.1</span>
+          <span className="ver-pill">v6.0</span>
           <button
             type="button"
             className="sb-collapse"
@@ -1365,6 +1625,7 @@ export const App: React.FC = () => {
               key={item.id}
               type="button"
               className={`ni ${activeTab === item.id ? 'on' : ''}`}
+              aria-current={activeTab === item.id ? 'page' : undefined}
               onClick={() => navigateTo(item.id)}
             >
               {item.icon}
@@ -1446,7 +1707,6 @@ export const App: React.FC = () => {
             navigateTo('fsrs');
           }}
           ttsEngine={state.settings.ttsConfig.engine}
-          speechRuntime={speechRuntime}
           onStopSpeaking={stopSpeaking}
           onOpenTtsSettings={() => navigateTo('settings')}
           vocabNotifyEnabled={state.settings.vocabNotifications.enabled}
@@ -1470,33 +1730,10 @@ export const App: React.FC = () => {
                   vocabNotifications={state.settings.vocabNotifications}
                   notificationsToday={notificationsToday}
                   onNavigate={navigateTo}
-                  onQuickRateCard={(id, r) => handleRateCard(id, r)}
-                  onTriggerVocabNotifyNow={() => triggerVocabNotification(true)}
-                  onUseStreakFreeze={() => {
-                    const before = stateRef.current.stats;
-                    const after = applyStreakFreeze(before);
-                    if (after === before) {
-                      showToast('Chuỗi học hôm nay đã an toàn — không cần tiêu hao Khiên.');
-                      return;
-                    }
-                    setState((prev) => ({
-                      ...prev,
-                      stats: applyStreakFreeze(prev.stats),
-                    }));
-                    showToast('Đã kích hoạt Khiên bảo vệ chuỗi học hôm nay!');
-                  }}
-                  onToggleDailyStep={(stepId) => {
-                    setState((prev) => {
-                      const exists = prev.stats.completedDailySteps.includes(stepId);
-                      const nextSteps = exists
-                        ? prev.stats.completedDailySteps.filter((s) => s !== stepId)
-                        : [...prev.stats.completedDailySteps, stepId];
-                      return {
-                        ...prev,
-                        stats: { ...prev.stats, completedDailySteps: nextSteps },
-                      };
-                    });
-                  }}
+                  onQuickRateCard={handleDashboardQuickRate}
+                  onTriggerVocabNotifyNow={handleDashboardTriggerNotify}
+                  onUseStreakFreeze={handleUseStreakFreeze}
+                  onToggleDailyStep={handleToggleDailyStep}
                 />
               )}
 
@@ -1511,6 +1748,12 @@ export const App: React.FC = () => {
                       memoryLedger: prev.memoryLedger.map((m) =>
                         m.id === id ? { ...m, resolved: true, lastPracticedAt: Date.now() } : m
                       ),
+                    }));
+                  }}
+                  onDeleteLedgerItem={(id) => {
+                    setState((prev) => ({
+                      ...prev,
+                      memoryLedger: prev.memoryLedger.filter((m) => m.id !== id),
                     }));
                   }}
                   onCompleteUnit={(unitId) => {
@@ -1598,12 +1841,38 @@ export const App: React.FC = () => {
                   savedSessions={state.tutorSessions}
                   customScenarios={state.customScenarios}
                   initialTopicPrompt={tutorSeedPrompt}
+                  onConsumeTopicPrompt={() => setTutorSeedPrompt(null)}
                   onAddCustomScenario={(sc) => {
                     setState((prev) => ({
                       ...prev,
                       customScenarios: [sc, ...prev.customScenarios],
                     }));
                     showToast(`Đã tạo kịch bản AI Roleplay "${sc.title}"`);
+                  }}
+                  onDeleteCustomScenario={(scenarioId) => {
+                    setState((prev) => {
+                      const nextSessions = { ...prev.tutorSessions };
+                      delete nextSessions[scenarioId];
+                      return {
+                        ...prev,
+                        customScenarios: prev.customScenarios.filter((s) => s.id !== scenarioId),
+                        tutorSessions: nextSessions,
+                      };
+                    });
+                  }}
+                  onResolveLedgerItem={(id) => {
+                    setState((prev) => ({
+                      ...prev,
+                      memoryLedger: prev.memoryLedger.map((m) =>
+                        m.id === id ? { ...m, resolved: true, lastPracticedAt: Date.now() } : m
+                      ),
+                    }));
+                  }}
+                  onDeleteLedgerItem={(id) => {
+                    setState((prev) => ({
+                      ...prev,
+                      memoryLedger: prev.memoryLedger.filter((m) => m.id !== id),
+                    }));
                   }}
                   onSaveSession={(scenarioId, session) => {
                     setState((prev) => ({
@@ -1654,6 +1923,7 @@ export const App: React.FC = () => {
                         memoryLedger: nextLedger,
                         stats: {
                           ...prev.stats,
+                          lastActiveDate: getTodayIsoDate(now),
                           dailyActivityLog: nextLog,
                           streakDays: computeRealStreakDays(nextLog, now),
                         },
@@ -1756,6 +2026,7 @@ export const App: React.FC = () => {
                       ...prev,
                       cards: prev.cards.filter((c) => !ids.includes(c.id)),
                     }));
+                    setLastRatedSnapshot((snap) => (snap && ids.includes(snap.card.id) ? null : snap));
                     showToast(`Đã xóa ${ids.length} thẻ`);
                   }}
                   onBatchMoveDeck={(ids, deck) => {
@@ -1786,6 +2057,12 @@ export const App: React.FC = () => {
                       customArticles: [article, ...prev.customArticles],
                     }));
                   }}
+                  onDeleteCustomArticle={(articleId) => {
+                    setState((prev) => ({
+                      ...prev,
+                      customArticles: prev.customArticles.filter((a) => a.id !== articleId),
+                    }));
+                  }}
                   onSetWordFamiliarity={(word, level) => {
                     setState((prev) => ({
                       ...prev,
@@ -1806,6 +2083,7 @@ export const App: React.FC = () => {
                           ...prev.stats,
                           wordFamiliarity: { ...prev.stats.wordFamiliarity, ...updates },
                           xpTotal: (prev.stats.xpTotal ?? 0) + 25,
+                          lastActiveDate: getTodayIsoDate(now),
                           dailyActivityLog: nextLog,
                           streakDays: computeRealStreakDays(nextLog, now),
                         },
@@ -1836,6 +2114,7 @@ export const App: React.FC = () => {
                 <QwertyDictation
                   bestWpm={state.stats.typingWpmBest}
                   soundEffectsEnabled={state.settings.soundEffectsEnabled}
+                  cards={queueCards}
                   onUpdateBestWpm={(wpm) =>
                     setState((prev) => {
                       const now = Date.now();
@@ -1845,6 +2124,7 @@ export const App: React.FC = () => {
                         stats: {
                           ...prev.stats,
                           typingWpmBest: wpm,
+                          lastActiveDate: getTodayIsoDate(now),
                           dailyActivityLog: nextLog,
                           streakDays: computeRealStreakDays(nextLog, now),
                         },
@@ -1883,13 +2163,43 @@ export const App: React.FC = () => {
                   onImportBackup={replaceProfile}
                   onShowToast={showToast}
                   onTriggerVocabNotifyNow={() => triggerVocabNotification(true)}
-                  onCleanStart={() => {
-                    replaceProfile(createCleanStartState());
-                    showToast('Đã tạo hồ sơ học tập mới (0 giờ, 0 streak) sẵn sàng từ đầu!');
+                  onCleanStart={(clearConfigs = false) => {
+                    const base = createCleanStartState();
+                    const cur = stateRef.current.settings;
+                    replaceProfile(
+                      clearConfigs
+                        ? base
+                        : {
+                            ...base,
+                            settings: {
+                              ...base.settings,
+                              aiConfig: cur.aiConfig,
+                              ttsConfig: cur.ttsConfig,
+                            },
+                          }
+                    );
+                    showToast(
+                      clearConfigs
+                        ? 'Đã tạo hồ sơ học tập mới (đã xóa cấu hình AI & VieNeu)!'
+                        : 'Đã tạo hồ sơ học tập mới (0 giờ, 0 streak · giữ cấu hình AI & VieNeu)!'
+                    );
                   }}
-                  onResetAll={() => {
-                    replaceProfile(createDefaultState());
-                    showToast('Đã khôi phục toàn bộ dữ liệu mẫu T-English v5.1');
+                  onResetAll={(clearConfigs = false) => {
+                    const base = createDefaultState();
+                    const cur = stateRef.current.settings;
+                    replaceProfile(
+                      clearConfigs
+                        ? base
+                        : {
+                            ...base,
+                            settings: {
+                              ...base.settings,
+                              aiConfig: cur.aiConfig,
+                              ttsConfig: cur.ttsConfig,
+                            },
+                          }
+                    );
+                    showToast('Đã khôi phục toàn bộ dữ liệu mẫu T-English v6.0');
                   }}
                 />
               )}
@@ -1911,6 +2221,7 @@ export const App: React.FC = () => {
               key={m.id}
               type="button"
               className={`mbb-btn ${activeTab === m.id ? 'on' : ''}`}
+              aria-current={activeTab === m.id ? 'page' : undefined}
               onClick={() => navigateTo(m.id)}
             >
               {m.icon}

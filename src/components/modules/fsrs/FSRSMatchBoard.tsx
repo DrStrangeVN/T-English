@@ -145,6 +145,9 @@ export const FSRSMatchBoard: React.FC<FSRSMatchBoardProps> = ({
               setSprint5Min(next);
               setSprintRemaining(300);
               setSprintBoardsCleared(0);
+              if (next && matchBoardCards.length > 0 && activeMatchedCount >= matchBoardCards.length) {
+                onStartRound(matchRound + 1);
+              }
               onShowToast(next ? 'Đã bật Chế độ Sprint 5 phút (Drops Style)!' : 'Đã tắt Sprint 5 phút');
             }}
           >

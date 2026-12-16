@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { IconX } from '../icons/Icons';
 
 interface KeyboardShortcutsModalProps {
@@ -13,6 +13,7 @@ const SHORTCUT_GROUPS: Array<{
   {
     title: 'Điều hướng toàn cục',
     items: [
+      { keys: ['⌥', '⌘', 'T'], label: 'Phím tắt toàn hệ thống macOS: Mở/ẩn Menu Bar tra nhanh' },
       { keys: ['⌘', 'K'], label: 'Mở Command Palette & Tra từ nhanh' },
       { keys: ['⌘', '⇧', 'V'], label: 'Đào từ nhanh từ Clipboard vào FSRS v5' },
       { keys: ['⌘', '\\'], label: 'Thu gọn / Mở rộng Sidebar' },
@@ -32,7 +33,7 @@ const SHORTCUT_GROUPS: Array<{
     ],
   },
   {
-    title: 'Shadowing IPA & Engoo Reader v5',
+    title: 'Shadowing IPA & Engoo Reader v6',
     items: [
       { keys: ['Space'], label: 'Shadowing / Reader: Phát & Dừng Karaoke Mode' },
       { keys: ['R'], label: 'Shadowing: Thu âm · Reader: Lặp lại câu đang chọn' },
@@ -44,16 +45,41 @@ const SHORTCUT_GROUPS: Array<{
 ];
 
 export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({ open, onClose }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
     if (!open) return;
+    prevFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeBtnRef.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         onClose();
+        return;
+      }
+      if (e.key === 'Tab' && dialogRef.current) {
+        const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input, [tabindex]:not([tabindex="-1"])'
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      prevFocusRef.current?.focus();
+    };
   }, [open, onClose]);
 
   if (!open) return null;
@@ -68,7 +94,7 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({ 
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="pal" style={{ width: 620, padding: 18, display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div ref={dialogRef} className="pal" style={{ width: 620, padding: 18, display: 'flex', flexDirection: 'column', gap: 14 }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
           <div>
             <b style={{ fontSize: 15.5 }}>Phím tắt Năng suất T-English</b>
@@ -76,7 +102,7 @@ export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({ 
               Tối ưu tốc độ ôn luyện bằng bàn phím chuẩn macOS
             </div>
           </div>
-          <button type="button" className="ib" aria-label="Đóng bảng phím tắt" onClick={onClose}>
+          <button ref={closeBtnRef} type="button" className="ib" aria-label="Đóng bảng phím tắt" onClick={onClose}>
             <IconX size={15} />
           </button>
         </div>

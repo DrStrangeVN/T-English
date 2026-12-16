@@ -123,8 +123,21 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(({
             ? 'Giữ chuỗi (5p+)'
             : 'Bắt đầu mốc 5p nhẹ';
 
+    const sortedDueCards = [...dueCards].sort((a, b) => {
+      const retA =
+        a.stability > 0
+          ? computeRetrievability(a.lastReview ? (now - a.lastReview) / 86_400_000 : 0, a.stability)
+          : 0;
+      const retB =
+        b.stability > 0
+          ? computeRetrievability(b.lastReview ? (now - b.lastReview) / 86_400_000 : 0, b.stability)
+          : 0;
+      if (Math.abs(retA - retB) > 0.001) return retA - retB;
+      return a.due - b.due;
+    });
+
     const spotlightCard =
-      dueCards[0] ?? newCards[0] ?? eligibleCards[0] ?? null;
+      sortedDueCards[0] ?? newCards[0] ?? eligibleCards[0] ?? null;
 
     return {
       dueCount: dueCards.length,

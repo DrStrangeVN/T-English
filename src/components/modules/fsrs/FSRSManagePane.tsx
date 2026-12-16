@@ -41,6 +41,7 @@ interface FSRSManagePaneProps {
       meaningEn?: string;
       collocations?: string[];
       mnemonic?: string;
+      nuance?: string;
       cefr?: FsrsCard['cefr'];
     }>
   ) => void;
@@ -56,6 +57,7 @@ interface FSRSManagePaneProps {
     meaningEn?: string;
     collocations?: string[];
     mnemonic?: string;
+    nuance?: string;
     cefr?: FsrsCard['cefr'];
   }) => void;
   onBatchDelete: (ids: string[]) => void;
@@ -89,7 +91,14 @@ export const FSRSManagePane: React.FC<FSRSManagePaneProps> = ({
 }) => {
   const [viewType, setViewType] = useState<'list' | 'grid'>('list');
   const [statusFilter, setStatusFilter] = useState<'all' | 'leeches' | 'suspended'>('all');
+  const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
+  const [targetMoveDeck, setTargetMoveDeck] = useState('Priority Focus Deck');
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const destinationDeckOptions = useMemo(() => {
+    const base = decks.filter((d) => d !== 'All');
+    return Array.from(new Set(['Priority Focus Deck', ...base]));
+  }, [decks]);
 
   const retention = useMemo(
     () => computeTrueRetention(reviewHistory, cards, desiredRetention, 30),
@@ -136,6 +145,7 @@ export const FSRSManagePane: React.FC<FSRSManagePaneProps> = ({
         translationVi: c.translationVi,
         collocations: c.collocations,
         mnemonic: c.mnemonic,
+        nuance: c.nuance,
         deck: c.deck,
         cefr: c.cefr,
       }));
@@ -396,6 +406,7 @@ export const FSRSManagePane: React.FC<FSRSManagePaneProps> = ({
           {filteredCards.map((c) => {
             const checked = selectedIds.includes(c.id);
             const leech = isLeechCard(c);
+            const buried = typeof c.buriedUntil === 'number' && c.buriedUntil > now;
             return (
               <div key={c.id} className="card" style={{ opacity: c.suspended ? 0.65 : 1 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -411,14 +422,25 @@ export const FSRSManagePane: React.FC<FSRSManagePaneProps> = ({
                     <b style={{ fontSize: 14.5 }}>{c.word}</b>
                     <span className="mono" style={{ fontSize: 12, color: 'var(--cyan)' }}>{c.ipa}</span>
                     {leech && <span className="tag" style={{ color: 'var(--rose)' }}>Leech</span>}
+                    {buried && <span className="tag" style={{ color: 'var(--indigo)', background: 'var(--indigo-s)' }}>Bury 24h</span>}
                   </div>
                   <span className="tag">{c.cefr}</span>
                 </div>
                 <div style={{ fontSize: 13 }}>{c.meaningVi}</div>
                 <div style={{ fontSize: 12, color: 'var(--muted)' }}>Collocations: {c.collocations.join(' · ')}</div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 2 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 2, gap: 6, flexWrap: 'wrap' }}>
                   <span style={{ fontSize: 11.5, color: 'var(--dim)' }}>S = {c.stability.toFixed(1)}d · {c.deck}</span>
                   <div style={{ display: 'flex', gap: 4 }}>
+                    {onBuryCard && (
+                      <button
+                        type="button"
+                        className="gb sm"
+                        onClick={() => onBuryCard(c.id, !buried)}
+                        title="Hoãn thẻ sang ngày mai (24h)"
+                      >
+                        {buried ? 'Hủy Bury' : 'Bury'}
+                      </button>
+                    )}
                     {onSuspendCard && (
                       <button type="button" className="gb sm" onClick={() => onSuspendCard(c.id, !c.suspended)}>
                         {c.suspended ? 'Bật lại' : 'Ẩn'}
@@ -453,15 +475,29 @@ export const FSRSManagePane: React.FC<FSRSManagePaneProps> = ({
           <IconDownload size={12} />
           <span>Xuất Anki</span>
         </button>
+        <select
+          aria-label="Chọn bộ thẻ đích để chuyển hàng loạt"
+          className="input-field"
+          style={{ height: 28, padding: '0 8px', fontSize: 11.5, width: 'auto', maxWidth: 170 }}
+          value={targetMoveDeck}
+          onChange={(e) => setTargetMoveDeck(e.target.value)}
+        >
+          {destinationDeckOptions.map((d) => (
+            <option key={d} value={d}>
+              {d}
+            </option>
+          ))}
+        </select>
         <button
           type="button"
           className="gb sm"
           onClick={() => {
-            onBatchMoveDeck(selectedIds, 'Priority Focus Deck');
+            onBatchMoveDeck(selectedIds, targetMoveDeck || 'Priority Focus Deck');
             onSetSelectedIds([]);
+            setConfirmBatchDelete(false);
           }}
         >
-          Gộp Priority
+          Chuyển bộ thẻ
         </button>
         <button
           type="button"
@@ -473,17 +509,38 @@ export const FSRSManagePane: React.FC<FSRSManagePaneProps> = ({
         >
           Luyện nói AI ({selectedIds.length})
         </button>
-        <button
-          type="button"
-          className="gb sm"
-          style={{ color: 'var(--rose)' }}
-          onClick={() => {
-            onBatchDelete(selectedIds);
-            onSetSelectedIds([]);
-          }}
-        >
-          Xóa
-        </button>
+        {confirmBatchDelete ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+            <button
+              type="button"
+              className="gb sm"
+              style={{ color: 'var(--rose)', borderColor: 'var(--rose)' }}
+              onClick={() => {
+                onBatchDelete(selectedIds);
+                onSetSelectedIds([]);
+                setConfirmBatchDelete(false);
+              }}
+            >
+              Xác nhận xóa ({selectedIds.length})
+            </button>
+            <button
+              type="button"
+              className="gb sm"
+              onClick={() => setConfirmBatchDelete(false)}
+            >
+              Hủy
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="gb sm"
+            style={{ color: 'var(--rose)' }}
+            onClick={() => setConfirmBatchDelete(true)}
+          >
+            Xóa
+          </button>
+        )}
       </div>
     </div>
   );
