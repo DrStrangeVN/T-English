@@ -434,10 +434,11 @@ export function scheduleFsrsCard(card, rating, now = Date.now(), desiredRetentio
     const rawD = (card.difficulty || 5) + deltaD * ((10 - (card.difficulty || 5)) / 9);
     const initD4 = clamp(w[4] - Math.exp(w[5] * 3) + 1, 1, 10);
     nextD = clamp(w[7] * initD4 + (1 - w[7]) * rawD, 1, 10);
+    const isSameDay = elapsedDays < 1;
     const isSameDayShortTerm =
-      elapsedDays < 1 && (card.state === 'learning' || card.state === 'relearning');
+      isSameDay && (card.state === 'learning' || card.state === 'relearning' || card.state === 'review');
     if (rVal === 1) {
-      if (isSameDayShortTerm) {
+      if (isSameDay && (card.state === 'learning' || card.state === 'relearning')) {
         nextS = nextShortTermStability(card.stability || 1, rVal);
       } else {
         const sMin = w[11] * Math.pow(card.difficulty || 5, -w[12]) * (Math.pow((card.stability || 1) + 1, w[13]) - 1) * Math.exp((1 - r) * w[14]);
@@ -447,18 +448,27 @@ export function scheduleFsrsCard(card, rating, now = Date.now(), desiredRetentio
       if (card.state === 'review') lapses += 1;
       due = now + 10 * 60_000;
     } else {
-      if (isSameDayShortTerm) {
-        nextS = nextShortTermStability(card.stability || 1, rVal);
-      } else {
-        const hardPen = rVal === 2 ? w[15] : 1;
-        const easyBonus = rVal === 4 ? w[16] : 1;
+      const computeRecallS = (ratingVal) => {
+        const hardPen = ratingVal === 2 ? w[15] : 1;
+        const easyBonus = ratingVal === 4 ? w[16] : 1;
         const gain = Math.exp(w[8]) * (11 - (card.difficulty || 5)) * Math.pow(card.stability || 1, -w[9]) * (Math.exp((1 - r) * w[10]) - 1) * hardPen * easyBonus;
-        nextS = Math.max(0.1, (card.stability || 1) * (1 + gain));
-      }
+        return Math.max(0.1, (card.stability || 1) * (1 + gain));
+      };
+      nextS = isSameDayShortTerm ? nextShortTermStability(card.stability || 1, rVal) : computeRecallS(rVal);
+      const rawGoodDays = nextInterval(
+        isSameDayShortTerm ? nextShortTermStability(card.stability || 1, 3) : computeRecallS(3),
+        desiredRetention
+      );
       nextState = 'review';
       scheduledDays = nextInterval(nextS, desiredRetention);
-      if (rVal === 2) scheduledDays = Math.max(1, Math.min(scheduledDays, Math.round((card.scheduledDays || 1) * 1.2) || 1));
-      if (rVal === 4) scheduledDays = Math.max(scheduledDays + 1, Math.round(scheduledDays * 1.25));
+      if (rVal === 2) {
+        const hardCap = rawGoodDays > 1
+          ? Math.max(1, Math.min(rawGoodDays - 1, Math.round((card.scheduledDays || 1) * 1.2) || 1))
+          : 1;
+        scheduledDays = Math.max(1, Math.min(scheduledDays, hardCap));
+      } else if (rVal === 4) {
+        scheduledDays = Math.max(rawGoodDays + 1, scheduledDays + 1, Math.round(scheduledDays * 1.25));
+      }
       due = now + scheduledDays * MS_PER_DAY;
     }
   }
@@ -969,8 +979,8 @@ export const MCP_TOOLS = [
       type: 'object',
       properties: {
         enabled: { type: 'boolean' },
-        intervalMinutes: { type: 'number', enum: [5, 10, 15, 30, 45, 60] },
-        source: { type: 'string', enum: ['due', 'weak', 'all', 'deck'] },
+        intervalMinutes: { type: 'number', enum: [5, 15, 30, 60, 120] },
+        source: { type: 'string', enum: ['due', 'new', 'weak', 'all'] },
         deckFilter: { type: 'string' },
         style: { type: 'string', enum: ['flash', 'quiz'] },
         autoSpeak: { type: 'boolean' },
@@ -1637,10 +1647,10 @@ export function executeTool(name, args = {}, options = {}) {
     case 'update_vocab_notifications': {
       const patch = {};
       if (typeof args.enabled === 'boolean') patch.enabled = args.enabled;
-      if (args.intervalMinutes !== undefined && [5, 10, 15, 30, 45, 60].includes(Number(args.intervalMinutes))) {
+      if (args.intervalMinutes !== undefined && [5, 15, 30, 60, 120].includes(Number(args.intervalMinutes))) {
         patch.intervalMinutes = Number(args.intervalMinutes);
       }
-      if (typeof args.source === 'string' && ['due', 'weak', 'all', 'deck'].includes(args.source)) {
+      if (typeof args.source === 'string' && ['due', 'new', 'weak', 'all'].includes(args.source)) {
         patch.source = args.source;
       }
       if (typeof args.deckFilter === 'string' && args.deckFilter.trim()) {

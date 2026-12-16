@@ -78,15 +78,17 @@ export const WritingStudioView: React.FC<WritingStudioViewProps> = ({
 
   useEffect(() => {
     if (!timerActive) return;
-    if (secondsLeft <= 0) {
-      setTimerActive(false);
-      onShowToast('Hết thời gian làm bài Writing!');
-      return;
-    }
     const id = window.setInterval(() => {
       setSecondsLeft((s) => (s > 1 ? s - 1 : 0));
     }, 1000);
     return () => window.clearInterval(id);
+  }, [timerActive]);
+
+  useEffect(() => {
+    if (timerActive && secondsLeft <= 0) {
+      setTimerActive(false);
+      onShowToast('Hết thời gian làm bài Writing!');
+    }
   }, [timerActive, secondsLeft, onShowToast]);
 
   const updateEssayText = (nextText: string, targetPromptId: string = prompt.id) => {

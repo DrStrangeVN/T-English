@@ -485,9 +485,9 @@ export function hydrateState(parsed: Partial<TEnglishState>): TEnglishState {
         : [],
     },
     memoryLedger: Array.isArray(parsed.memoryLedger) ? parsed.memoryLedger : fallback.memoryLedger,
-    writingDrafts: parsed.writingDrafts && typeof parsed.writingDrafts === 'object' ? parsed.writingDrafts : {},
+    writingDrafts: isPlainObject(parsed.writingDrafts) ? parsed.writingDrafts as Record<string, string> : {},
     writingHistory:
-      parsed.writingHistory && typeof parsed.writingHistory === 'object'
+      isPlainObject(parsed.writingHistory)
         ? Object.fromEntries(
             Object.entries(parsed.writingHistory).map(([k, v]) => [
               k,
@@ -497,7 +497,7 @@ export function hydrateState(parsed: Partial<TEnglishState>): TEnglishState {
         : {},
     customArticles: Array.isArray(parsed.customArticles) ? parsed.customArticles.slice(0, 30) : [],
     customScenarios: Array.isArray(parsed.customScenarios) ? parsed.customScenarios.slice(0, 20) : [],
-    tutorSessions: parsed.tutorSessions && typeof parsed.tutorSessions === 'object' ? parsed.tutorSessions : {},
+    tutorSessions: isPlainObject(parsed.tutorSessions) ? parsed.tutorSessions as Record<string, SavedTutorSession> : {},
     notificationHistory: Array.isArray(parsed.notificationHistory) ? parsed.notificationHistory.slice(0, 500) : [],
     reviewHistory: Array.isArray(parsed.reviewHistory) ? parsed.reviewHistory.slice(-1000) : [],
   };
@@ -588,6 +588,10 @@ export function importStateBackup(rawJson: string): TEnglishState {
     throw new Error('Tệp backup JSON không hợp lệ hoặc thiếu danh sách thẻ FSRS.');
   }
   const stats = candidate.stats;
+  if ((stats !== undefined && !isPlainObject(stats)) ||
+      (candidate.settings !== undefined && !isPlainObject(candidate.settings))) {
+    throw new Error('Tiến độ hoặc cài đặt học không hợp lệ.');
+  }
   const notifications = candidate.settings?.vocabNotifications;
   const aiCfg = candidate.settings?.aiConfig;
   const ttsCfg = candidate.settings?.ttsConfig;
@@ -640,6 +644,7 @@ export function importStateBackup(rawJson: string): TEnglishState {
             !isPlainObject(snap) ||
             typeof snap.id !== 'string' ||
             typeof snap.text !== 'string' ||
+            typeof snap.tone !== 'string' ||
             ![snap.timestamp, snap.overallBand, snap.wordCount].every(Number.isFinite))))) ||
       (candidate.tutorSessions !== undefined && (!isPlainObject(candidate.tutorSessions) ||
         Object.values(candidate.tutorSessions).some((s) => !isPlainObject(s) || !Array.isArray(s.turns) || !Array.isArray(s.completedMissions)))) ||

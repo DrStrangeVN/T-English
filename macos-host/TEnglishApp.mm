@@ -214,6 +214,33 @@ static NSUInteger FindValidUtf8PrefixLength(const uint8_t *bytes, NSUInteger len
     return have < expected ? (length - have) : length;
 }
 
+static NSString *DecodeUtf8Lossy(const uint8_t *bytes, NSUInteger length) {
+    if (!bytes || length == 0) return @"";
+    NSString *strict = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+    if (strict) return strict;
+    NSMutableString *out = [NSMutableString stringWithCapacity:length];
+    NSUInteger i = 0;
+    while (i < length) {
+        uint8_t b0 = bytes[i];
+        NSUInteger seqLen = 0;
+        if ((b0 & 0x80) == 0x00) seqLen = 1;
+        else if ((b0 & 0xE0) == 0xC0) seqLen = 2;
+        else if ((b0 & 0xF0) == 0xE0) seqLen = 3;
+        else if ((b0 & 0xF8) == 0xF0) seqLen = 4;
+        if (seqLen > 0 && i + seqLen <= length) {
+            NSString *piece = [[NSString alloc] initWithBytes:bytes + i length:seqLen encoding:NSUTF8StringEncoding];
+            if (piece) {
+                [out appendString:piece];
+                i += seqLen;
+                continue;
+            }
+        }
+        [out appendString:@"\uFFFD"];
+        i += 1;
+    }
+    return out;
+}
+
 static NSTimeInterval StatAgeSeconds(const struct stat *st) {
     NSTimeInterval modSec = (NSTimeInterval)st->st_mtimespec.tv_sec + ((NSTimeInterval)st->st_mtimespec.tv_nsec / 1e9);
     NSTimeInterval nowSec = [[NSDate date] timeIntervalSince1970];
@@ -499,12 +526,14 @@ static BOOL HasPendingMcpInboxFiles(NSString *dir) {
 @property (nonatomic, copy) NSString *activeSpeechSessionId;
 @property (nonatomic, copy) NSString *pendingSpeechSessionId;
 @property (nonatomic, assign) BOOL speechActive;
+@property (nonatomic, assign) BOOL speechStopping;
+@property (nonatomic, strong) id speechPcmLock;
 @property (nonatomic, strong) NSMutableData *speechPcm16Data;
 @property (nonatomic, assign) uint32_t speechPcmSampleRate;
 @property (nonatomic, assign) BOOL lightMode;
 @property (nonatomic, copy) NSString *glassMode;
 @property (nonatomic, assign) BOOL userReduceTransparency;
-@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSMutableDictionary *> *httpTaskMeta;
+@property (nonatomic, strong) NSMutableDictionary<NSValue *, NSMutableDictionary *> *httpTaskMeta;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSURLSessionDataTask *> *streamTasksById;
 @property (nonatomic, strong) NSDictionary *pendingDeepLink;
 @property (nonatomic, assign) BOOL globalHotkeyEnabled;
@@ -536,6 +565,8 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
         _localVieneuPort = 8766;
         _detectedVieneuPort = 0;
         _vieneuStderrLines = [NSMutableArray array];
+        _speechPcmLock = [[NSObject alloc] init];
+        _speechStopping = NO;
         _httpTaskMeta = [NSMutableDictionary dictionary];
         _streamTasksById = [NSMutableDictionary dictionary];
         _hudQuizButtons = [NSMutableArray array];
@@ -820,9 +851,10 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask
     didReceiveResponse:(NSURLResponse *)response
      completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
+    NSValue *taskKey = [NSValue valueWithPointer:(__bridge const void *)dataTask];
     NSMutableDictionary *meta = nil;
     @synchronized (self) {
-        meta = self.httpTaskMeta[@(dataTask.taskIdentifier)];
+        meta = self.httpTaskMeta[taskKey];
     }
     if (!meta) {
         completionHandler(NSURLSessionResponseAllow);
@@ -832,7 +864,8 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
     NSInteger status = httpResp ? httpResp.statusCode : 0;
     BOOL ok = (status >= 200 && status < 300);
     NSString *contentType = httpResp.MIMEType.lowercaseString ?: @"application/octet-stream";
-    BOOL isBinaryOrAudio = [contentType hasPrefix:@"audio/"] || [contentType isEqualToString:@"application/octet-stream"];
+    BOOL isStream = [meta[@"isStream"] boolValue];
+    BOOL isBinaryOrAudio = !isStream && ([contentType hasPrefix:@"audio/"] || [contentType isEqualToString:@"application/octet-stream"]);
     NSUInteger maxBytes = isBinaryOrAudio ? (16 * 1024 * 1024) : (4 * 1024 * 1024);
 
     @synchronized (self) {
@@ -851,7 +884,7 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
         return;
     }
 
-    if ([meta[@"isStream"] boolValue]) {
+    if (isStream) {
         NSString *requestId = meta[@"requestId"] ?: @"";
         WKWebView *targetWv = [meta[@"sourceWebView"] isKindOfClass:[WKWebView class]] ? meta[@"sourceWebView"] : nil;
         [self dispatchEventName:@"tenglish-http-stream"
@@ -870,6 +903,7 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
 
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data {
     if (!data || data.length == 0) return;
+    NSValue *taskKey = [NSValue valueWithPointer:(__bridge const void *)dataTask];
     NSMutableDictionary *meta = nil;
     BOOL isStream = NO;
     BOOL exceeded = NO;
@@ -878,7 +912,7 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
     WKWebView *targetWv = nil;
 
     @synchronized (self) {
-        meta = self.httpTaskMeta[@(dataTask.taskIdentifier)];
+        meta = self.httpTaskMeta[taskKey];
         if (!meta) return;
         NSUInteger maxBytes = [meta[@"maxBytes"] unsignedIntegerValue] ?: (4 * 1024 * 1024);
         NSUInteger totalBytes = [meta[@"totalBytes"] unsignedIntegerValue] + data.length;
@@ -895,10 +929,7 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
                 [pending appendData:data];
                 NSUInteger validLen = FindValidUtf8PrefixLength((const uint8_t *)pending.bytes, pending.length);
                 if (validLen > 0) {
-                    chunkText = [[NSString alloc] initWithBytes:pending.bytes length:validLen encoding:NSUTF8StringEncoding];
-                    if (!chunkText) {
-                        chunkText = [[NSString alloc] initWithData:[pending subdataWithRange:NSMakeRange(0, validLen)] encoding:NSISOLatin1StringEncoding] ?: @"";
-                    }
+                    chunkText = DecodeUtf8Lossy((const uint8_t *)pending.bytes, validLen);
                     [pending replaceBytesInRange:NSMakeRange(0, validLen) withBytes:nullptr length:0];
                 }
             } else {
@@ -924,11 +955,12 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
 }
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    NSValue *taskKey = [NSValue valueWithPointer:(__bridge const void *)task];
     NSMutableDictionary *meta = nil;
     @synchronized (self) {
-        meta = self.httpTaskMeta[@(task.taskIdentifier)];
+        meta = self.httpTaskMeta[taskKey];
         if (meta) {
-            [self.httpTaskMeta removeObjectForKey:@(task.taskIdentifier)];
+            [self.httpTaskMeta removeObjectForKey:taskKey];
             NSString *rid = meta[@"requestId"];
             if (rid.length > 0 && self.streamTasksById[rid] == task) {
                 [self.streamTasksById removeObjectForKey:rid];
@@ -947,7 +979,7 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
     if (isStream) {
         NSMutableData *pending = meta[@"pendingUtf8"];
         if (!error && !tooLarge && pending.length > 0) {
-            NSString *tail = [[NSString alloc] initWithData:pending encoding:NSUTF8StringEncoding] ?: @"";
+            NSString *tail = DecodeUtf8Lossy((const uint8_t *)pending.bytes, pending.length);
             if (tail.length > 0) {
                 [self dispatchEventName:@"tenglish-http-stream"
                                 payload:@{@"requestId": requestId, @"type": @"chunk", @"text": tail}
@@ -1367,9 +1399,11 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
 
     NSURLSession *session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:self delegateQueue:nil];
     NSURLSessionDataTask *task = [session dataTaskWithRequest:req];
+    NSValue *taskKey = [NSValue valueWithPointer:(__bridge const void *)task];
     @synchronized (self) {
         if (!self.httpTaskMeta) self.httpTaskMeta = [NSMutableDictionary dictionary];
         NSMutableDictionary *meta = [@{
+            @"task": task,
             @"requestId": requestId,
             @"eventName": eventName,
             @"isStream": @NO,
@@ -1378,7 +1412,7 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
             @"maxBytes": @(4 * 1024 * 1024)
         } mutableCopy];
         if (sourceWebView) meta[@"sourceWebView"] = sourceWebView;
-        self.httpTaskMeta[@(task.taskIdentifier)] = meta;
+        self.httpTaskMeta[taskKey] = meta;
     }
     [task resume];
     [session finishTasksAndInvalidate];
@@ -1404,10 +1438,12 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
 
     NSURLSession *session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:self delegateQueue:nil];
     NSURLSessionDataTask *task = [session dataTaskWithRequest:req];
+    NSValue *taskKey = [NSValue valueWithPointer:(__bridge const void *)task];
     @synchronized (self) {
         if (!self.httpTaskMeta) self.httpTaskMeta = [NSMutableDictionary dictionary];
         if (!self.streamTasksById) self.streamTasksById = [NSMutableDictionary dictionary];
         NSMutableDictionary *meta = [@{
+            @"task": task,
             @"requestId": requestId,
             @"eventName": @"tenglish-http-stream",
             @"isStream": @YES,
@@ -1416,7 +1452,7 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
             @"maxBytes": @(4 * 1024 * 1024)
         } mutableCopy];
         if (sourceWebView) meta[@"sourceWebView"] = sourceWebView;
-        self.httpTaskMeta[@(task.taskIdentifier)] = meta;
+        self.httpTaskMeta[taskKey] = meta;
         if (requestId.length > 0) {
             self.streamTasksById[requestId] = task;
         }
@@ -1609,22 +1645,31 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
 }
 
 - (void)handleCheckLocalVieneuStatus:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
+    NSString *requestId = [dict[@"requestId"] isKindOfClass:[NSString class]] ? dict[@"requestId"] : @"";
     NSInteger port = ValidateLoopbackPort(dict[@"port"], self.localVieneuPort ?: 8766);
     BOOL autoProbe = [dict[@"autoProbe"] boolValue];
-    BOOL running = LocalVieneuPortInUse(port);
-    NSInteger detectedPort = running ? port : (autoProbe ? [self probeLocalVieneuPorts] : 0);
-    if (detectedPort > 0) self.detectedVieneuPort = detectedPort;
-    [self dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
-        @"requestId": dict[@"requestId"] ?: @"",
-        @"ok": @YES,
-        @"running": @(running || detectedPort > 0),
-        @"port": @(detectedPort > 0 ? detectedPort : port),
-        @"detectedPort": @(detectedPort),
-        @"stderrTail": [self snapshotVieneuStderrLines],
-        @"message": (running || detectedPort > 0)
-            ? [NSString stringWithFormat:@"Cổng VieNeu %ld đang hoạt động.", (long)(detectedPort > 0 ? detectedPort : port)]
-            : [NSString stringWithFormat:@"Cổng VieNeu %ld chưa mở.", (long)port]
-    } toWebView:sourceWebView];
+    __weak TEnglishAppDelegate *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        TEnglishAppDelegate *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        BOOL running = LocalVieneuPortInUse(port);
+        NSInteger detectedPort = running ? port : (autoProbe ? [strongSelf probeLocalVieneuPorts] : 0);
+        NSArray<NSString *> *stderrTail = [strongSelf snapshotVieneuStderrLines];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (detectedPort > 0) strongSelf.detectedVieneuPort = detectedPort;
+            [strongSelf dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
+                @"requestId": requestId,
+                @"ok": @YES,
+                @"running": @(running || detectedPort > 0),
+                @"port": @(detectedPort > 0 ? detectedPort : port),
+                @"detectedPort": @(detectedPort),
+                @"stderrTail": stderrTail,
+                @"message": (running || detectedPort > 0)
+                    ? [NSString stringWithFormat:@"Cổng VieNeu %ld đang hoạt động.", (long)(detectedPort > 0 ? detectedPort : port)]
+                    : [NSString stringWithFormat:@"Cổng VieNeu %ld chưa mở.", (long)port]
+            } toWebView:sourceWebView];
+        });
+    });
 }
 
 - (void)handleStopLocalVieneu:(NSDictionary *)dict fromWebView:(WKWebView *)sourceWebView {
@@ -1634,24 +1679,34 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
         self.vieneuStderrPipe.fileHandleForReading.readabilityHandler = nil;
         self.vieneuStderrPipe = nil;
     }
-    if (self.localVieneuTask && self.localVieneuTask.isRunning) {
-        [self.localVieneuTask terminate];
-        NSDate *waitUntil = [NSDate dateWithTimeIntervalSinceNow:0.35];
-        while (self.localVieneuTask.isRunning && waitUntil.timeIntervalSinceNow > 0) {
-            usleep(15000);
-        }
-    }
+    NSTask *taskToStop = self.localVieneuTask;
     self.localVieneuTask = nil;
-    BOOL stillRunning = LocalVieneuPortInUse(port);
-    [self dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
-        @"requestId": requestId,
-        @"ok": @YES,
-        @"running": @(stillRunning),
-        @"port": @(port),
-        @"message": stillRunning
-            ? [NSString stringWithFormat:@"Đã dừng tiến trình cục bộ, nhưng cổng %ld vẫn đang được một dịch vụ khác giữ.", (long)port]
-            : [NSString stringWithFormat:@"Đã tắt tiến trình VieNeu Direct Engine cục bộ (cổng %ld).", (long)port]
-    } toWebView:sourceWebView];
+    if (taskToStop && taskToStop.isRunning) {
+        [taskToStop terminate];
+    }
+    __weak TEnglishAppDelegate *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (taskToStop && taskToStop.isRunning) {
+            NSDate *waitUntil = [NSDate dateWithTimeIntervalSinceNow:0.35];
+            while (taskToStop.isRunning && waitUntil.timeIntervalSinceNow > 0) {
+                usleep(15000);
+            }
+        }
+        BOOL stillRunning = LocalVieneuPortInUse(port);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            TEnglishAppDelegate *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf dispatchEventName:@"tenglish-vieneu-daemon" payload:@{
+                @"requestId": requestId,
+                @"ok": @YES,
+                @"running": @(stillRunning),
+                @"port": @(port),
+                @"message": stillRunning
+                    ? [NSString stringWithFormat:@"Đã dừng tiến trình cục bộ, nhưng cổng %ld vẫn đang được một dịch vụ khác giữ.", (long)port]
+                    : [NSString stringWithFormat:@"Đã tắt tiến trình VieNeu Direct Engine cục bộ (cổng %ld).", (long)port]
+            } toWebView:sourceWebView];
+        });
+    });
 }
 
 // Native macOS On-Device Speech Recognition (SFSpeechRecognizer + AVAudioEngine RMS/Pause Telemetry)
@@ -1661,6 +1716,7 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
     WKWebView *targetView = self.speechSourceWebView ?: self.webView;
     BOOL wasActive = self.speechActive;
     self.speechActive = NO;
+    self.speechStopping = NO;
     self.pendingSpeechSessionId = nil;
 
     if (self.audioEngine) {
@@ -1696,7 +1752,8 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
 
     NSData *capturedPcm = nil;
     uint32_t capturedSr = self.speechPcmSampleRate;
-    @synchronized (self) {
+    id pcmLock = self.speechPcmLock ?: self;
+    @synchronized (pcmLock) {
         if (emitEnded && self.speechPcm16Data.length > 3200) {
             capturedPcm = [self.speechPcm16Data copy];
         }
@@ -1768,10 +1825,12 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
     self.activeSpeechSessionId = sessionId;
     self.pendingSpeechSessionId = sessionId;
     self.speechActive = YES;
+    self.speechStopping = NO;
     double rawSampleRate = format.sampleRate;
     int downsampleStep = (int)MAX(1.0, round(rawSampleRate / 16000.0));
     uint32_t outSampleRate = (uint32_t)MAX(8000.0, round(rawSampleRate / (double)downsampleStep));
-    @synchronized (self) {
+    id pcmLock = self.speechPcmLock ?: self;
+    @synchronized (pcmLock) {
         self.speechPcm16Data = [NSMutableData dataWithCapacity:65536];
         self.speechPcmSampleRate = outSampleRate;
     }
@@ -1807,7 +1866,7 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
                 }
 
                 // Append downsampled mono PCM16 (capped at ~3MB ≈ 95s at 16kHz) for zero-dual-mic A/B playback
-                @synchronized (strongSelf) {
+                @synchronized (strongSelf.speechPcmLock ?: strongSelf) {
                     if (strongSelf.speechPcm16Data && strongSelf.speechPcm16Data.length < 3 * 1024 * 1024) {
                         AVAudioFrameCount outSamples = (buffer.frameLength + (AVAudioFrameCount)downsampleStep - 1) / (AVAudioFrameCount)downsampleStep;
                         int16_t stackBuf[1024];
@@ -1896,13 +1955,16 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
                     [strongSelf teardownNativeSpeechCaptureEmitEnded:YES];
                 }
             } else if (error) {
-                [strongSelf dispatchEventName:@"tenglish-native-speech"
-                                      payload:@{
-                                          @"sessionId": capturedSessionId,
-                                          @"type": @"error",
-                                          @"error": error.localizedDescription ?: @"speech_recognition_error"
-                                      }
-                                    toWebView:sourceWebView];
+                // During graceful stop flush, SFSpeechRecognizer commonly fires benign "No speech detected"/canceled errors
+                if (!strongSelf.speechStopping) {
+                    [strongSelf dispatchEventName:@"tenglish-native-speech"
+                                          payload:@{
+                                              @"sessionId": capturedSessionId,
+                                              @"type": @"error",
+                                              @"error": error.localizedDescription ?: @"speech_recognition_error"
+                                          }
+                                        toWebView:sourceWebView];
+                }
                 [strongSelf teardownNativeSpeechCaptureEmitEnded:YES];
             }
         });
@@ -1967,7 +2029,9 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
         self.pendingSpeechSessionId = nil;
     }
 
-    if (self.speechActive && self.speechRequest && self.speechTask) {
+    if (self.speechActive && self.speechTask) {
+        if (self.speechStopping) return;
+        self.speechStopping = YES;
         // Flush final recognition words cleanly before tearing down the task (350ms grace timeout)
         if (self.audioEngine) {
             @try {
@@ -1978,8 +2042,15 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
             }
             self.audioEngine = nil;
         }
+        if (self.speechRequest) {
+            @try {
+                [self.speechRequest endAudio];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
+            self.speechRequest = nil;
+        }
         @try {
-            [self.speechRequest endAudio];
             [self.speechTask finish];
         } @catch (NSException *ex) {
             (void)ex;
@@ -2066,6 +2137,7 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
 }
 
 - (void)hudSnoozeClicked:(id)sender {
+    if (self.hudActed) return;
     NSString *cid = self.activeHudCardId;
     self.hudActed = YES;
     [self dismissVocabHud];
@@ -2081,6 +2153,7 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
 }
 
 - (void)hudRateWithRating:(NSInteger)rating outcome:(NSString *)outcome {
+    if (self.hudActed) return;
     NSString *cid = self.activeHudCardId;
     self.hudActed = YES;
     [self dismissVocabHud];
@@ -2173,6 +2246,10 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
 }
 
 - (void)hudCloseClicked:(id)sender {
+    if (self.hudActed) {
+        [self dismissVocabHud];
+        return;
+    }
     NSString *cid = self.activeHudCardId;
     self.hudActed = YES;
     [self dismissVocabHud];
@@ -2234,7 +2311,8 @@ static int32_t TEnglishGlobalHotKeyCallback(void *nextHandler, void *theEvent, v
                                                                 defer:NO];
     panel.level = NSFloatingWindowLevel;
     panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
-    panel.opaque = effectiveReduce;
+    // Keep borderless rounded panel non-opaque so rounded 18px corners never draw black artifacts; solid bg layer provides full opacity when Reduce Transparency is on
+    panel.opaque = NO;
     panel.backgroundColor = [NSColor clearColor];
     panel.hasShadow = YES;
     panel.appearance = [NSAppearance appearanceNamed:(self.lightMode ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua)];

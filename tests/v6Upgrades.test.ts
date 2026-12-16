@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { createServer } from 'node:http';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -208,6 +209,10 @@ describe('T-English v6.0 Core Lexicon, Sound Gate, Storage Hardening & FSRS', ()
     const reviewNoFuzz = scheduleCard(buriedCard, 3, now, 0.9);
     expect(reviewNoFuzz.scheduledDays).toBeGreaterThanOrEqual(5);
 
+    // Strict Hard < Good separation when Good > 1d
+    const reviewHard = scheduleCard(buriedCard, 2, now, 0.9);
+    expect(reviewHard.scheduledDays).toBeLessThan(reviewNoFuzz.scheduledDays);
+
     // Lossless Translation_VI + Nuance CSV round-trip
     const csv = exportCardsToAnkiCsv([buriedCard]);
     expect(csv).toContain('Translation_VI');
@@ -335,6 +340,32 @@ describe('T-English v6.0 AI Streaming, Balanced JSON, Anthropic Headers & Writin
       onToken: () => {},
     });
     expect(rewriteStream.ok).toBe(true);
+
+    // Truncated JSON stream recovers clean aiText instead of dumping raw broken JSON into chat
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode('data: {"choices":[{"delta":{"content":"{\\"aiText\\":\\"Recovered clean reply from truncated stream"}}]}\n\n')
+          );
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    });
+    const recovered = await generateTutorReply({
+      scenarioTitle: sc.title,
+      scenarioPrompt: 'Test',
+      userText: 'Testing recovery',
+      history: [],
+      memoryLedger: [],
+      config: { provider: 'openai', apiKey: 'sk-test', model: 'gpt-4.1-mini', ollamaUrl: '' },
+      onStreamToken: () => {},
+    });
+    expect(recovered.source).toBe('live');
+    expect(recovered.aiText).toBe('Recovered clean reply from truncated stream');
+    expect(recovered.aiText.startsWith('{')).toBe(false);
   });
 
   it('guards NaN bands in evaluateWritingWithAI and avoids single-word false collocation hits', async () => {
@@ -460,6 +491,28 @@ describe('T-English v6.0 SpeechIO: voiceschanged, VieNeu mode & cancellation, We
     await new Promise((r) => setTimeout(r, 120));
     expect(pollCalls).toBe(afterStopCalls);
     Object.defineProperty(window, 'speechSynthesis', { value: origSynth, configurable: true });
+
+    // Native macOS speech bridge preserves non-empty latest transcript when empty interim/final arrives
+    const posted: Array<Record<string, unknown>> = [];
+    const origWebkit = (window as unknown as Record<string, unknown>).webkit;
+    (window as unknown as Record<string, unknown>).webkit = {
+      messageHandlers: { tenglish: { postMessage: (m: Record<string, unknown>) => posted.push(m) } },
+    };
+    try {
+      const finals: string[] = [];
+      const sess = startSpeechCapture({
+        onFinal: (txt) => finals.push(txt),
+      });
+      expect(sess).not.toBeNull();
+      const sid = String(posted[0]?.sessionId ?? '');
+      window.dispatchEvent(new CustomEvent('tenglish-native-speech', { detail: { sessionId: sid, type: 'interim', text: 'resilient architecture' } }));
+      window.dispatchEvent(new CustomEvent('tenglish-native-speech', { detail: { sessionId: sid, type: 'interim', text: '' } }));
+      window.dispatchEvent(new CustomEvent('tenglish-native-speech', { detail: { sessionId: sid, type: 'final', text: '' } }));
+      window.dispatchEvent(new CustomEvent('tenglish-native-speech', { detail: { sessionId: sid, type: 'ended' } }));
+      expect(finals).toEqual(['resilient architecture']);
+    } finally {
+      (window as unknown as Record<string, unknown>).webkit = origWebkit;
+    }
   });
 });
 
@@ -539,11 +592,16 @@ describe('T-English v6.0 MCP Server (23 Tools + Annotations + All Bug Fixes)', (
 
       const notif = executeTool(
         'update_vocab_notifications',
-        { enabled: true, intervalMinutes: 15, style: 'quiz', dailyCap: 30 },
+        { enabled: true, intervalMinutes: 120, source: 'new', style: 'quiz', dailyCap: 30 },
         { dataDir: dir }
       );
       expect(notif.updated).toBe(true);
-      expect(notif.vocabNotifications.intervalMinutes).toBe(15);
+      expect(notif.vocabNotifications.intervalMinutes).toBe(120);
+      expect(notif.vocabNotifications.source).toBe('new');
+      // Reject invalid enum values outside VocabNotifyInterval / VocabNotifySource
+      expect(() =>
+        executeTool('update_vocab_notifications', { intervalMinutes: 45, source: 'deck' }, { dataDir: dir })
+      ).toThrow(/valid vocabNotifications/i);
 
       // 8. analyze_speaking_transcript NaN pauseRatio guard
       const prosody = executeTool(
@@ -677,11 +735,14 @@ int main() {
         AssertTrue(IsAllowedNativeURL([NSURL URLWithString:@"http://100.64.12.3:8765/health"]), "HTTP Tailscale allowed");
         AssertTrue(!IsAllowedNativeURL([NSURL URLWithString:@"http://169.254.169.254/latest/meta-data/"]), "Link-local blocked");
 
-        // 2. UTF-8 multi-byte boundary safety (Vietnamese "ệ" = E1 BB 87)
+        // 2. UTF-8 multi-byte boundary safety (Vietnamese "ệ" = E1 BB 87) & lossy recovery
         const uint8_t splitUtf8[] = {'O', 'K', 0xE1, 0xBB};
         AssertTrue(FindValidUtf8PrefixLength(splitUtf8, 4) == 2, "Incomplete 3-byte UTF-8 held back");
         const uint8_t fullUtf8[] = {'O', 'K', 0xE1, 0xBB, 0x87};
         AssertTrue(FindValidUtf8PrefixLength(fullUtf8, 5) == 5, "Complete 3-byte UTF-8 flushed");
+        const uint8_t mixedBadUtf8[] = {0xE1, 0xBB, 0x87, 0xFF, '!'};
+        NSString *lossy = DecodeUtf8Lossy(mixedBadUtf8, 5);
+        AssertTrue([lossy containsString:@"ệ"] && [lossy containsString:@"!"], "Lossy UTF-8 preserves valid Vietnamese around invalid byte");
 
         // 3. Native F0 pitch estimation (~200 Hz sine) & WAV header builder
         const NSUInteger sr = 16000;
@@ -724,6 +785,7 @@ int main() {
             ],
         }];
         AssertTrue(del.vocabHudPanel != nil, "HUD created");
+        AssertTrue(del.vocabHudPanel.opaque == NO, "Rounded borderless HUD keeps opaque=NO to avoid black square corners");
         AssertTrue(fabs(del.vocabHudPanel.frame.size.height - 268.0) < 1.0, "Quiz HUD height preserved at 268");
         AssertTrue(del.hudQuizButtons.count == 4, "4 quiz buttons created");
 
@@ -734,8 +796,16 @@ int main() {
         }
         AssertTrue(del.hudMeaningField.hidden == NO, "Meaning revealed cleanly");
         AssertTrue(del.hudFeedbackBanner.hidden == NO, "Feedback banner shown");
+        NSUInteger countAfterQuiz = mockWeb.scripts.count;
         NSString *lastJs = mockWeb.scripts.lastObject ?: @"";
         AssertTrue([lastJs containsString:@"quiz-correct"], "Synchronous quiz-correct rate dispatched");
+
+        // Clicking rating, snooze, or close during the 1.6s quiz feedback window must NOT emit duplicate rate/dismiss events
+        [del hudRememberedClicked:nil];
+        [del hudSnoozeClicked:nil];
+        [del hudCloseClicked:nil];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+        AssertTrue(mockWeb.scripts.count == countAfterQuiz, "No duplicate rate/snooze/dismiss emitted after quiz choice acted");
 
         // Auto-expire emits dismiss when unacted
         [mockWeb.scripts removeAllObjects];
@@ -765,9 +835,10 @@ int main() {
         AssertTrue([joined containsString:@"\\"action\\":\\"review\\""], "Review action forwarded");
         AssertTrue([joined containsString:@"pragmatic"], "Add word forwarded");
 
-        // 6. Carbon global hotkey toggle + cleanup
-        [del setGlobalHotkeyEnabled:YES];
-        [del setGlobalHotkeyEnabled:NO];
+        // 6. Real Carbon global hotkey dlopen registration & clean teardown
+        (void)[del registerGlobalHotkey];
+        [del unregisterGlobalHotkey];
+        AssertTrue(del.globalHotkeyRegistered == NO, "Global hotkey cleanly unregistered");
 
         printf("NATIVE_V6_OK\\n");
     }
@@ -803,6 +874,240 @@ int main() {
         expect(out).toContain('NATIVE_V6_OK');
       } finally {
         rmSync(folder, { recursive: true, force: true });
+      }
+    },
+    45_000
+  );
+
+  it.skipIf(process.platform !== 'darwin')(
+    'proves live native NSURLSession concurrency, cross-origin 302 auth strip, split-UTF8 SSE streaming, cancel, and 4MB HTTP 413 cap',
+    async () => {
+      const netCapture: {
+        redirectedHeaders: Record<string, string | string[] | undefined> | null;
+        sseInfiniteAborted: boolean;
+      } = { redirectedHeaders: null, sseInfiniteAborted: false };
+
+      const server2 = createServer((req, res) => {
+        netCapture.redirectedHeaders = req.headers;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            ok: true,
+            gotAuth: Boolean(req.headers.authorization),
+            gotApiKey: Boolean(req.headers['x-api-key']),
+            gotVieneu: Boolean(req.headers['x-vieneu-studio-token']),
+          })
+        );
+      });
+
+      const server1 = createServer((req, res) => {
+        if (req.url === '/slow') {
+          setTimeout(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ id: 'slow' }));
+          }, 180);
+        } else if (req.url === '/fast') {
+          setTimeout(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ id: 'fast' }));
+          }, 25);
+        } else if (req.url === '/redirect') {
+          const addr2 = server2.address() as { port: number };
+          res.writeHead(302, { Location: `http://127.0.0.1:${addr2.port}/landed` });
+          res.end();
+        } else if (req.url === '/sse-utf8') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+          const msg = Buffer.from('data: {"text":"Tiếng Việt rất đẹp"}\n\n', 'utf8');
+          const splitIdx = msg.indexOf(Buffer.from('ệ', 'utf8')) + 1;
+          res.write(msg.subarray(0, splitIdx));
+          setTimeout(() => {
+            res.write(msg.subarray(splitIdx));
+            res.end();
+          }, 35);
+        } else if (req.url === '/sse-infinite') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write('data: first\n\n');
+          req.on('close', () => {
+            netCapture.sseInfiniteAborted = true;
+          });
+        } else if (req.url === '/oversize') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          const chunk = Buffer.alloc(512 * 1024, 'a');
+          for (let i = 0; i < 10; i++) res.write(chunk);
+          res.end();
+        }
+      });
+
+      await new Promise<void>((r) => server2.listen(0, '127.0.0.1', r));
+      await new Promise<void>((r) => server1.listen(0, '127.0.0.1', r));
+      const p1 = (server1.address() as { port: number }).port;
+
+      const folder = mkdtempSync(join(tmpdir(), 'tenglish-native-net-v6-'));
+      const source = join(folder, 'host-net-v6.mm');
+      const binary = join(folder, 'host-net-v6');
+      const hostPath = resolve('macos-host/TEnglishApp.mm');
+
+      writeFileSync(
+        source,
+        `
+#define main TEnglishProductionMain
+#import "${hostPath}"
+#undef main
+
+@interface NetTestDelegate : TEnglishAppDelegate
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *events;
+@end
+@implementation NetTestDelegate
+- (instancetype)init { self = [super init]; if (self) _events = [NSMutableArray array]; return self; }
+- (void)dispatchEventName:(NSString *)eventName payload:(NSDictionary *)payload toWebView:(WKWebView *)targetWebView {
+    @synchronized (self.events) {
+        [self.events addObject:@{@"event": eventName ?: @"", @"payload": payload ?: @{}}];
+    }
+}
+@end
+
+static void AssertTrue(BOOL cond, const char *msg) {
+    if (!cond) { fprintf(stderr, "FAIL: %s\\n", msg); exit(1); }
+}
+static void Pump(double sec) {
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:sec]];
+}
+
+int main() {
+    @autoreleasepool {
+        NetTestDelegate *d = [[NetTestDelegate alloc] init];
+
+        // 1. Concurrent HTTP requests must NEVER collide on taskIdentifier
+        [d handleNativeHttpRequest:@{@"requestId": @"req-slow", @"url": @"http://127.0.0.1:${p1}/slow", @"method": @"GET"} eventName:@"tenglish-http-response" fromWebView:nil];
+        [d handleNativeHttpRequest:@{@"requestId": @"req-fast", @"url": @"http://127.0.0.1:${p1}/fast", @"method": @"GET"} eventName:@"tenglish-http-response" fromWebView:nil];
+        Pump(0.5);
+
+        int slowHits = 0, fastHits = 0;
+        NSString *slowBody = @"", *fastBody = @"";
+        @synchronized (d.events) {
+            for (NSDictionary *ev in d.events) {
+                NSDictionary *p = ev[@"payload"];
+                NSData *raw = [[NSData alloc] initWithBase64EncodedString:(p[@"bodyBase64"] ?: @"") options:0];
+                NSString *txt = [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding] ?: @"";
+                if ([p[@"requestId"] isEqualToString:@"req-slow"]) { slowHits++; slowBody = txt; }
+                if ([p[@"requestId"] isEqualToString:@"req-fast"]) { fastHits++; fastBody = txt; }
+            }
+            [d.events removeAllObjects];
+        }
+        AssertTrue(slowHits == 1 && [slowBody containsString:@"\\"slow\\""], "Concurrent slow request resolved cleanly");
+        AssertTrue(fastHits == 1 && [fastBody containsString:@"\\"fast\\""], "Concurrent fast request resolved cleanly");
+
+        // 2. Cross-origin 302 strips auth headers
+        [d handleNativeHttpRequest:@{
+            @"requestId": @"req-redir",
+            @"url": @"http://127.0.0.1:${p1}/redirect",
+            @"method": @"GET",
+            @"token": @"secret-vieneu",
+            @"headers": @{@"Authorization": @"Bearer secret", @"x-api-key": @"secret-key", @"X-Custom-Ok": @"keep"}
+        } eventName:@"tenglish-http-response" fromWebView:nil];
+        Pump(0.35);
+        NSString *redirBody = @"";
+        @synchronized (d.events) {
+            for (NSDictionary *ev in d.events) {
+                NSDictionary *p = ev[@"payload"];
+                NSData *raw = [[NSData alloc] initWithBase64EncodedString:(p[@"bodyBase64"] ?: @"") options:0];
+                redirBody = [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding] ?: @"";
+            }
+            [d.events removeAllObjects];
+        }
+        AssertTrue([redirBody containsString:@"\\"gotAuth\\":false"], "Authorization stripped on cross-origin 302");
+        AssertTrue([redirBody containsString:@"\\"gotApiKey\\":false"], "x-api-key stripped on cross-origin 302");
+        AssertTrue([redirBody containsString:@"\\"gotVieneu\\":false"], "X-VieNeu-Studio-Token stripped on cross-origin 302");
+
+        // 3. Split multi-byte UTF-8 SSE stream
+        [d handleNativeHttpStreamRequest:@{@"requestId": @"req-sse", @"url": @"http://127.0.0.1:${p1}/sse-utf8", @"method": @"GET"} fromWebView:nil];
+        Pump(0.35);
+        NSMutableString *joined = [NSMutableString string];
+        BOOL sseDoneOk = NO;
+        @synchronized (d.events) {
+            for (NSDictionary *ev in d.events) {
+                NSDictionary *p = ev[@"payload"];
+                if ([p[@"type"] isEqualToString:@"chunk"]) [joined appendString:(p[@"text"] ?: @"")];
+                if ([p[@"type"] isEqualToString:@"done"]) sseDoneOk = [p[@"ok"] boolValue];
+            }
+            [d.events removeAllObjects];
+        }
+        AssertTrue(sseDoneOk && [joined containsString:@"Tiếng Việt rất đẹp"], "Multi-byte Vietnamese UTF-8 streamed intact");
+
+        // 4. Stream cancel aborts connection
+        [d handleNativeHttpStreamRequest:@{@"requestId": @"req-cancel", @"url": @"http://127.0.0.1:${p1}/sse-infinite", @"method": @"GET"} fromWebView:nil];
+        Pump(0.12);
+        [d handleCancelNativeHttpStream:@{@"requestId": @"req-cancel"}];
+        Pump(0.18);
+        BOOL cancelDone = NO;
+        @synchronized (d.events) {
+            for (NSDictionary *ev in d.events) {
+                if ([ev[@"payload"][@"type"] isEqualToString:@"done"]) cancelDone = YES;
+            }
+            [d.events removeAllObjects];
+        }
+        AssertTrue(cancelDone, "Canceled SSE stream emits done");
+
+        // 5. >4MB JSON body returns HTTP 413
+        [d handleNativeHttpRequest:@{@"requestId": @"req-big", @"url": @"http://127.0.0.1:${p1}/oversize", @"method": @"GET"} eventName:@"tenglish-http-response" fromWebView:nil];
+        Pump(0.45);
+        NSInteger bigStatus = 0;
+        @synchronized (d.events) {
+            for (NSDictionary *ev in d.events) {
+                bigStatus = [ev[@"payload"][@"status"] integerValue];
+            }
+        }
+        AssertTrue(bigStatus == 413, "Oversize JSON body returns HTTP 413");
+
+        printf("NATIVE_NET_V6_OK\\n");
+    }
+    return 0;
+}
+`,
+        'utf8'
+      );
+
+      try {
+        execFileSync(
+          'clang++',
+          [
+            '-std=c++17',
+            '-ObjC++',
+            '-fobjc-arc',
+            '-Wno-nonnull',
+            '-framework',
+            'Cocoa',
+            '-framework',
+            'WebKit',
+            '-framework',
+            'Speech',
+            '-framework',
+            'AVFoundation',
+            source,
+            '-o',
+            binary,
+          ],
+          { stdio: 'pipe', timeout: 30_000 }
+        );
+        const out = await new Promise<string>((resolveOut, rejectOut) => {
+          const child = spawn(binary);
+          let buf = '';
+          child.stdout.on('data', (d) => { buf += d.toString(); });
+          child.stderr.on('data', (d) => { buf += d.toString(); });
+          child.on('close', (code) => {
+            if (code === 0) resolveOut(buf);
+            else rejectOut(new Error(`Native net harness exited ${code}: ${buf}`));
+          });
+          child.on('error', rejectOut);
+        });
+        expect(out).toContain('NATIVE_NET_V6_OK');
+        expect(netCapture.redirectedHeaders?.['x-custom-ok']).toBe('keep');
+        expect(netCapture.redirectedHeaders?.authorization).toBeUndefined();
+        expect(netCapture.sseInfiniteAborted).toBe(true);
+      } finally {
+        rmSync(folder, { recursive: true, force: true });
+        server1.close();
+        server2.close();
       }
     },
     45_000

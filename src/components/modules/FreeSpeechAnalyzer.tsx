@@ -100,6 +100,7 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
   const recordedUrlRef = useRef<string | null>(null);
   const finalizedRef = useRef(false);
   const captureIdRef = useRef(0);
+  const stopFinalizeTimerRef = useRef<number | null>(null);
   const startMsRef = useRef<number>(0);
   const timerRef = useRef<number | null>(null);
   const transcriptRef = useRef(transcript);
@@ -142,6 +143,10 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
       mountedRef.current = false;
       captureIdRef.current += 1;
       if (timerRef.current) window.clearInterval(timerRef.current);
+      if (stopFinalizeTimerRef.current) {
+        window.clearTimeout(stopFinalizeTimerRef.current);
+        stopFinalizeTimerRef.current = null;
+      }
       stopBrowserAudioCapture();
       sessionRef.current?.stop();
       sessionRef.current = null;
@@ -188,6 +193,10 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    if (stopFinalizeTimerRef.current) {
+      window.clearTimeout(stopFinalizeTimerRef.current);
+      stopFinalizeTimerRef.current = null;
+    }
     stopBrowserAudioCapture();
     const activeSession = sessionRef.current;
     sessionRef.current = null;
@@ -198,10 +207,25 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
     const measuredSec =
       startMsRef.current > 0 ? Math.max(1, Math.round((Date.now() - startMsRef.current) / 1000)) : elapsedSec;
     if (measuredSec > 0) setElapsedSec(measuredSec);
-    const text = (finalText ?? transcriptRef.current).trim();
-    if (text && !finalizedRef.current) {
-      finalizedRef.current = true;
-      finalizeAnalysis(text, measuredSec, pauseFromSession ?? pauseRatioRef.current);
+
+    const runFinalizeIfPending = () => {
+      const text = (finalText ?? transcriptRef.current).trim();
+      if (text && !finalizedRef.current) {
+        finalizedRef.current = true;
+        finalizeAnalysis(text, measuredSec, pauseFromSession ?? pauseRatioRef.current);
+      }
+    };
+
+    // Wait briefly for macOS/WebSpeech stop-flush (350ms endAudio+finish) to deliver final words before finalizing
+    if (activeSession && finalText === undefined) {
+      const capIdAtStop = captureIdRef.current;
+      stopFinalizeTimerRef.current = window.setTimeout(() => {
+        stopFinalizeTimerRef.current = null;
+        if (!mountedRef.current || captureIdRef.current !== capIdAtStop) return;
+        runFinalizeIfPending();
+      }, 480);
+    } else {
+      runFinalizeIfPending();
     }
   };
 
@@ -212,6 +236,10 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
     }
     const capId = ++captureIdRef.current;
     const stillActive = () => mountedRef.current && captureIdRef.current === capId;
+    if (stopFinalizeTimerRef.current) {
+      window.clearTimeout(stopFinalizeTimerRef.current);
+      stopFinalizeTimerRef.current = null;
+    }
 
     setMicMessage('');
     setReport(null);
@@ -345,6 +373,10 @@ export const FreeSpeechAnalyzer: React.FC<FreeSpeechAnalyzerProps> = ({
         if (timerRef.current) {
           window.clearInterval(timerRef.current);
           timerRef.current = null;
+        }
+        if (stopFinalizeTimerRef.current) {
+          window.clearTimeout(stopFinalizeTimerRef.current);
+          stopFinalizeTimerRef.current = null;
         }
         stopBrowserAudioCapture();
         sessionRef.current = null;

@@ -1,6 +1,6 @@
 /**
- * RFC-4180 CSV & Anki TSV Flashcard Importer (Zero DOM / Zero innerHTML)
- * Supports both T-English 10-column CSV exports and generic 2..10-column Anki decks.
+ * RFC-4180 CSV & Anki TSV Flashcard Importer (Zero DOM parsing / pure string state-machine)
+ * Supports both T-English 12-column CSV exports and generic 2..10-column Anki decks.
  */
 import { lookupCoreLexicon } from '../../data/coreLexicon';
 import { wordToIpa } from '../phonetics/ipaScorer';

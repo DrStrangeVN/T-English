@@ -255,7 +255,10 @@ function buildStructuralMcpDigest(s: TEnglishState): string {
   return JSON.stringify({
     cards: s.cards.length,
     cardSig: s.cards
-      .map((c) => `${c.id}:${c.word}:${c.deck}:${c.reps}:${c.suspended ? 1 : 0}:${c.buriedUntil ?? 0}`)
+      .map(
+        (c) =>
+          `${c.id}:${c.word}:${c.ipa}:${c.meaningVi}:${c.clozeSentence}:${c.deck}:${c.reps}:${c.suspended ? 1 : 0}:${c.buriedUntil ?? 0}`
+      )
       .join('|'),
     xp: s.stats.xpTotal,
     mins: s.stats.dailyMinutesDone,
@@ -271,6 +274,7 @@ function buildStructuralMcpDigest(s: TEnglishState): string {
     reviews: s.reviewHistory.length,
     wh: Object.keys(s.writingHistory).reduce((a, k) => a + (s.writingHistory[k]?.length ?? 0), 0),
     notifs: s.notificationHistory.length,
+    notifCfg: s.settings.vocabNotifications,
     ret: s.settings.desiredRetention,
     goal: s.settings.dailyGoalMinutes,
   });
@@ -962,11 +966,31 @@ export const App: React.FC = () => {
       } else if (cmd.type === 'edit_flashcard') {
         const targetId = typeof payload.cardId === 'string' ? payload.cardId : '';
         const targetWord = typeof payload.wordMatch === 'string' ? payload.wordMatch.toLowerCase() : '';
-        const patch = (payload.patch && typeof payload.patch === 'object' ? payload.patch : {}) as Partial<FsrsCard>;
+        const rawPatch = (payload.patch && typeof payload.patch === 'object' ? payload.patch : {}) as Record<string, unknown>;
+        const safePatch: Partial<FsrsCard> = {};
+        if (typeof rawPatch.word === 'string' && rawPatch.word.trim()) {
+          safePatch.word = rawPatch.word.trim();
+          safePatch.clozeAnswer = safePatch.word;
+        }
+        if (typeof rawPatch.ipa === 'string' && rawPatch.ipa.trim()) safePatch.ipa = rawPatch.ipa.trim();
+        if (typeof rawPatch.meaningVi === 'string' && rawPatch.meaningVi.trim()) safePatch.meaningVi = rawPatch.meaningVi.trim();
+        if (typeof rawPatch.meaningEn === 'string' && rawPatch.meaningEn.trim()) safePatch.meaningEn = rawPatch.meaningEn.trim();
+        if (typeof rawPatch.clozeSentence === 'string' && rawPatch.clozeSentence.trim()) safePatch.clozeSentence = rawPatch.clozeSentence.trim();
+        if (typeof rawPatch.translationVi === 'string' && rawPatch.translationVi.trim()) safePatch.translationVi = rawPatch.translationVi.trim();
+        if (typeof rawPatch.deck === 'string' && rawPatch.deck.trim()) safePatch.deck = rawPatch.deck.trim();
+        if (typeof rawPatch.mnemonic === 'string' && rawPatch.mnemonic.trim()) safePatch.mnemonic = rawPatch.mnemonic.trim();
+        if (typeof rawPatch.nuance === 'string' && rawPatch.nuance.trim()) safePatch.nuance = rawPatch.nuance.trim();
+        if (typeof rawPatch.cefr === 'string') {
+          const upperCefr = rawPatch.cefr.toUpperCase();
+          if (upperCefr === 'A1' || upperCefr === 'A2' || upperCefr === 'B1' || upperCefr === 'B2' || upperCefr === 'C1' || upperCefr === 'C2') {
+            safePatch.cefr = upperCefr;
+          }
+        }
+        if (Object.keys(safePatch).length === 0) return;
         const applyEdit = (list: FsrsCard[]) =>
           list.map((c) => {
             const matched = targetId ? c.id === targetId : targetWord && c.word.toLowerCase() === targetWord;
-            return matched ? { ...c, ...patch } : c;
+            return matched ? { ...c, ...safePatch } : c;
           });
         stateRef.current = { ...stateRef.current, cards: applyEdit(stateRef.current.cards) };
         setState((prev) => ({ ...prev, cards: applyEdit(prev.cards) }));
@@ -1006,12 +1030,39 @@ export const App: React.FC = () => {
           speakEnglish(text, { accent, rate });
         }
       } else if (cmd.type === 'update_vocab_notifications' && payload.patch && typeof payload.patch === 'object') {
-        const patch = payload.patch as Partial<AppSettings['vocabNotifications']>;
+        const rawPatch = payload.patch as Record<string, unknown>;
+        const safeNotifPatch: Partial<AppSettings['vocabNotifications']> = {};
+        if (typeof rawPatch.enabled === 'boolean') safeNotifPatch.enabled = rawPatch.enabled;
+        const intervalVal = Number(rawPatch.intervalMinutes);
+        if (intervalVal === 5 || intervalVal === 15 || intervalVal === 30 || intervalVal === 60 || intervalVal === 120) {
+          safeNotifPatch.intervalMinutes = intervalVal;
+        }
+        if (rawPatch.source === 'due' || rawPatch.source === 'new' || rawPatch.source === 'weak' || rawPatch.source === 'all') {
+          safeNotifPatch.source = rawPatch.source;
+        }
+        if (typeof rawPatch.deckFilter === 'string' && rawPatch.deckFilter.trim()) {
+          safeNotifPatch.deckFilter = rawPatch.deckFilter.trim();
+        }
+        if (rawPatch.style === 'flash' || rawPatch.style === 'quiz') {
+          safeNotifPatch.style = rawPatch.style;
+        }
+        if (typeof rawPatch.autoSpeak === 'boolean') safeNotifPatch.autoSpeak = rawPatch.autoSpeak;
+        if (typeof rawPatch.useNativeHud === 'boolean') safeNotifPatch.useNativeHud = rawPatch.useNativeHud;
+        if (typeof rawPatch.quietStartHour === 'number' && Number.isFinite(rawPatch.quietStartHour)) {
+          safeNotifPatch.quietStartHour = Math.min(23, Math.max(0, Math.trunc(rawPatch.quietStartHour)));
+        }
+        if (typeof rawPatch.quietEndHour === 'number' && Number.isFinite(rawPatch.quietEndHour)) {
+          safeNotifPatch.quietEndHour = Math.min(23, Math.max(0, Math.trunc(rawPatch.quietEndHour)));
+        }
+        if (typeof rawPatch.dailyCap === 'number' && Number.isFinite(rawPatch.dailyCap)) {
+          safeNotifPatch.dailyCap = Math.min(100, Math.max(1, Math.trunc(rawPatch.dailyCap)));
+        }
+        if (Object.keys(safeNotifPatch).length === 0) return;
         setState((prev) => ({
           ...prev,
           settings: {
             ...prev.settings,
-            vocabNotifications: { ...prev.settings.vocabNotifications, ...patch },
+            vocabNotifications: { ...prev.settings.vocabNotifications, ...safeNotifPatch },
           },
         }));
         showToast('MCP đã cập nhật cấu hình Nhắc từ vựng');
@@ -1467,6 +1518,8 @@ export const App: React.FC = () => {
         const w = detail.word.trim();
         const existing = stateRef.current.cards.find((c) => c.word.toLowerCase() === w.toLowerCase());
         const lex = lookupCoreLexicon(w.toLowerCase());
+        // Navigate BEFORE speaking so navigateTo()'s stopSpeaking() does not silence the lookup pronunciation
+        navigateTo('fsrs');
         speakEnglish(w);
         if (existing) {
           showToast(`${existing.word} ${existing.ipa} — ${existing.meaningVi}`);
@@ -1476,7 +1529,6 @@ export const App: React.FC = () => {
           showToast(`Đang tra từ "${w}" — mở bảng tìm kiếm nhanh`);
           setPaletteOpen(true);
         }
-        navigateTo('fsrs');
       } else if (detail.action === 'add' && detail.word?.trim()) {
         const w = detail.word.trim();
         const lex = lookupCoreLexicon(w.toLowerCase());
@@ -1496,7 +1548,11 @@ export const App: React.FC = () => {
       const detail = (ev as CustomEvent<{ url?: string; port?: number }>).detail;
       if (!detail?.url) return;
       const currentUrl = stateRef.current.settings.ttsConfig.vieneuUrl.trim().replace(/\/+$/, '');
-      if (currentUrl === 'http://127.0.0.1:8766' && detail.url !== currentUrl) {
+      const isDefaultLocalEndpoint =
+        currentUrl === '' ||
+        currentUrl === 'http://127.0.0.1:8765' ||
+        currentUrl === 'http://127.0.0.1:8766';
+      if (isDefaultLocalEndpoint && detail.url !== currentUrl) {
         setState((prev) => ({
           ...prev,
           settings: {

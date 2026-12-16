@@ -1579,11 +1579,17 @@ export function startSpeechCapture(callbacks: {
           callbacks.onPitch?.(detail.pitchHz);
         }
       } else if (detail.type === 'interim') {
-        latest = String(detail.text ?? '').trim();
-        callbacks.onInterim?.(latest);
+        const nextText = String(detail.text ?? '').trim();
+        if (nextText) {
+          latest = nextText;
+          callbacks.onInterim?.(latest);
+        }
       } else if (detail.type === 'final') {
-        latest = String(detail.text ?? '').trim();
-        if (latest) deliverOnce(latest);
+        const nextText = String(detail.text ?? '').trim();
+        if (nextText) {
+          latest = nextText;
+          deliverOnce(latest);
+        }
       } else if (detail.type === 'error') {
         callbacks.onError?.(detail.error || 'speech_recognition_error');
       } else if (detail.type === 'ended') {
@@ -1622,10 +1628,10 @@ export function startSpeechCapture(callbacks: {
         } catch {
           // ignore
         }
-        // Allow up to 420ms grace window for macOS SFSpeechRecognizer endAudio+finish to flush final words
+        // Allow up to 650ms grace window (> native 350ms endAudio+finish timeout) so final words & WAV audio are never clipped
         stopFlushTimer = window.setTimeout(() => {
           finalizeEnded();
-        }, 420);
+        }, 650);
       },
     };
   }

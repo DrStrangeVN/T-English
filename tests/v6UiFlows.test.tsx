@@ -333,6 +333,21 @@ describe('T-English v6.0 UI Flows — Wave 1 Bug Fixes & Wave 2 Power Features',
     expect(screen.getByText(/Ngữ điệu F0/i)).toBeTruthy();
     expect(document.querySelector('audio[src="blob:mock-free-speech"]')).toBeTruthy();
 
+    // Stop button waits for flushed final words delivered on onFinal+onEnd instead of prematurely analyzing partial text
+    fireEvent.click(screen.getByRole('button', { name: /Bắt đầu nói tự do/i }));
+    act(() => {
+      capturedOpts?.onInterim?.('We designed a');
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Dừng & Phân tích 5 Trụ cột/i }));
+    // Still waiting for stop-flush final words
+    expect(onRecordMetrics).toHaveBeenCalledTimes(1);
+    act(() => {
+      capturedOpts?.onFinal?.('We designed a scalable system with clear observability.');
+      capturedOpts?.onEnd?.();
+    });
+    expect(onRecordMetrics).toHaveBeenCalledTimes(2);
+    expect(screen.getAllByText(/observability/i).length).toBeGreaterThanOrEqual(1);
+
     // 2. AITutorView: consumes initialTopicPrompt, deletes custom scenario & deletes ledger item
     cleanup();
     const onConsume = vi.fn();
@@ -561,14 +576,62 @@ describe('T-English v6.0 UI Flows — Wave 1 Bug Fixes & Wave 2 Power Features',
         new CustomEvent('tenglish-mcp-command', {
           detail: {
             type: 'update_vocab_notifications',
-            payload: { patch: { enabled: true, intervalMinutes: 15 } },
+            payload: { patch: { enabled: true, intervalMinutes: 120, source: 'new' } },
+          },
+        })
+      );
+      // Invalid enum values from malformed MCP inbox payload must be ignored safely
+      window.dispatchEvent(
+        new CustomEvent('tenglish-mcp-command', {
+          detail: {
+            type: 'update_vocab_notifications',
+            payload: { patch: { intervalMinutes: 45, source: 'deck' } },
           },
         })
       );
     });
     expect(speechIO.speakEnglish).toHaveBeenCalledWith('Hello from MCP v6', expect.objectContaining({ accent: 'UK RP', rate: 0.9 }));
 
-    // Deep link: tenglish://add adds a new card and switches to FSRS
+    // HUD dismiss action marks top pending notification as dismissed
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Thông báo 1 từ vựng ngay/i }));
+    });
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent('tenglish-vocab-hud-action', {
+          detail: { type: 'dismiss', cardId: targetCard.id },
+        })
+      );
+    });
+
+    // Startup VieNeu auto-discovery updates default 8765 -> 8766
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent('tenglish-vieneu-discovered', {
+          detail: { port: 8766, url: 'http://127.0.0.1:8766' },
+        })
+      );
+    });
+
+    // Deep link: tenglish://lookup navigates BEFORE speaking so stopSpeaking() does not silence pronunciation
+    const callOrder: string[] = [];
+    vi.spyOn(speechIO, 'stopSpeaking').mockImplementation(() => {
+      callOrder.push('stop');
+    });
+    vi.spyOn(speechIO, 'speakEnglish').mockImplementation((word) => {
+      callOrder.push(`speak:${word}`);
+    });
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent('tenglish-deep-link', {
+          detail: { action: 'lookup', word: 'resilient' },
+        })
+      );
+    });
+    expect(screen.getByRole('button', { name: /FSRS & Từ vựng/i }).getAttribute('aria-current')).toBe('page');
+    expect(callOrder.indexOf('stop')).toBeLessThan(callOrder.indexOf('speak:resilient'));
+
+    // Deep link: tenglish://add adds a new card and stays on FSRS
     await act(async () => {
       window.dispatchEvent(
         new CustomEvent('tenglish-deep-link', {
@@ -578,16 +641,17 @@ describe('T-English v6.0 UI Flows — Wave 1 Bug Fixes & Wave 2 Power Features',
     });
     expect(screen.getByRole('button', { name: /FSRS & Từ vựng/i }).getAttribute('aria-current')).toBe('page');
 
-    // Clean Start in Settings preserves aiConfig & ttsConfig by default
+    // Clean Start in Settings preserves aiConfig & discovered ttsConfig (8766) by default
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: /Cài đặt/i }));
     });
+    expect(await screen.findByText(/Mỗi 120 phút/i)).toBeTruthy();
     const cleanBtn = await screen.findByRole('button', { name: /Bắt đầu Hồ sơ Mới/i });
     fireEvent.click(cleanBtn);
     fireEvent.click(screen.getByRole('button', { name: /Xác nhận thay hồ sơ/i }));
     const apiInput = screen.getByLabelText(/API Key cho nhà cung cấp AI/i) as HTMLInputElement;
     expect(apiInput.value).toBe('sk-keep-me');
     const vieneuInput = screen.getByLabelText(/Địa chỉ VieNeu Local TTS Endpoint/i) as HTMLInputElement;
-    expect(vieneuInput.value).toBe('http://127.0.0.1:8765');
+    expect(vieneuInput.value).toBe('http://127.0.0.1:8766');
   });
 });

@@ -342,10 +342,11 @@ export function scheduleCard(
       );
       scheduledDays = nextInterval(nextS, desiredRetention);
       if (rating === 2) {
-        const hardCap = Math.max(1, Math.min(rawGoodDays, Math.round(card.scheduledDays * 1.2) || 1));
+        const hardCap =
+          rawGoodDays > 1
+            ? Math.max(1, Math.min(rawGoodDays - 1, Math.round(card.scheduledDays * 1.2) || 1))
+            : 1;
         scheduledDays = Math.max(1, Math.min(scheduledDays, hardCap));
-      } else if (rating === 3 && !isSameDay && card.scheduledDays >= 1) {
-        scheduledDays = Math.max(scheduledDays, Math.min(rawGoodDays, scheduledDays));
       } else if (rating === 4) {
         scheduledDays = Math.max(rawGoodDays + 1, scheduledDays + 1, Math.round(scheduledDays * 1.25));
       }

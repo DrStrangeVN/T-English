@@ -1562,10 +1562,24 @@ export async function generateTutorReply(params: {
         if (parsedStream) {
           completion = { ok: true, data: parsedStream };
         } else {
-          completion = {
-            ok: true,
-            data: { aiText: streamRes.text.trim() },
-          };
+          const recoveredAiText = extractStreamingJsonStringField(streamRes.text, 'aiText')?.trim();
+          const trimmedRaw = streamRes.text.trim();
+          if (recoveredAiText) {
+            completion = {
+              ok: true,
+              data: {
+                aiText: recoveredAiText,
+                aiTextVi: extractStreamingJsonStringField(streamRes.text, 'aiTextVi')?.trim() || undefined,
+                corrected: extractStreamingJsonStringField(streamRes.text, 'corrected')?.trim() || undefined,
+                c1Upgrade: extractStreamingJsonStringField(streamRes.text, 'c1Upgrade')?.trim() || undefined,
+                explainVi: extractStreamingJsonStringField(streamRes.text, 'explainVi')?.trim() || undefined,
+              },
+            };
+          } else if (trimmedRaw && !trimmedRaw.startsWith('{') && !trimmedRaw.startsWith('```')) {
+            completion = { ok: true, data: { aiText: trimmedRaw } };
+          } else {
+            completion = { ok: false, reason: `${config.provider.toUpperCase()} trả về stream JSON bị cắt ngang` };
+          }
         }
       } else if (streamRes.aborted) {
         completion = { ok: false, reason: streamRes.reason };
