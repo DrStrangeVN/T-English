@@ -2,6 +2,7 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
+import { createServer as createTcpServer } from 'node:net';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -48,7 +49,9 @@ import {
 import { WRITING_PROMPTS } from '../src/data/writingPrompts';
 import { ROLEPLAY_SCENARIOS } from '../src/data/roleplayScenarios';
 import {
+  clearSpeechCache,
   configureSpeechEngine,
+  pcm16ToWavBytes,
   speakVietnamese,
   startSpeechCapture,
   stopSpeaking,
@@ -512,6 +515,114 @@ describe('T-English v6.0 SpeechIO: voiceschanged, VieNeu mode & cancellation, We
       expect(finals).toEqual(['resilient architecture']);
     } finally {
       (window as unknown as Record<string, unknown>).webkit = origWebkit;
+    }
+  });
+
+  it('forces VieNeu preview for selected voice even when engine=system or useVieneuForVietnamese=false, and surfaces fallback reason on endpoint failure', async () => {
+    clearSpeechCache();
+    const playedAudios: Array<{ src: string; play: ReturnType<typeof vi.fn> }> = [];
+    const origAudio = globalThis.Audio;
+    const origSynth = window.speechSynthesis;
+    const synthSpeak = vi.fn();
+    Object.defineProperty(window, 'speechSynthesis', {
+      value: {
+        getVoices: () => [],
+        cancel: vi.fn(),
+        speak: synthSpeak,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+      configurable: true,
+    });
+    const origUtter = globalThis.SpeechSynthesisUtterance;
+    class MockUtter {
+      text: string;
+      lang = '';
+      rate = 1;
+      constructor(t: string) { this.text = t; }
+    }
+    vi.stubGlobal('SpeechSynthesisUtterance', MockUtter);
+    vi.stubGlobal(
+      'Audio',
+      class MockAudio {
+        src: string;
+        playbackRate = 1;
+        play = vi.fn().mockResolvedValue(undefined);
+        pause = vi.fn();
+        constructor(src: string) {
+          this.src = src;
+          playedAudios.push(this);
+        }
+      }
+    );
+    const origCreateObjUrl = URL.createObjectURL;
+    const origRevokeObjUrl = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn().mockReturnValue('blob:vieneu-preview');
+    URL.revokeObjectURL = vi.fn();
+
+    try {
+      configureSpeechEngine({
+        engine: 'system',
+        vieneuMode: 'direct',
+        vieneuUrl: 'http://127.0.0.1:8766',
+        vieneuToken: '',
+        voiceId: 'old-voice',
+        voiceName: 'Old Voice',
+        speed: 1,
+        englishAccent: 'US General',
+        englishVoiceName: '',
+        useVieneuForVietnamese: false,
+        useVieneuForEnglish: false,
+      });
+
+      const wav = pcm16ToWavBytes(new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7]).buffer);
+      let capturedVoice = '';
+      vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async (_url, init) => {
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as { voice?: string };
+        capturedVoice = parsed.voice ?? '';
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'audio/wav' }),
+          arrayBuffer: async () => wav.buffer.slice(0),
+        } as unknown as Response;
+      });
+
+      const onFallbackOk = vi.fn();
+      speakVietnamese('Nghe thử giọng VieNeu cụ thể', {
+        forceVieneu: true,
+        voiceId: 'khanh-an-48k',
+        onVieneuFallback: onFallbackOk,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(capturedVoice).toBe('khanh-an-48k');
+      expect(playedAudios).toHaveLength(1);
+      expect(playedAudios[0].play).toHaveBeenCalledTimes(1);
+      expect(onFallbackOk).not.toHaveBeenCalled();
+      expect(synthSpeak).not.toHaveBeenCalled();
+
+      // Now simulate VieNeu endpoint failure -> notifies fallback reason & falls back to system speech
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+        new Response('Service Unavailable', { status: 503 })
+      );
+      const onFallbackFail = vi.fn();
+      speakVietnamese('Nghe thử khi endpoint lỗi', {
+        forceVieneu: true,
+        voiceId: 'nhat-phong-48k',
+        onVieneuFallback: onFallbackFail,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(onFallbackFail).toHaveBeenCalledTimes(1);
+      expect(onFallbackFail.mock.calls[0][0]).toMatch(/VieNeu/i);
+      expect(synthSpeak).toHaveBeenCalledTimes(1);
+    } finally {
+      stopSpeaking();
+      clearSpeechCache();
+      globalThis.Audio = origAudio;
+      globalThis.SpeechSynthesisUtterance = origUtter;
+      Object.defineProperty(window, 'speechSynthesis', { value: origSynth, configurable: true });
+      URL.createObjectURL = origCreateObjUrl;
+      URL.revokeObjectURL = origRevokeObjUrl;
     }
   });
 });
@@ -1108,6 +1219,250 @@ int main() {
         rmSync(folder, { recursive: true, force: true });
         server1.close();
         server2.close();
+      }
+    },
+    45_000
+  );
+
+  it.skipIf(process.platform !== 'darwin')(
+    'verifies local VieNeu HTTP probing rejects unrelated/generic dev servers, accepts VieNeu /v1/voices & HA /health, and emits discovered port on mcpReady',
+    async () => {
+      // 1. Dummy non-VieNeu HTML 404 server
+      const dummyHtmlServer = createServer((_req, res) => {
+        res.writeHead(404, { 'Content-Type': 'text/html' });
+        res.end('<html>hello</html>');
+      });
+
+      // 2. Generic dev server (simulating Python/Django/FastAPI on :8000 with /health but no /v1/voices)
+      const genericDevServer = createServer((req, res) => {
+        if (req.url === '/health') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'ok' }));
+          return;
+        }
+        res.writeHead(404, { 'Content-Type': 'text/html' });
+        res.end('<html>Not Found</html>');
+      });
+
+      // 3. Mock VieNeu /v1/voices server with chunked transfer encoding ("voices" key)
+      const vieneuVoicesServer = createServer((req, res) => {
+        if (req.url === '/v1/voices') {
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Transfer-Encoding': 'chunked' });
+          res.write('{"voices":[{"id":"khanh-an",');
+          setTimeout(() => {
+            res.end('"name":"Khánh An"}]}');
+          }, 15);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      // 4. Mock OpenAI Speech /v1/voices server ("data" key)
+      const vieneuDataServer = createServer((req, res) => {
+        if (req.url === '/v1/voices') {
+          const body = JSON.stringify({ object: 'list', data: [{ id: 'nhat-phong', name: 'Nhật Phong' }] });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)) });
+          res.end(body);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      // 5. Mock HA Coordinator (:8765) returning 401 on /v1/voices and 200 JSON on /health
+      const haCoord200Server = createServer((req, res) => {
+        if (req.url === '/health') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'ok', coordinator: 'vieneu-ha', workers: { local: { ready: true } } }));
+          return;
+        }
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ detail: 'Unauthorized' }));
+      });
+
+      // 6. Mock token-gated HA Coordinator (:8765) returning 401 JSON mentioning VieNeu on /health
+      const haCoord401Server = createServer((_req, res) => {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ detail: 'Missing X-VieNeu-Studio-Token header' }));
+      });
+
+      // 7. Unrelated 401 service returning generic JWT error
+      const unrelated401Server = createServer((_req, res) => {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ detail: 'Invalid JWT token' }));
+      });
+
+      // 8. Raw TCP server that accepts and never responds (verifies ~350ms timeout bound)
+      const hungSockets = new Set<import('node:net').Socket>();
+      const hungTcpServer = createTcpServer((sock) => {
+        hungSockets.add(sock);
+        sock.on('close', () => hungSockets.delete(sock));
+      });
+
+      const allServers = [
+        dummyHtmlServer,
+        genericDevServer,
+        vieneuVoicesServer,
+        vieneuDataServer,
+        haCoord200Server,
+        haCoord401Server,
+        unrelated401Server,
+        hungTcpServer,
+      ];
+      await Promise.all(allServers.map((s) => new Promise<void>((r) => s.listen(0, '127.0.0.1', r))));
+
+      const pDummy = (dummyHtmlServer.address() as { port: number }).port;
+      const pGeneric = (genericDevServer.address() as { port: number }).port;
+      const pVoices = (vieneuVoicesServer.address() as { port: number }).port;
+      const pData = (vieneuDataServer.address() as { port: number }).port;
+      const pHa200 = (haCoord200Server.address() as { port: number }).port;
+      const pHa401 = (haCoord401Server.address() as { port: number }).port;
+      const pUnrel401 = (unrelated401Server.address() as { port: number }).port;
+      const pHung = (hungTcpServer.address() as { port: number }).port;
+
+      const folder = mkdtempSync(join(tmpdir(), 'tenglish-native-probe-v6-'));
+      const source = join(folder, 'host-probe-v6.mm');
+      const binary = join(folder, 'host-probe-v6');
+      const hostPath = resolve('macos-host/TEnglishApp.mm');
+
+      writeFileSync(
+        source,
+        `
+#define main TEnglishProductionMain
+#import "${hostPath}"
+#undef main
+
+@interface ProbeMockFrameInfo : NSObject
+@property (nonatomic, assign) BOOL isMainFrame;
+@property (nonatomic, strong) NSURLRequest *request;
+@end
+@implementation ProbeMockFrameInfo
+@end
+
+@interface ProbeMockScriptMessage : NSObject
+@property (nonatomic, strong) id body;
+@property (nonatomic, strong) ProbeMockFrameInfo *frameInfo;
+@property (nonatomic, strong) WKWebView *webView;
+@end
+@implementation ProbeMockScriptMessage
+@end
+
+@interface ProbeTestDelegate : TEnglishAppDelegate
+@property (nonatomic, strong) NSMutableArray<NSDictionary *> *events;
+@end
+@implementation ProbeTestDelegate
+- (instancetype)init { self = [super init]; if (self) _events = [NSMutableArray array]; return self; }
+- (void)dispatchEventName:(NSString *)eventName payload:(NSDictionary *)payload toWebView:(WKWebView *)targetWebView {
+    @synchronized (self.events) {
+        [self.events addObject:@{@"event": eventName ?: @"", @"payload": payload ?: @{}}];
+    }
+}
+@end
+
+static void AssertTrue(BOOL cond, const char *msg) {
+    if (!cond) { fprintf(stderr, "FAIL: %s\\n", msg); exit(1); }
+}
+
+int main() {
+    @autoreleasepool {
+        // 1. Strict mode (default for non-8765/8766 including :8000): rejects HTML 404, generic /health-only dev server, and hung TCP
+        AssertTrue(!IsVerifiedLocalVieneuPort(${pDummy}), "Dummy 404 HTML server must be rejected");
+        AssertTrue(!IsVerifiedLocalVieneuPort(${pGeneric}), "Generic dev server with /health only must be rejected in strict mode");
+        int64_t t0 = MonotonicNowMs();
+        AssertTrue(!IsVerifiedLocalVieneuPort(${pHung}), "Hung TCP server must time out and be rejected");
+        int64_t elapsed = MonotonicNowMs() - t0;
+        AssertTrue(elapsed < 1200, "Hung TCP server probe must respect ~350ms timeout");
+
+        // 2. Strict mode accepts real VieNeu / OpenAI Speech /v1/voices ("voices" chunked & "data" content-length)
+        AssertTrue(IsVerifiedLocalVieneuPort(${pVoices}), "Mock VieNeu /v1/voices chunked JSON must be accepted");
+        AssertTrue(IsVerifiedLocalVieneuPort(${pData}), "Mock OpenAI Speech /v1/voices data JSON must be accepted");
+
+        // 3. Dedicated port mode (8765/8766): accepts HA Coordinator /health (200 & VieNeu 401), rejects 404 HTML & generic JWT 401
+        AssertTrue(!IsVerifiedLocalVieneuPortWithOptions(${pDummy}, YES), "Dedicated mode still rejects 404 HTML server");
+        AssertTrue(!IsVerifiedLocalVieneuPortWithOptions(${pUnrel401}, YES), "Dedicated mode rejects unrelated 401 JWT server");
+        AssertTrue(IsVerifiedLocalVieneuPortWithOptions(${pHa200}, YES), "Dedicated mode accepts HA Coordinator 200 /health JSON");
+        AssertTrue(IsVerifiedLocalVieneuPortWithOptions(${pHa401}, YES), "Dedicated mode accepts HA Coordinator 401 VieNeu response");
+
+        // 4. probeLocalVieneuPortList skips non-VieNeu servers and returns the verified VieNeu port
+        ProbeTestDelegate *d = [[ProbeTestDelegate alloc] init];
+        NSInteger found = [d probeLocalVieneuPortList:@[@(${pDummy}), @(${pGeneric}), @(${pVoices})]];
+        AssertTrue(found == ${pVoices}, "probeLocalVieneuPortList skips dummy/generic ports and returns verified VieNeu port");
+
+        // 5. Startup race: if probe finishes BEFORE mcpReady, detectedVieneuPort is emitted when mcpReady arrives
+        d.webView = (WKWebView *)[NSObject new];
+        d.mcpWebReady = NO;
+        d.detectedVieneuPort = found;
+        [d emitDetectedVieneuIfReady];
+        AssertTrue(d.events.count == 0, "Must not emit tenglish-vieneu-discovered before mcpReady");
+
+        ProbeMockFrameInfo *frame = [[ProbeMockFrameInfo alloc] init];
+        frame.isMainFrame = YES;
+        frame.request = [NSURLRequest requestWithURL:[NSURL URLWithString:@"tenglish://app/index.html"]];
+        ProbeMockScriptMessage *msg = [[ProbeMockScriptMessage alloc] init];
+        msg.frameInfo = frame;
+        msg.webView = d.webView;
+        msg.body = @{@"action": @"mcpReady"};
+        [d userContentController:nil didReceiveScriptMessage:(WKScriptMessage *)msg];
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+
+        BOOL gotDiscovered = NO;
+        @synchronized (d.events) {
+            for (NSDictionary *ev in d.events) {
+                if ([ev[@"event"] isEqualToString:@"tenglish-vieneu-discovered"] &&
+                    [ev[@"payload"][@"port"] integerValue] == ${pVoices}) {
+                    gotDiscovered = YES;
+                }
+            }
+        }
+        AssertTrue(gotDiscovered, "mcpReady must emit previously discovered VieNeu port");
+
+        printf("NATIVE_PROBE_V6_OK\\n");
+    }
+    return 0;
+}
+`,
+        'utf8'
+      );
+
+      try {
+        execFileSync(
+          'clang++',
+          [
+            '-std=c++17',
+            '-ObjC++',
+            '-fobjc-arc',
+            '-Wno-nonnull',
+            '-framework',
+            'Cocoa',
+            '-framework',
+            'WebKit',
+            '-framework',
+            'Speech',
+            '-framework',
+            'AVFoundation',
+            source,
+            '-o',
+            binary,
+          ],
+          { stdio: 'pipe', timeout: 30_000 }
+        );
+        const out = await new Promise<string>((resolveOut, rejectOut) => {
+          const child = spawn(binary);
+          let buf = '';
+          child.stdout.on('data', (d) => { buf += d.toString(); });
+          child.stderr.on('data', (d) => { buf += d.toString(); });
+          child.on('close', (code) => {
+            if (code === 0) resolveOut(buf);
+            else rejectOut(new Error(`Native probe harness exited ${code}: ${buf}`));
+          });
+          child.on('error', rejectOut);
+        });
+        expect(out).toContain('NATIVE_PROBE_V6_OK');
+      } finally {
+        rmSync(folder, { recursive: true, force: true });
+        for (const s of hungSockets) s.destroy();
+        for (const s of allServers) s.close();
       }
     },
     45_000

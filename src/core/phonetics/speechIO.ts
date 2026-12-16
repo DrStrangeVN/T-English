@@ -1246,6 +1246,10 @@ function speakInternal(
     rate?: number;
     onEnd?: () => void;
     onWordBoundary?: (charIdx: number, charLen: number) => void;
+    forceVieneu?: boolean;
+    voiceId?: string;
+    ttsConfig?: Partial<TtsConfig>;
+    onVieneuFallback?: (reason: string) => void;
   } = {}
 ): void {
   const seq = ++speechRequestSeq;
@@ -1262,15 +1266,27 @@ function speakInternal(
     }
   }
 
-  if (!shouldRouteToVieneu(targetLang)) {
+  const effectiveConfig: TtsConfig = {
+    ...activeTtsConfig,
+    ...(options.ttsConfig ?? {}),
+    ...(options.voiceId !== undefined ? { voiceId: options.voiceId } : {}),
+  };
+
+  const hasVieneuUrl = Boolean(effectiveConfig.vieneuUrl.trim());
+  const routeToVieneu = options.forceVieneu ? hasVieneuUrl : shouldRouteToVieneu(targetLang);
+
+  if (!routeToVieneu) {
+    if (options.forceVieneu && !hasVieneuUrl) {
+      options.onVieneuFallback?.('Chưa cấu hình địa chỉ VieNeu TTS — đang phát tạm bằng giọng hệ thống.');
+    }
     speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
     return;
   }
 
   emitSpeechState({ status: 'loading', text, lang: targetLang, engineUsed: 'vieneu' });
 
-  const requestedRate = options.rate ?? activeTtsConfig.speed ?? 1.0;
-  void synthesizeVieneuAudio(text, activeTtsConfig, requestedRate, synthController.signal)
+  const requestedRate = options.rate ?? effectiveConfig.speed ?? 1.0;
+  void synthesizeVieneuAudio(text, effectiveConfig, requestedRate, synthController.signal)
     .then((blob) => {
       if (seq !== speechRequestSeq || synthController.signal.aborted) return;
       if (
@@ -1279,6 +1295,11 @@ function speakInternal(
         typeof URL === 'undefined' ||
         typeof URL.createObjectURL !== 'function'
       ) {
+        options.onVieneuFallback?.(
+          !blob
+            ? 'Không thể tổng hợp âm thanh từ VieNeu endpoint — đang phát tạm bằng giọng hệ thống.'
+            : 'Môi trường hiện tại không hỗ trợ phát Audio VieNeu — đang phát tạm bằng giọng hệ thống.'
+        );
         speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
         return;
       }
@@ -1345,6 +1366,7 @@ function speakInternal(
       audio.onerror = () => {
         cleanupAndDone(false);
         if (seq === speechRequestSeq) {
+          options.onVieneuFallback?.('Không thể phát âm thanh VieNeu — đang phát tạm bằng giọng hệ thống.');
           speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
         }
       };
@@ -1359,6 +1381,7 @@ function speakInternal(
         playPromise.catch(() => {
           cleanupAndDone(false);
           if (seq === speechRequestSeq) {
+            options.onVieneuFallback?.('Trình duyệt chặn phát audio VieNeu — đang phát tạm bằng giọng hệ thống.');
             speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
           }
         });
@@ -1366,6 +1389,7 @@ function speakInternal(
     })
     .catch(() => {
       if (seq === speechRequestSeq && !synthController.signal.aborted) {
+        options.onVieneuFallback?.('Lỗi kết nối tới VieNeu endpoint — đang phát tạm bằng giọng hệ thống.');
         speakWithSystemSpeech(text, targetLang, options.rate, options.onEnd, options.onWordBoundary);
       }
     });
@@ -1385,9 +1409,18 @@ export function speakEnglish(
   speakInternal(text, targetLang, options);
 }
 
+export interface SpeakVietnameseOptions {
+  rate?: number;
+  onEnd?: () => void;
+  forceVieneu?: boolean;
+  voiceId?: string;
+  ttsConfig?: Partial<TtsConfig>;
+  onVieneuFallback?: (reason: string) => void;
+}
+
 export function speakVietnamese(
   text: string,
-  options: { rate?: number; onEnd?: () => void } = {}
+  options: SpeakVietnameseOptions = {}
 ): void {
   speakInternal(text, 'vi-VN', options);
 }

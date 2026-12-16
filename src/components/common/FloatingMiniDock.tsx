@@ -149,18 +149,27 @@ export const FloatingMiniDock: React.FC<FloatingMiniDockProps> = ({
         title={commuteMode ? 'Nghe rảnh tay Commute (Từ EN → Câu ví dụ → Nghĩa VI)' : 'Nghe lặp thụ động từ vựng FSRS'}
       >
         {audioLooping ? <IconRepeat size={12} /> : <IconPlay size={12} />}
-        <span>{audioLooping && currentCard ? currentCard.word : commuteMode ? 'Commute' : 'Audio Loop'}</span>
+        <span>{audioLooping && currentCard ? currentCard.word : commuteMode ? 'Phát Commute' : 'Audio Loop'}</span>
       </button>
 
       <button
         type="button"
         className={`gb sm ${commuteMode ? 'hl' : ''}`}
+        aria-pressed={commuteMode}
         onClick={() => {
           const next = !commuteMode;
           setCommuteMode(next);
           if (next) {
             setBilingualLoop(true);
-            onShowToast('Chế độ Bilingual Audio Commute: Từ EN → Nghỉ → Ví dụ EN → Nghĩa VI → Tự chuyển');
+            if (eligibleCards.length > 0) {
+              setAudioLooping(true);
+              onShowToast('Chế độ Bilingual Audio Commute: Từ EN → Nghỉ → Ví dụ EN → Nghĩa VI → Tự chuyển');
+            } else {
+              onShowToast('Chưa có thẻ đủ điều kiện để phát Audio Commute.');
+            }
+          } else if (audioLooping) {
+            stopSpeaking();
+            setAudioLooping(false);
           }
         }}
         title="Bật/tắt Chế độ Audio Commute song ngữ (EN từ → nghỉ → EN ví dụ → VI nghĩa)"
