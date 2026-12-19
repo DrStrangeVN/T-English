@@ -121,6 +121,49 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const modelFetchSeqRef = useRef(0);
   const aiTestSeqRef = useRef(0);
   const [mcpStatus, setMcpStatus] = useState<MacMcpBridgeStatus | null>(null);
+  const [museStatus, setMuseStatus] = useState<{
+    app: string;
+    enabled: boolean;
+    permission: 'read_only' | 'safe_control' | 'full';
+    port: number;
+    endpoint: string;
+    localMcpEndpoint: string;
+    tailscaleServeCommand: string;
+    tokenSource: 'env' | 'file';
+    tokenMasked: string;
+    tokenFile: string;
+    token?: string;
+    toolsAllowedCount: number;
+    toolsTotalCount: number;
+  } | null>(null);
+  const [museLoading, setMuseLoading] = useState(false);
+  const [museRevealedToken, setMuseRevealedToken] = useState<string | null>(null);
+  const [museError, setMuseError] = useState<string | null>(null);
+
+  const MUSE_HTTP_ORIGIN = 'http://127.0.0.1:54848';
+
+  const loadMuseStatus = async (reveal = false) => {
+    setMuseLoading(true);
+    try {
+      const res = await fetch(`${MUSE_HTTP_ORIGIN}/v1/muse-mcp/status${reveal ? '?reveal=1' : ''}`, {
+        method: 'GET',
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      if (!mountedRef.current) return;
+      setMuseStatus(data);
+      if (reveal && typeof data?.token === 'string') {
+        setMuseRevealedToken(data.token);
+      }
+      setMuseError(null);
+    } catch {
+      if (!mountedRef.current) return;
+      setMuseStatus(null);
+      setMuseError('HTTP MCP Bridge chưa chạy — khởi động bằng `npm run mcp:http` (127.0.0.1:54848).');
+    } finally {
+      if (mountedRef.current) setMuseLoading(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -240,6 +283,92 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       onShowToast('Đã sao chép cấu hình JSON MCP Server (dán vào Antigravity / Claude / Cursor).');
     } catch {
       onShowToast('Không thể sao chép tự động — hãy chọn đoạn JSON cấu hình MCP bên dưới.');
+    }
+  };
+
+  const handleUpdateMuseConfig = async (patch: { enabled?: boolean; permission?: 'read_only' | 'safe_control' | 'full' }) => {
+    setMuseLoading(true);
+    try {
+      const res = await fetch(`${MUSE_HTTP_ORIGIN}/v1/muse-mcp/config`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const next = await res.json();
+      if (!mountedRef.current) return;
+      setMuseStatus(next);
+      setMuseError(null);
+      onShowToast(
+        patch.enabled !== undefined
+          ? patch.enabled
+            ? 'Đã bật Muse Remote MCP.'
+            : 'Đã tắt Muse Remote MCP (mọi kết nối từ xa bị chặn).'
+          : `Đã đổi quyền Muse Remote MCP sang ${next.permission}.`
+      );
+    } catch {
+      if (mountedRef.current) {
+        onShowToast('Không kết nối được HTTP MCP Bridge (127.0.0.1:54848). Chạy `npm run mcp:http` trước.');
+      }
+    } finally {
+      if (mountedRef.current) setMuseLoading(false);
+    }
+  };
+
+  const handleToggleRevealMuseToken = async () => {
+    if (museRevealedToken) {
+      setMuseRevealedToken(null);
+      return;
+    }
+    await loadMuseStatus(true);
+  };
+
+  const handleCopyMuseText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onShowToast(`Đã sao chép ${label}.`);
+    } catch {
+      onShowToast(`Không thể sao chép tự động ${label}.`);
+    }
+  };
+
+  const handleCopyMuseToken = async () => {
+    let tok = museRevealedToken;
+    if (!tok) {
+      try {
+        const res = await fetch(`${MUSE_HTTP_ORIGIN}/v1/muse-mcp/status?reveal=1`);
+        if (res.ok) {
+          const data = await res.json();
+          tok = typeof data?.token === 'string' ? data.token : null;
+        }
+      } catch {
+        tok = null;
+      }
+    }
+    if (!tok) {
+      onShowToast('Không lấy được Muse Bearer token (hãy chạy `npm run mcp:http`).');
+      return;
+    }
+    await handleCopyMuseText(tok, 'Muse Bearer Token');
+  };
+
+  const handleRotateMuseToken = async () => {
+    setMuseLoading(true);
+    try {
+      const res = await fetch(`${MUSE_HTTP_ORIGIN}/v1/muse-mcp/rotate-token`, { method: 'POST' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const next = await res.json();
+      if (!mountedRef.current) return;
+      setMuseStatus(next);
+      setMuseRevealedToken(typeof next?.token === 'string' ? next.token : null);
+      setMuseError(null);
+      onShowToast('Đã xoay vòng Muse Bearer Token (token cũ lập tức bị thu hồi).');
+    } catch {
+      if (mountedRef.current) {
+        onShowToast('Không thể xoay vòng token khi HTTP MCP Bridge chưa chạy.');
+      }
+    } finally {
+      if (mountedRef.current) setMuseLoading(false);
     }
   };
 
@@ -1243,8 +1372,122 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             Đồng bộ dữ liệu sang MCP ngay
           </button>
           <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>
-            Lệnh chạy nhanh: <kbd>npm run mcp</kbd>
+            Lệnh chạy nhanh: <kbd>npm run mcp</kbd> · HTTP: <kbd>npm run mcp:http</kbd>
           </span>
+        </div>
+
+        {/* Muse Remote MCP Control Card (Loopback 127.0.0.1:54848 + Tailscale Guard) */}
+        <div
+          style={{
+            marginTop: 12,
+            padding: 12,
+            borderRadius: 12,
+            background: 'var(--raised)',
+            border: '1px solid var(--line)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+            <div>
+              <b style={{ fontSize: 13.5 }}>Muse Remote MCP (Tailscale · Port 54848)</b>
+              <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                Streamable HTTP an toàn qua Tailscale với Bearer token riêng (0600) và phân quyền 3 tầng
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span className={`pill-stat ${museStatus ? (museStatus.enabled ? 'green' : 'rose') : 'cyan'}`}>
+                {museStatus
+                  ? museStatus.enabled
+                    ? `Bật · ${museStatus.toolsAllowedCount}/${museStatus.toolsTotalCount} tools`
+                    : 'Đang tắt'
+                  : 'HTTP Bridge chưa bật'}
+              </span>
+              {museStatus ? (
+                <button
+                  type="button"
+                  className={museStatus.enabled ? 'gb sm' : 'pb sm'}
+                  disabled={museLoading}
+                  onClick={() => void handleUpdateMuseConfig({ enabled: !museStatus.enabled })}
+                >
+                  {museStatus.enabled ? 'Tắt Remote' : 'Bật Remote'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="gb sm"
+                  disabled={museLoading}
+                  onClick={() => void loadMuseStatus(false)}
+                >
+                  {museLoading ? 'Đang kết nối...' : 'Kết nối Bridge'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {museError && !museStatus && (
+            <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+              {museError} Endpoint: <span className="mono">http://127.0.0.1:54848/muse/mcp</span>
+            </div>
+          )}
+
+          {museStatus && (
+            <>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 11.5, color: 'var(--muted)', marginRight: 4 }}>Quyền truy cập:</span>
+                {(
+                  [
+                    { id: 'read_only', label: 'Read-Only (Mặc định)' },
+                    { id: 'safe_control', label: 'Safe Control' },
+                    { id: 'full', label: 'Full Access' },
+                  ] as const
+                ).map((tier) => (
+                  <button
+                    key={tier.id}
+                    type="button"
+                    className={museStatus.permission === tier.id ? 'pb sm' : 'gb sm'}
+                    disabled={museLoading}
+                    onClick={() => void handleUpdateMuseConfig({ permission: tier.id })}
+                  >
+                    {tier.label}
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5 }}>
+                <span style={{ color: 'var(--muted)' }}>Token ({museStatus.tokenSource}):</span>
+                <code className="tag mono">{museRevealedToken ?? museStatus.tokenMasked}</code>
+                <button type="button" className="gb sm" disabled={museLoading} onClick={() => void handleToggleRevealMuseToken()}>
+                  {museRevealedToken ? 'Ẩn' : 'Hiện'}
+                </button>
+                <button type="button" className="gb sm" disabled={museLoading} onClick={() => void handleCopyMuseToken()}>
+                  Sao chép Token
+                </button>
+                <button type="button" className="gb sm" disabled={museLoading} onClick={() => void handleRotateMuseToken()}>
+                  Xoay vòng Token
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 11.5 }}>
+                <code className="tag mono">{museStatus.endpoint}</code>
+                <button
+                  type="button"
+                  className="gb sm"
+                  onClick={() => void handleCopyMuseText(museStatus.endpoint, 'Muse Endpoint URL')}
+                >
+                  Copy Endpoint
+                </button>
+                <button
+                  type="button"
+                  className="gb sm"
+                  onClick={() => void handleCopyMuseText(museStatus.tailscaleServeCommand, 'lệnh tailscale serve')}
+                >
+                  Copy lệnh Tailscale Serve
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </section>
 

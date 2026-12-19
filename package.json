@@ -11,6 +11,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "mcp": "node mcp-server/t-english-mcp.mjs",
+    "mcp:http": "node mcp-server/t-english-mcp.mjs --http",
     "build:macos": "npm run build && bash macos-host/build-macos.sh",
     "sync:ios": "npm run build && npx cap sync ios"
   },
